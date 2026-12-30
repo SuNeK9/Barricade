@@ -600,3 +600,96 @@ Server responds with one or more `0x007d` (`AddInventoryItemToContainer`) packet
 | Movement (`0x000d`) | Docs noted `12`/`13` constant mismatch vs stock `13`/`14` | Confirmed **`0x000d` (`13`)** (`787/787` pkts); `0x000e` (`14`) not emitted in capture | Exact `42B`/`47B` layout verified across all `787` packets. |
 | `RequestData` (`0x002b`) ACK | Client sent `type=3` (`PartData`, 5B) instead of `type=4` | Confirmed identical in `42.23.0` (`86 00 2b 03 00`) | Server must accept 5B `[0x03, id]` as ACK. |
 | Non-`0x86` ZNet frames | Mentioned `0x2c..0x2e` without wire schema | Verified exact **`0x2c` (`5B`)** and **`0x2d` (`33B`)** layouts | Transport must forward non-`0x86` connected frames verbatim via `PeerEvent::Payload`. |
+
+---
+
+## 8. Verified Build `42.23.0` `.tiles` Format & `WorldVersion 253` Interactive Object Layouts
+
+Verified empirically against all 7 vanilla `.tiles` files in `media/tile_definitions/` and `1,344` live `WorldVersion 253` chunks in `server-ref/Saves/Multiplayer/knox_ref/map/`.
+
+### 8.1 Build `42.23.0` `.tiles` (`tdef`) Binary Layout & `sprite_id` Formula
+
+- **Header (Little-Endian):** `magic: [u8; 4]` (`"tdef"`), `version: i32 LE` (`1`), `sheet_count: i32 LE`.
+- **Per-Tileset Record (`sheet_count` entries):**
+  - `sheet_name`: `\n`-terminated UTF-8 line (e.g. `"fixtures_doors_01"`)
+  - `image_name`: `\n`-terminated UTF-8 line (e.g. `"fixtures_doors_01.png"`)
+  - `cols: i32 LE`, `rows: i32 LE`, `sheet_id: i32 LE` (`1`-based), `tile_count: i32 LE` (`== cols * rows`)
+  - Repeated `tile_count` tiles (`tile_idx = 0..tile_count`):
+    - `prop_count: i32 LE`
+    - Repeated `prop_count` `(key_line, value_line)` `\n`-terminated UTF-8 pairs (e.g. `doorN=""`, `doorW=""`, `DoubleDoor="1".."8"`, `GarageDoor="1".."6"`, `windowN=""`, `windowW=""`, `WindowLocked=""`, `OpenTileOffset="2"`, `SmashedTileOffset="4"`, `GlassRemovedOffset="6"`, `container="fridge"`, `ContainerCapacity="40"`, `Freezer=""`, `FreezerCapacity="20"`, `solidfloor=""`, `FloorOverlay=""`, `WallOverlay=""`, `tree="1".."8"`).
+- **Exact `IsoWorld` File Numbers & `sprite_id` Formula:**
+  - **File `1` (`newtiledefinitions.tiles`, `420` sheets):** `stride = 1024`, `sprite_id = (sheet_id - 1) * 1024 + tile_idx`.
+  - **Files `N >= 2`:** `stride = 512`, `sprite_id = 1_048_576 + (N - 2) * 262_144 + (sheet_id - 1) * 512 + tile_idx`:
+    - `N = 2`: `tiledefinitions_erosion.tiles` (`base = 0x0010_0000`, `28` sheets)
+    - `N = 4`: `tiledefinitions_overlays.tiles` (`base = 0x0018_0000`, `32` sheets)
+    - `N = 5`: `tiledefinitions_b42chunkcaching.tiles` (`base = 0x001C_0000`, `1` sheet)
+    - `N = 6`: `jumbo_trees_big.tiles` (`base = 0x0020_0000`, `24` sheets)
+    - `N = 8`: `jumbo_trees.tiles` (`base = 0x0028_0000`, `11` sheets)
+  - **Skipped patch files:** `tiledefinitions_noiseworks.patch.tiles` (`95` sheets) only patches audio metadata and does not register sprite IDs.
+  - **Synthetic vanilla placeholder:** `"jumbo_tree_01_0"` is registered outside `.tiles` at `7 * 262_144 + 6144 = 0x001C_1800`.
+  - **Duplicate sprite names** across later files preserve the first-registered `sprite_id` (matching `IsoSpriteManager.AddSprite`).
+
+### 8.2 `WorldVersion 253` `IsoObject` BitHeader & Interactive Object Records
+
+All fields are Big-Endian. Every serialized `IsoGridSquare` object starts with `[object_flags: u8, serialize: u8 (0x01), class_id: u8, sprite_id: i32 BE, object_bitheader: u8]` (except `0x06 IsoWorldInventoryObject`).
+
+#### `IsoObject` Base `object_bitheader` (`u8`) & Extended `ext_bitheader` (`u16 BE`)
+
+| Bit | Scope | Meaning & Payload |
+| --- | --- | --- |
+| `0x01` / `0x03` | `obh` (`u8`) | Attached anim sprites (`FloorOverlay` / `WallOverlay`): `0x03` = 1 entry, `0x01` without `0x02` = `count: u8` entries. Each entry is `(sprite_id: i32 BE, flags: u8)` (`0x08` = `copyTargetAlpha`, `0x10` appends `alpha: f32 BE`). |
+| `0x04` | `obh` (`u8`) | 1-byte name/flags sub-header (`0x04` = `1B` extra byte, `0x08` = `name: StringUTF`). |
+| `0x10` | `obh` (`u8`) | Zero-byte boolean object flag. |
+| `0x20` | `obh` (`u8`) | Outline on mouseover (set on interactive `IsoDoor` and container `IsoObject`s; 0 payload bytes). |
+| `0x40` | `obh` (`u8`) | Extended 16-bit Big-Endian `ext_bitheader: u16 BE` follows immediately. |
+| `0x0002` | `ext` (`u16`) | **`ItemContainer` list:** `container_count: u8`, repeated `container_count × ItemContainer`. |
+| `0x0010` | `ext` (`u16`) | `key_id: i32 BE`. |
+| `0x0080` | `ext` (`u16`) | `render_y_offset: f32 BE`. |
+| `0x0100` | `ext` (`u16`) | Zero-byte flag. |
+| `0x1000` | `ext` (`u16`) | Build 42 `GameEntity`: `component_count: u8`, repeated `component_count × (len: i32 BE, payload: [u8; len])`. |
+
+#### `ItemContainer` Record (inside `IsoObject` `ext & 0x0002`, `class_id = 0x00`, `object_flags = 0x00`)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `type` | `StringUTF` | `u16 BE` length + UTF-8 container type (e.g. `"fridge"`, `"freezer"`, `"counter"`, `"crate"`, `"shelves"`) |
+| `explored` | `u8` | `0x00` = unexplored, `0x01` = explored |
+| `group_count` | `u16 BE` | `0x0000` for an empty interactive container; when `> 0`, repeated `(instances: i32 BE, item_len: i32 BE, item_bytes: [u8; item_len], extra_ids: [i32 BE; instances - 1])` |
+| `has_been_looted` | `u8` | `0x00` / `0x01` |
+| `capacity` | `i32 BE` | Container capacity from `ContainerCapacity` (default `50`) or `FreezerCapacity` (default `15`) |
+
+#### `IsoDoor` Record (`object_flags = 0x02`, `class_id = 0x11`, `obh |= 0x20`)
+
+| Offset (after `IsoObject`) | Width | Type | Field | Notes |
+| ---: | ---: | --- | --- | --- |
+| `0` | `1` | `u8` | `open` | `0x00` = closed, `0x01` = open |
+| `1` | `1` | `u8` | `locked` | `0x01` if `forceLocked` property present |
+| `2` | `1` | `u8` | `north` | `0x01` = `doorN`, `0x00` = `doorW` |
+| `3..7` | `4` | `i32 BE` | `health` | `500` standard (`0x1f4`), `100` fence gates, `2000` force-locked |
+| `7..11` | `4` | `i32 BE` | `max_health` | Matches initial `health` |
+| `11..15` | `4` | `i32 BE` | `closed_sprite_id` | Vanilla closed `IsoSprite` ID |
+| `15..19` | `4` | `i32 BE` | `open_sprite_id` | `closed_sprite_id + 2` for single-tile doors |
+| `19..23` | `4` | `i32 BE` | `key_id` | `-1` (`0xffffffff`) when unkeyed |
+| `23` | `1` | `u8` | `locked_by_key` | `0x00` / `0x01` |
+| `24` | `1` | `u8` | `has_curtain` | `0x00` ends the `25B` record; `0x01` appends `curtain_open: u8, curtain_inside: u8` |
+
+#### `IsoWindow` Record (`object_flags = 0x02`, `class_id = 0x1a`, `obh = 0x00`)
+
+| Offset (after `IsoObject`) | Width | Type | Field | Notes |
+| ---: | ---: | --- | --- | --- |
+| `0` | `1` | `u8` | `open` | `0x00` = closed |
+| `1` | `1` | `u8` | `north` | `0x01` = `windowN`, `0x00` = `windowW` |
+| `2..6` | `4` | `i32 BE` | `health` | `50` (`0x00000032`) |
+| `6..10` | `4` | `[u8; 4]` | `locked`, `perma_locked`, `destroyed`, `glass_removed` | `perma_locked = 1` when `WindowLocked` property present |
+| `10..30` | `20` | `4 × (u8, i32 BE)` | `open`, `closed`, `smashed`, `glass_removed` sprites | Presence byte `0x01` + `sprite_id + offset` (`OpenTileOffset`, `0`, `SmashedTileOffset`, `GlassRemovedOffset`) |
+| `30..34` | `4` | `i32 BE` | `max_health` | `50` (`0x00000032`) |
+
+#### `IsoTree` Record (`object_flags = 0x00`, `class_id = 0x1c`)
+
+- `2` bytes after `IsoObject`: `logs: u8` (`[1, 1, 2, 3, 4, 5, 6, 8][tree_size - 1]`), `size: u8` (`max((logs - 1) * 8, 4)`).
+
+#### Square Object Ordering & `obj_index` Alignment
+
+- `FloorOverlay` tiles attach to the square's first `solidfloor` object via `obh |= 0x01/0x03`, and `WallOverlay` tiles attach to the last wall object matching `attachedN`/`attachedW`/`attachedSE` rather than occupying separate `IsoGridSquare.Objects` slots.
+- Replacing duplicate `diamondFloor` tiles in-place and attaching overlays keeps every door's and container's 0-based `obj_index` aligned with stock Build `42.23.0` (`0x007a` `ObjectChange` / `0x0078` `ContainerID`).
+

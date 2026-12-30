@@ -258,6 +258,8 @@ pub struct LotSquareTiles {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedDoor {
     pub square: SquareCoord,
+    /// Exact 0-based index of this door inside its square's serialized `IsoGridSquare` object list.
+    pub obj_index: u16,
     pub north: bool,
     pub sprite_name: String,
 }
@@ -266,6 +268,11 @@ pub struct ExtractedDoor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedContainer {
     pub square: SquareCoord,
+    /// Exact 0-based index of the owning object inside its square's serialized `IsoGridSquare` object list.
+    pub obj_index: u16,
+    /// Container compartment index on the owning object (`0` for primary container, `1` for secondary
+    /// such as a fridge `"freezer"` when synthesized with `TileDefinitions`; matches `obj_index` in raw
+    /// `.lotpack` extraction without tile definitions).
     pub index: u16,
     pub container_type: String,
     pub sprite_name: String,
@@ -706,6 +713,7 @@ pub fn parse_lotpack_chunk_indexed(
                 if let Some(north) = classify_door_sprite(sprite_name) {
                     doors.push(ExtractedDoor {
                         square: local_sq,
+                        obj_index: obj_idx as u16,
                         north,
                         sprite_name: sprite_name.clone(),
                     });
@@ -713,6 +721,7 @@ pub fn parse_lotpack_chunk_indexed(
                 if let Some(container_type) = classify_container_sprite(sprite_name) {
                     containers.push(ExtractedContainer {
                         square: local_sq,
+                        obj_index: obj_idx as u16,
                         index: obj_idx as u16,
                         container_type: container_type.to_owned(),
                         sprite_name: sprite_name.clone(),
@@ -767,6 +776,7 @@ pub fn extract_chunk_features(
             if let Some(north) = classify_door_sprite(sprite_name) {
                 doors.push(ExtractedDoor {
                     square: world_sq,
+                    obj_index: obj_idx as u16,
                     north,
                     sprite_name: sprite_name.clone(),
                 });
@@ -774,6 +784,7 @@ pub fn extract_chunk_features(
             if let Some(container_type) = classify_container_sprite(sprite_name) {
                 containers.push(ExtractedContainer {
                     square: world_sq,
+                    obj_index: obj_idx as u16,
                     index: obj_idx as u16,
                     container_type: container_type.to_owned(),
                     sprite_name: sprite_name.clone(),
@@ -1125,18 +1136,23 @@ mod tests {
         // Door frame and lighting_indoor must NOT be classified as doors.
         assert_eq!(decoded.doors.len(), 2);
         assert_eq!(decoded.doors[0].square, SquareCoord { x: 0, y: 0, z: 0 });
+        assert_eq!(decoded.doors[0].obj_index, 2);
         assert!(decoded.doors[0].north);
         assert_eq!(decoded.doors[0].sprite_name, "fixtures_doors_01_5");
         assert_eq!(decoded.doors[1].square, SquareCoord { x: 0, y: 0, z: 1 });
+        assert_eq!(decoded.doors[1].obj_index, 0);
         assert!(decoded.doors[1].north);
         assert_eq!(decoded.doors[1].sprite_name, "walls_garage_01_3");
 
         assert_eq!(decoded.containers.len(), 3);
         assert_eq!(decoded.containers[0].container_type, "fridge");
+        assert_eq!(decoded.containers[0].obj_index, 1);
         assert_eq!(decoded.containers[0].index, 1);
         assert_eq!(decoded.containers[1].container_type, "counter");
+        assert_eq!(decoded.containers[1].obj_index, 2);
         assert_eq!(decoded.containers[1].index, 2);
         assert_eq!(decoded.containers[2].container_type, "crate");
+        assert_eq!(decoded.containers[2].obj_index, 3);
         assert_eq!(decoded.containers[2].index, 3);
 
         // Verify global projection for chunk (1336, 1172)

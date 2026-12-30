@@ -8,12 +8,14 @@ pub mod lotpack;
 pub mod map;
 pub mod script;
 pub mod spawnpoints;
+pub mod tiles;
 pub mod zlib;
 
 pub use catalog::{CatalogLoadReport, CatalogLoadWarning, ItemCatalog, ItemDef};
 pub use chunk::{
-    DEFAULT_CELL_CACHE_CAPACITY, ISO_CHUNK_OUTER_HEADER_LEN, NativeMapLoader, SynthesizedChunk,
-    WORLD_VERSION_42_23, build_flat_chunk_42_23, resolve_sprite_id, synthesize_chunk_42_23,
+    ChunkVerifyStats, DEFAULT_CELL_CACHE_CAPACITY, ISO_CHUNK_OUTER_HEADER_LEN, NativeMapLoader,
+    SynthesizedChunk, WORLD_VERSION_42_23, build_flat_chunk_42_23, resolve_sprite_id,
+    synthesize_chunk_42_23, synthesize_chunk_42_23_with_tiles, verify_iso_chunk_42_23,
 };
 pub use error::FormatError;
 pub use ini::{MAX_INI_BYTES, PzServerIni};
@@ -38,5 +40,11 @@ pub use script::{
 pub use spawnpoints::{
     MAX_SPAWNPOINT_PROFESSIONS, MAX_SPAWNPOINTS_BYTES, MAX_SPAWNPOINTS_PER_PROFESSION, SpawnPoint,
     load_spawnpoints_file, parse_spawnpoints_lua,
+};
+pub use tiles::{
+    JUMBO_TREE_SYNTHETIC_ID, JUMBO_TREE_SYNTHETIC_NAME, MAX_PROPS_PER_TILE,
+    MAX_TILE_PROP_LINE_BYTES, MAX_TILES_FILE_BYTES, MAX_TILES_PER_TILESET, MAX_TILESETS_PER_FILE,
+    MAX_TOTAL_SPRITES, TILES_MAGIC, TileDefinitions, TileSpriteDef, WALL_EDGE_NORTH, WALL_EDGE_SE,
+    WALL_EDGE_WEST,
 };
 pub use zlib::{adler32, crc32_ieee, decode_zlib_stored, encode_zlib_stored};
