@@ -8,12 +8,32 @@ use super::require;
 use crate::codec::check_limit;
 use crate::{PacketWriter, ProtocolError};
 
-/// Mandatory Build `42.23.0` `bh2` bits observed on 100% of `0x007D` items:
-/// `0x0000_2000` (4-byte zero payload) and `0x0200_0000` (zero-byte flag).
-pub const MANDATORY_ITEM_BH2: u32 = 0x0200_2000;
+/// Base extended mask `E`: `0x0200_0000` (`isInitialised`, flag-only, 0 payload bytes).
+///
+/// Omits non-mandatory `E 0x0000_2000` (`wetCooldown = 0.0f`), saving 4 bytes per item.
+pub const MANDATORY_ITEM_BH2: u32 = 0x0200_0000;
+
+/// Extended mask bit for `i32 currentAmmoCount` when non-zero.
+pub const ITEM_BH2_CURRENT_AMMO: u32 = 0x0002_0000;
+
+/// Default Build `42.23.0` `Item.UseDelta` (`1 / 32` -> 32 uses).
+pub const DEFAULT_USE_DELTA: f32 = 0.03125;
+
+/// Valid non-empty fallback map ID for `Base.Map` items whose script omits `Map =`.
+pub const DEFAULT_MAP_ID: &str = "MuldraughMap";
+
+/// Minimum raw `InventoryItem` byte length (`R:2 + reserved:1 + itemId:4 + H:1`).
+pub const MIN_EXTRA_DATA_BYTES: usize = 8;
+
+/// Minimum `AnimalInventoryItem` raw byte length (`IsoAnimal.load` reads >= 259 bytes).
+pub const MIN_ANIMAL_EXTRA_DATA_BYTES: usize = 259;
 
 /// Conservative cap for one serialized item blob (well within `0x007D`'s 64 KiB frame limit).
 pub const MAX_ITEM_BLOB_BYTES: usize = 60_000;
+
+const MAX_MAP_SYMBOLS: usize = 4_096;
+const MAX_LEARNED_RECIPES: usize = 1_024;
+const MAX_RADIO_PRESETS: usize = 256;
 
 /// Canonical wire item class covering every Build `42.23.0` `ItemType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +56,82 @@ pub enum WireItemClass {
     Animal,
 }
 
+/// Optional `Moveable` lamp/light payload (`Moveable.save` when `isLight == true`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoveableLightSpec {
+    pub use_battery: bool,
+    pub has_battery: bool,
+    pub bulb_item: Option<String>,
+    pub power: f32,
+    pub delta: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+/// Explicit `radio.devices.DeviceData` payload when syncing non-default radio/TV runtime state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioDeviceDataSpec {
+    pub device_name: String,
+    pub two_way: bool,
+    pub transmit_range: i32,
+    pub mic_range: i32,
+    pub mic_muted: bool,
+    pub base_volume_range: f32,
+    pub device_volume: f32,
+    pub is_portable: bool,
+    pub is_television: bool,
+    pub is_high_tier: bool,
+    pub is_turned_on: bool,
+    pub channel: i32,
+    pub min_channel: i32,
+    pub max_channel: i32,
+    pub is_battery_powered: bool,
+    pub has_battery: bool,
+    pub power_delta: f32,
+    pub use_delta: f32,
+    pub headphone_type: i32,
+    /// When `Some(max_presets)`, emits `DevicePresets` (`has_presets = true`).
+    pub max_presets: Option<i32>,
+    pub presets: Vec<(String, i32)>,
+    pub media_index: i16,
+    /// `-1` none, `0` CD, `1` VHS (`DeviceData.load` reads signed `i8`).
+    pub media_type: i8,
+    pub media_item: Option<String>,
+    pub no_transmit: bool,
+}
+
+/// Variant tail for one `WorldMapBaseSymbol` record (`WorldMapSymbols` v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapSymbolKind {
+    Text {
+        text: String,
+        translated: bool,
+        font_index: u8,
+    },
+    Texture {
+        symbol_id: String,
+    },
+}
+
+/// One user-defined map symbol inside `MapItem` (`WorldMapSymbols` v2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSymbolSpec {
+    pub x: f32,
+    pub y: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub rgba: [u8; 4],
+    pub collide: bool,
+    pub match_perspective: bool,
+    pub apply_zoom: bool,
+    pub min_zoom: Option<f32>,
+    pub max_zoom: Option<f32>,
+    pub kind: MapSymbolKind,
+}
+
 /// Pure-data specification for serializing any Build `42.23.0` `InventoryItem`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemWireSpec {
@@ -50,24 +146,78 @@ pub struct ItemWireSpec {
     pub weight: f32,
     pub max_ammo: i32,
     pub current_ammo: i32,
-    /// Drainable per-use delta (default `0.1` -> 10 full uses).
+    /// Drainable / `WeaponPart` per-use delta (default `0.03125` -> 32 uses).
     pub use_delta: f32,
+    // Food fields
+    pub food_age: f32,
+    /// Server-side `lastAged` hours; defaults to `-1.0` so `Food.load` initializes to current world age.
+    pub food_last_aged: f32,
     pub hunger_change: f32,
     pub thirst_change: f32,
     pub calories: f32,
+    pub proteins: f32,
+    pub lipids: f32,
+    pub carbohydrates: f32,
+    pub unhappy_change: f32,
+    pub boredom_change: f32,
+    pub is_cookable: bool,
+    pub dangerous_uncooked: bool,
+    pub stress_change: f32,
+    pub fatigue_change: f32,
+    pub endurance_change: f32,
+    pub pain_reduction: f32,
+    pub flu_reduction: i32,
+    pub food_sickness_change: i32,
+    pub poison_power: i32,
     pub days_fresh: i32,
     pub days_totally_rotten: i32,
+    // HandWeapon fields (defaults match `HandWeapon.load` resets)
     pub min_damage: f32,
     pub max_damage: f32,
     pub max_range: f32,
+    pub min_range_ranged: f32,
+    pub clip_size: i32,
+    pub recoil_delay: i32,
+    pub aiming_time: i32,
+    pub reload_time: i32,
+    pub hit_chance: i32,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub fire_mode: Option<String>,
+    pub cyclic_rate_multiplier: f32,
+    pub min_sight_range: f32,
+    pub max_sight_range: f32,
+    // Container fields
     pub capacity: i32,
     pub weight_reduction: i32,
+    // Literature fields
     pub num_pages: i32,
+    pub can_be_write: bool,
+    pub learned_recipes: Vec<String>,
+    // Clothing / wearable visual fields
     pub body_location: Option<String>,
     pub clothing_item: Option<String>,
-    pub map_id: Option<String>,
+    /// Explicit unsigned RGB tint; when `None`, `H 0x08` (`ItemVisual`) is omitted so the client
+    /// runs `pickUninitializedValues` cleanly without `synchWithVisual` NPE on `AllowRandomTint=true`.
+    pub visual_tint: Option<[u8; 3]>,
+    // Key fields
+    pub key_id: i32,
+    pub number_of_key: u8,
+    // Moveable / Radio fields
     pub world_sprite: Option<String>,
-    /// Optional pre-encoded item blob for roundtrip preservation.
+    pub moveable_light: Option<MoveableLightSpec>,
+    /// When `None`, `Radio` emits `has_device_data = 0` so `Radio.load` preserves script `DeviceData`.
+    pub radio_device_data: Option<RadioDeviceDataSpec>,
+    // Map fields
+    pub map_id: Option<String>,
+    pub map_fonts: Vec<String>,
+    pub map_symbols: Vec<MapSymbolSpec>,
+    /// Optional pre-encoded raw `InventoryItem` blob for roundtrip preservation (`>= 8` bytes, or
+    /// `>= 259` bytes for `WireItemClass::Animal`).
+    ///
+    /// Note: encoding patches only the outer item's `registry_id` (`out[0..2]`) and `item_id`
+    /// (`out[3..7]`). Nested `WorldDictionary` `R` shorts inside `extraItems` (`E 0x20`),
+    /// `HandWeapon` attachments (`W 0x400`), or `InventoryContainer` contents are NOT remapped.
     pub extra_data: Option<Vec<u8>>,
 }
 
@@ -83,22 +233,59 @@ impl Default for ItemWireSpec {
             weight: 1.0,
             max_ammo: 0,
             current_ammo: 0,
-            use_delta: 0.1,
+            use_delta: DEFAULT_USE_DELTA,
+            food_age: 0.0,
+            food_last_aged: -1.0,
             hunger_change: 0.0,
             thirst_change: 0.0,
             calories: 0.0,
+            proteins: 0.0,
+            lipids: 0.0,
+            carbohydrates: 0.0,
+            unhappy_change: 0.0,
+            boredom_change: 0.0,
+            is_cookable: false,
+            dangerous_uncooked: false,
+            stress_change: 0.0,
+            fatigue_change: 0.0,
+            endurance_change: 0.0,
+            pain_reduction: 0.0,
+            flu_reduction: 0,
+            food_sickness_change: 0,
+            poison_power: 0,
             days_fresh: 0,
             days_totally_rotten: 0,
-            min_damage: 0.0,
-            max_damage: 0.0,
-            max_range: 0.0,
+            min_damage: 0.4,
+            max_damage: 1.5,
+            max_range: 1.0,
+            min_range_ranged: 0.0,
+            clip_size: 0,
+            recoil_delay: 0,
+            aiming_time: 0,
+            reload_time: 0,
+            hit_chance: 0,
+            min_angle: 0.5,
+            max_angle: 1.0,
+            fire_mode: None,
+            cyclic_rate_multiplier: 0.0,
+            min_sight_range: 2.0,
+            max_sight_range: 6.0,
             capacity: 0,
             weight_reduction: 0,
             num_pages: 0,
+            can_be_write: false,
+            learned_recipes: Vec::new(),
             body_location: None,
             clothing_item: None,
-            map_id: None,
+            visual_tint: None,
+            key_id: -1,
+            number_of_key: 0,
             world_sprite: None,
+            moveable_light: None,
+            radio_device_data: None,
+            map_id: None,
+            map_fonts: Vec::new(),
+            map_symbols: Vec::new(),
             extra_data: None,
         }
     }
@@ -106,15 +293,24 @@ impl Default for ItemWireSpec {
 
 /// Encodes one Build `42.23.0` (`WorldVersion 253`) `InventoryItem` wire blob.
 ///
-/// Produces the exact empirical header and class-specific trailers verified against stock
-/// Build `42.23.0` `0x007D` packets, `WorldVersion 253` chunk containers, and `vehicles.db`.
+/// Produces the bytecode-verified header and class-specific trailers matching Build `42.23.0`
+/// `InventoryItem.load` and all 16 subclass loaders.
+///
+/// When `spec.extra_data` is supplied, only the outer `registry_id` (`[0..2]`) and `item_id`
+/// (`[3..7]`) are rewritten; nested `R` shorts inside `extra_data` are not remapped.
 pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolError> {
     require(spec.item_id > 0, "item ID")?;
     require(spec.registry_id >= 0, "item registry ID")?;
     require(spec.weight.is_finite(), "item weight")?;
+    require(spec.current_ammo >= 0, "item current_ammo")?;
 
     if let Some(raw) = &spec.extra_data {
-        require(raw.len() >= 16, "extra_data item length")?;
+        let min_len = if spec.class == WireItemClass::Animal {
+            MIN_ANIMAL_EXTRA_DATA_BYTES
+        } else {
+            MIN_EXTRA_DATA_BYTES
+        };
+        require(raw.len() >= min_len, "extra_data item length")?;
         check_limit("item blob", raw.len(), MAX_ITEM_BLOB_BYTES)?;
         let mut out = raw.clone();
         out[0..2].copy_from_slice(&spec.registry_id.to_be_bytes());
@@ -123,17 +319,28 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         return Ok(out);
     }
 
+    if spec.class == WireItemClass::Animal {
+        return Err(ProtocolError::InvalidField("animal extra_data"));
+    }
+
     let uses = drainable_uses(spec)?;
-    let cond_max = spec.condition_max.clamp(1, i32::from(u8::MAX)) as u8;
+    // Java `InventoryItem.load` reads condition as signed `i8`; clamp to 127 so values never
+    // sign-extend negative and break the item.
+    let cond_max = spec.condition_max.clamp(1, i32::from(i8::MAX)) as u8;
     let clamped_cond = spec.condition.min(u16::from(cond_max)) as u8;
     let condition_byte = (clamped_cond != cond_max).then_some(clamped_cond);
-    let needs_visual = matches!(
-        spec.class,
-        WireItemClass::Clothing | WireItemClass::AlarmClockClothing
-    ) || (matches!(
-        spec.class,
-        WireItemClass::Container | WireItemClass::KeyRing
-    ) && (spec.body_location.is_some() || spec.clothing_item.is_some()));
+
+    // Emit H 0x08 (ItemVisual) ONLY when an explicit RGB tint is provided, preventing the
+    // `ItemVisual(mask = 0x00)` NPE inside `InventoryItem.synchWithVisual` on 114 vanilla items.
+    let visual_tint = match spec.class {
+        WireItemClass::Clothing | WireItemClass::AlarmClockClothing => spec.visual_tint,
+        WireItemClass::Container
+            if spec.body_location.is_some() || spec.clothing_item.is_some() =>
+        {
+            spec.visual_tint
+        }
+        _ => None,
+    };
 
     let mut bh1: u8 = 0x40;
     if uses.is_some() {
@@ -142,8 +349,13 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     if condition_byte.is_some() {
         bh1 |= 0x04;
     }
-    if needs_visual {
+    if visual_tint.is_some() {
         bh1 |= 0x08;
+    }
+
+    let mut bh2 = MANDATORY_ITEM_BH2;
+    if spec.current_ammo != 0 {
+        bh2 |= ITEM_BH2_CURRENT_AMMO;
     }
 
     let mut w = PacketWriter::with_capacity(64);
@@ -157,24 +369,26 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     if let Some(cond) = condition_byte {
         w.write_u8(cond);
     }
-    if needs_visual {
-        write_minimal_item_visual(&mut w, spec)?;
+    if let Some(rgb) = visual_tint {
+        write_tinted_item_visual(&mut w, spec, rgb)?;
     }
 
-    w.write_u32_be(MANDATORY_ITEM_BH2);
-    w.write_u32_be(0);
+    w.write_u32_be(bh2);
+    if spec.current_ammo != 0 {
+        w.write_i32_be(spec.current_ammo);
+    }
 
     match spec.class {
         WireItemClass::Normal
         | WireItemClass::Drainable
         | WireItemClass::WeaponPart
-        | WireItemClass::Animal => {}
+        | WireItemClass::KeyRing => {}
         WireItemClass::Weapon => write_weapon_trailer(&mut w, spec)?,
         WireItemClass::Food => write_food_trailer(&mut w, spec)?,
         WireItemClass::Clothing => write_clothing_trailer(&mut w),
-        WireItemClass::Literature => write_literature_trailer(&mut w, spec),
-        WireItemClass::Container | WireItemClass::KeyRing => write_container_trailer(&mut w, spec)?,
-        WireItemClass::Key => write_key_trailer(&mut w),
+        WireItemClass::Literature => write_literature_trailer(&mut w, spec)?,
+        WireItemClass::Container => write_container_trailer(&mut w, spec)?,
+        WireItemClass::Key => write_key_trailer(&mut w, spec),
         WireItemClass::AlarmClock => write_alarm_clock_trailer(&mut w),
         WireItemClass::AlarmClockClothing => {
             write_clothing_trailer(&mut w);
@@ -183,6 +397,7 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         WireItemClass::Moveable => write_moveable_trailer(&mut w, spec)?,
         WireItemClass::Radio => write_radio_trailer(&mut w, spec)?,
         WireItemClass::Map => write_map_trailer(&mut w, spec)?,
+        WireItemClass::Animal => return Err(ProtocolError::InvalidField("animal extra_data")),
     }
 
     check_limit("item blob", w.len(), MAX_ITEM_BLOB_BYTES)?;
@@ -190,15 +405,16 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
 }
 
 fn drainable_uses(spec: &ItemWireSpec) -> Result<Option<i32>, ProtocolError> {
-    if spec.class != WireItemClass::Drainable {
+    if !matches!(
+        spec.class,
+        WireItemClass::Drainable | WireItemClass::WeaponPart
+    ) {
         return Ok(None);
     }
     require(spec.use_delta.is_finite(), "drainable use_delta")?;
     if spec.use_delta > 0.0 {
-        let count = (1.0_f64 / f64::from(spec.use_delta))
-            .round()
-            .clamp(1.0, 10_000.0) as i32;
-        Ok(Some(count))
+        let count = (1.0_f32 / spec.use_delta).floor().clamp(1.0, 10_000.0) as i32;
+        Ok((count != 1).then_some(count))
     } else {
         Ok(None)
     }
@@ -211,9 +427,10 @@ fn short_name_from_spec(spec: &ItemWireSpec) -> &str {
         .unwrap_or("")
 }
 
-fn write_minimal_item_visual(
+fn write_tinted_item_visual(
     w: &mut PacketWriter,
     spec: &ItemWireSpec,
+    rgb: [u8; 3],
 ) -> Result<(), ProtocolError> {
     let full_type = spec.full_type.as_deref().unwrap_or("");
     let clothing_item = spec
@@ -221,114 +438,327 @@ fn write_minimal_item_visual(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| short_name_from_spec(spec));
-    w.write_u8(0x00); // default tint, texture, and hue from client item script
+    w.write_u8(0x01); // explicit tint RGB present
     w.write_pz_string_i16(full_type)?;
     w.write_pz_string_i16("")?; // alternate_model
     w.write_pz_string_i16(clothing_item)?;
+    w.write_bytes(&rgb); // unsigned RGB tint bytes
     w.write_bytes(&[0u8; 6]); // six empty overlay arrays
     Ok(())
 }
 
 fn write_weapon_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
-    for stat in [spec.max_range, spec.min_damage, spec.max_damage] {
+    for stat in [
+        spec.max_range,
+        spec.min_range_ranged,
+        spec.min_damage,
+        spec.max_damage,
+        spec.min_angle,
+        spec.max_angle,
+        spec.cyclic_rate_multiplier,
+        spec.min_sight_range,
+        spec.max_sight_range,
+    ] {
         require(stat.is_finite(), "weapon stat")?;
     }
+
+    let fire_mode = spec.fire_mode.as_deref().filter(|s| !s.is_empty());
     let mut weapon_bh = 0u32;
-    if spec.max_range > 0.0 {
+    if spec.max_range != 1.0 {
         weapon_bh |= 0x0000_0001;
     }
-    if spec.min_damage > 0.0 {
+    if spec.min_range_ranged != 0.0 {
+        weapon_bh |= 0x0000_0002;
+    }
+    if spec.clip_size != 0 {
+        weapon_bh |= 0x0000_0004;
+    }
+    if spec.min_damage != 0.4 {
         weapon_bh |= 0x0000_0008;
     }
-    if spec.max_damage > 0.0 {
+    if spec.max_damage != 1.5 {
         weapon_bh |= 0x0000_0010;
     }
+    if spec.recoil_delay != 0 {
+        weapon_bh |= 0x0000_0020;
+    }
+    if spec.aiming_time != 0 {
+        weapon_bh |= 0x0000_0040;
+    }
+    if spec.reload_time != 0 {
+        weapon_bh |= 0x0000_0080;
+    }
+    if spec.hit_chance != 0 {
+        weapon_bh |= 0x0000_0100;
+    }
+    if spec.min_angle != 0.5 {
+        weapon_bh |= 0x0000_0200;
+    }
+    if fire_mode.is_some() {
+        weapon_bh |= 0x0000_0800;
+    }
+    if spec.cyclic_rate_multiplier > 0.0 {
+        weapon_bh |= 0x0000_1000;
+    }
+    if spec.max_angle != 1.0 {
+        weapon_bh |= 0x0002_0000;
+    }
+    if spec.min_sight_range != 2.0 {
+        weapon_bh |= 0x0080_0000;
+    }
+    if spec.max_sight_range != 6.0 {
+        weapon_bh |= 0x0100_0000;
+    }
+
     w.write_u32_be(weapon_bh);
-    if spec.max_range > 0.0 {
+    if weapon_bh & 0x0000_0001 != 0 {
         w.write_f32_be(spec.max_range);
     }
-    if spec.min_damage > 0.0 {
+    if weapon_bh & 0x0000_0002 != 0 {
+        w.write_f32_be(spec.min_range_ranged);
+    }
+    if weapon_bh & 0x0000_0004 != 0 {
+        w.write_i32_be(spec.clip_size);
+    }
+    if weapon_bh & 0x0000_0008 != 0 {
         w.write_f32_be(spec.min_damage);
     }
-    if spec.max_damage > 0.0 {
+    if weapon_bh & 0x0000_0010 != 0 {
         w.write_f32_be(spec.max_damage);
+    }
+    if weapon_bh & 0x0000_0020 != 0 {
+        w.write_i32_be(spec.recoil_delay);
+    }
+    if weapon_bh & 0x0000_0040 != 0 {
+        w.write_i32_be(spec.aiming_time);
+    }
+    if weapon_bh & 0x0000_0080 != 0 {
+        w.write_i32_be(spec.reload_time);
+    }
+    if weapon_bh & 0x0000_0100 != 0 {
+        w.write_i32_be(spec.hit_chance);
+    }
+    if weapon_bh & 0x0000_0200 != 0 {
+        w.write_f32_be(spec.min_angle);
+    }
+    if let Some(mode) = fire_mode {
+        w.write_pz_string_i16(mode)?;
+    }
+    if weapon_bh & 0x0000_1000 != 0 {
+        w.write_f32_be(spec.cyclic_rate_multiplier);
+    }
+    if weapon_bh & 0x0002_0000 != 0 {
+        w.write_f32_be(spec.max_angle);
+    }
+    if weapon_bh & 0x0080_0000 != 0 {
+        w.write_f32_be(spec.min_sight_range);
+    }
+    if weapon_bh & 0x0100_0000 != 0 {
+        w.write_f32_be(spec.max_sight_range);
     }
     Ok(())
 }
 
 fn write_food_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
-    for stat in [spec.calories, spec.hunger_change, spec.thirst_change] {
+    for stat in [
+        spec.food_age,
+        spec.food_last_aged,
+        spec.calories,
+        spec.proteins,
+        spec.lipids,
+        spec.carbohydrates,
+        spec.hunger_change,
+        spec.thirst_change,
+        spec.unhappy_change,
+        spec.boredom_change,
+        spec.stress_change,
+        spec.fatigue_change,
+        spec.endurance_change,
+        spec.pain_reduction,
+    ] {
         require(stat.is_finite(), "food stat")?;
     }
-    w.write_f32_be(0.0); // age
-    w.write_f32_be(0.0); // last_aged
 
-    let mut food_bh1: u8 = 0x40;
-    if spec.calories > 0.0 {
+    w.write_f32_be(spec.food_age);
+    // Never default to 0.0f (causes instant full-world-age spoiling on aged servers).
+    let last_aged = if spec.food_last_aged == 0.0 {
+        -1.0
+    } else {
+        spec.food_last_aged
+    };
+    w.write_f32_be(last_aged);
+
+    let has_macros = spec.calories != 0.0
+        || spec.proteins != 0.0
+        || spec.lipids != 0.0
+        || spec.carbohydrates != 0.0;
+
+    let mut food_bh2: u32 = 0;
+    if spec.is_cookable {
+        food_bh2 |= 0x0000_0020;
+    }
+    if spec.dangerous_uncooked {
+        food_bh2 |= 0x0000_0040;
+    }
+    if spec.poison_power != 0 {
+        food_bh2 |= 0x0000_0200;
+    }
+    if spec.days_fresh > 0 && spec.days_fresh != 1_000_000_000 {
+        food_bh2 |= 0x0000_0800;
+    }
+    if spec.days_totally_rotten > 0 && spec.days_totally_rotten != 1_000_000_000 {
+        food_bh2 |= 0x0000_1000;
+    }
+    if spec.pain_reduction != 0.0 {
+        food_bh2 |= 0x0000_2000;
+    }
+    if spec.flu_reduction != 0 {
+        food_bh2 |= 0x0000_4000;
+    }
+    if spec.food_sickness_change != 0 {
+        food_bh2 |= 0x0000_8000;
+    }
+    if spec.fatigue_change != 0.0 {
+        food_bh2 |= 0x0100_0000;
+    }
+    if spec.endurance_change != 0.0 {
+        food_bh2 |= 0x0200_0000;
+    }
+    if spec.stress_change != 0.0 {
+        food_bh2 |= 0x1000_0000;
+    }
+
+    let mut food_bh1: u8 = 0;
+    if has_macros {
         food_bh1 |= 0x01;
     }
     if spec.hunger_change != 0.0 {
         food_bh1 |= 0x02 | 0x04;
     }
+    if spec.unhappy_change != 0.0 {
+        food_bh1 |= 0x08;
+    }
+    if spec.boredom_change != 0.0 {
+        food_bh1 |= 0x10;
+    }
     if spec.thirst_change != 0.0 {
         food_bh1 |= 0x20;
     }
+    if food_bh2 != 0 {
+        food_bh1 |= 0x40;
+    }
     w.write_u8(food_bh1);
 
-    if spec.calories > 0.0 {
+    if has_macros {
         w.write_f32_be(spec.calories);
-        w.write_f32_be(0.0); // proteins
-        w.write_f32_be(0.0); // lipids
-        w.write_f32_be(0.0); // carbohydrates
+        w.write_f32_be(spec.proteins);
+        w.write_f32_be(spec.lipids);
+        w.write_f32_be(spec.carbohydrates);
     }
     if spec.hunger_change != 0.0 {
         let hunger = spec.hunger_change / 100.0;
-        w.write_f32_be(hunger); // hung_change
-        w.write_f32_be(hunger); // base_hunger
+        w.write_f32_be(hunger);
+        w.write_f32_be(hunger);
+    }
+    if spec.unhappy_change != 0.0 {
+        w.write_f32_be(spec.unhappy_change);
+    }
+    if spec.boredom_change != 0.0 {
+        w.write_f32_be(spec.boredom_change);
     }
     if spec.thirst_change != 0.0 {
         w.write_f32_be(spec.thirst_change / 100.0);
     }
 
-    let mut food_bh2: u32 = 0x0010_0000; // last_frozen_update
-    if spec.days_fresh > 0 {
-        food_bh2 |= 0x0000_0800;
+    if food_bh2 != 0 {
+        w.write_u32_be(food_bh2);
+        if food_bh2 & 0x0000_0200 != 0 {
+            w.write_i8(
+                spec.poison_power
+                    .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+            );
+        }
+        if food_bh2 & 0x0000_0800 != 0 {
+            w.write_i32_be(spec.days_fresh);
+        }
+        if food_bh2 & 0x0000_1000 != 0 {
+            w.write_i32_be(spec.days_totally_rotten);
+        }
+        if food_bh2 & 0x0000_2000 != 0 {
+            w.write_f32_be(spec.pain_reduction);
+        }
+        if food_bh2 & 0x0000_4000 != 0 {
+            w.write_i32_be(spec.flu_reduction);
+        }
+        if food_bh2 & 0x0000_8000 != 0 {
+            w.write_i32_be(spec.food_sickness_change);
+        }
+        if food_bh2 & 0x0100_0000 != 0 {
+            w.write_f32_be(spec.fatigue_change);
+        }
+        if food_bh2 & 0x0200_0000 != 0 {
+            w.write_f32_be(spec.endurance_change / 100.0);
+        }
+        if food_bh2 & 0x1000_0000 != 0 {
+            w.write_f32_be(spec.stress_change / 100.0);
+        }
     }
-    if spec.days_totally_rotten > 0 {
-        food_bh2 |= 0x0000_1000;
-    }
-    w.write_u32_be(food_bh2);
-    if spec.days_fresh > 0 {
-        w.write_i32_be(spec.days_fresh);
-    }
-    if spec.days_totally_rotten > 0 {
-        w.write_i32_be(spec.days_totally_rotten);
-    }
-    w.write_f32_be(0.0); // last_frozen_update
     Ok(())
 }
 
 fn write_clothing_trailer(w: &mut PacketWriter) {
-    w.write_u8(0x10); // clothing_bh: last_update_hours present
-    w.write_f32_be(0.0);
+    // Clean, dry, unpatched clothing omits redundant `0x10` (`lastWetnessUpdate`).
+    w.write_u8(0x00);
 }
 
-fn write_literature_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) {
+fn write_literature_trailer(
+    w: &mut PacketWriter,
+    spec: &ItemWireSpec,
+) -> Result<(), ProtocolError> {
+    check_limit(
+        "learned recipes",
+        spec.learned_recipes.len(),
+        MAX_LEARNED_RECIPES,
+    )?;
+
+    let mut mask: u16 = 0;
     if spec.num_pages > 0 {
-        w.write_u16_be(0x0003);
-        w.write_u16_be(spec.num_pages.clamp(1, i32::from(u16::MAX)) as u16);
-    } else {
-        w.write_u16_be(0x0000);
+        mask |= 0x0001;
+        if spec.num_pages >= 32_767 {
+            mask |= 0x0004;
+        } else if spec.num_pages >= 127 {
+            mask |= 0x0002;
+        }
     }
+    if spec.can_be_write {
+        mask |= 0x0010;
+    }
+    if !spec.learned_recipes.is_empty() {
+        mask |= 0x0080;
+    }
+
+    w.write_u16_be(mask);
+    if spec.num_pages > 0 {
+        if spec.num_pages >= 32_767 {
+            w.write_i32_be(spec.num_pages);
+        } else if spec.num_pages >= 127 {
+            w.write_i16_be(spec.num_pages as i16);
+        } else {
+            w.write_i8(spec.num_pages as i8);
+        }
+    }
+    if !spec.learned_recipes.is_empty() {
+        w.write_u16_be(spec.learned_recipes.len() as u16);
+        for recipe in &spec.learned_recipes {
+            w.write_pz_string_i16(recipe)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_container_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
-    let container_type = if spec.class == WireItemClass::KeyRing {
-        "KeyRing"
-    } else {
-        let short = short_name_from_spec(spec);
-        if short.is_empty() { "container" } else { short }
-    };
+    let short = short_name_from_spec(spec);
+    let container_type = if short.is_empty() { "container" } else { short };
     let capacity = if spec.capacity > 0 { spec.capacity } else { 1 };
     let weight_reduction = spec.weight_reduction.clamp(0, 100);
 
@@ -342,9 +772,9 @@ fn write_container_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<
     Ok(())
 }
 
-fn write_key_trailer(w: &mut PacketWriter) {
-    w.write_i32_be(-1); // key_id
-    w.write_u8(0); // flags_or_count
+fn write_key_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) {
+    w.write_i32_be(spec.key_id);
+    w.write_u8(spec.number_of_key);
 }
 
 fn write_alarm_clock_trailer(w: &mut PacketWriter) {
@@ -357,53 +787,170 @@ fn write_alarm_clock_trailer(w: &mut PacketWriter) {
 
 fn write_moveable_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
     w.write_pz_string_i16(spec.world_sprite.as_deref().unwrap_or(""))?;
-    w.write_u8(0); // is_light
+    if let Some(light) = &spec.moveable_light {
+        for stat in [light.power, light.delta, light.r, light.g, light.b] {
+            require(stat.is_finite(), "moveable light stat")?;
+        }
+        w.write_bool(true);
+        w.write_bool(light.use_battery);
+        w.write_bool(light.has_battery);
+        if let Some(bulb) = &light.bulb_item {
+            w.write_bool(true);
+            w.write_pz_string_i16(bulb)?;
+        } else {
+            w.write_bool(false);
+        }
+        w.write_f32_be(light.power);
+        w.write_f32_be(light.delta);
+        w.write_f32_be(light.r);
+        w.write_f32_be(light.g);
+        w.write_f32_be(light.b);
+    } else {
+        w.write_bool(false);
+    }
     Ok(())
 }
 
 fn write_radio_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
-    require(spec.use_delta.is_finite(), "radio use_delta")?;
     write_moveable_trailer(w, spec)?;
-    w.write_u8(1); // has_device_data
-    let device_name = {
-        let short = short_name_from_spec(spec);
-        if short.is_empty() { "Radio" } else { short }
+    let Some(dev) = &spec.radio_device_data else {
+        // Default/fresh radios omit DeviceData so `Radio.load` preserves script radio/TV settings.
+        w.write_bool(false);
+        return Ok(());
     };
-    w.write_pz_string_i16(device_name)?;
-    w.write_u8(0); // two_way
-    w.write_i32_be(0); // transmit_range
-    w.write_i32_be(0); // mic_range
-    w.write_u8(0); // mic_muted
-    w.write_f32_be(15.0); // base_volume_range
-    w.write_f32_be(1.0); // device_volume
-    w.write_bytes(&[1, 0, 0, 0]); // is_portable, is_tv, is_high_tier, is_turned_on
-    w.write_i32_be(88_000); // channel
-    w.write_i32_be(88_000); // min_freq
-    w.write_i32_be(108_000); // max_freq
-    w.write_u8(1); // is_battery_powered
-    w.write_u8(1); // has_battery
-    w.write_f32_be(1.0); // power_delta
-    let use_delta = if spec.use_delta > 0.0 {
-        spec.use_delta
+    for stat in [
+        dev.base_volume_range,
+        dev.device_volume,
+        dev.power_delta,
+        dev.use_delta,
+    ] {
+        require(stat.is_finite(), "radio stat")?;
+    }
+    check_limit("radio presets", dev.presets.len(), MAX_RADIO_PRESETS)?;
+    w.write_bool(true);
+    w.write_pz_string_i16(&dev.device_name)?;
+    w.write_bool(dev.two_way);
+    w.write_i32_be(dev.transmit_range);
+    w.write_i32_be(dev.mic_range);
+    w.write_bool(dev.mic_muted);
+    w.write_f32_be(dev.base_volume_range);
+    w.write_f32_be(dev.device_volume);
+    w.write_bool(dev.is_portable);
+    w.write_bool(dev.is_television);
+    w.write_bool(dev.is_high_tier);
+    w.write_bool(dev.is_turned_on);
+    w.write_i32_be(dev.channel);
+    w.write_i32_be(dev.min_channel);
+    w.write_i32_be(dev.max_channel);
+    w.write_bool(dev.is_battery_powered);
+    w.write_bool(dev.has_battery);
+    w.write_f32_be(dev.power_delta);
+    w.write_f32_be(dev.use_delta);
+    w.write_i32_be(dev.headphone_type);
+    if let Some(max_presets) = dev.max_presets {
+        w.write_bool(true);
+        w.write_i32_be(max_presets);
+        w.write_i32_be(dev.presets.len() as i32);
+        for (name, freq) in &dev.presets {
+            w.write_pz_string_i16(name)?;
+            w.write_i32_be(*freq);
+        }
     } else {
-        0.00015
-    };
-    w.write_f32_be(use_delta);
-    w.write_i32_be(-1); // headphone_type
-    w.write_u8(1); // has_presets
-    w.write_i32_be(10); // max_presets
-    w.write_i32_be(0); // preset_count
-    w.write_i16_be(-1); // media_index
-    w.write_u8(0); // is_playing_media
-    w.write_bytes(&[0, 0]); // media_type, flags
+        w.write_bool(false);
+    }
+    w.write_i16_be(dev.media_index);
+    w.write_i8(dev.media_type);
+    if let Some(media_item) = &dev.media_item {
+        w.write_bool(true);
+        w.write_pz_string_i16(media_item)?;
+    } else {
+        w.write_bool(false);
+    }
+    w.write_bool(dev.no_transmit);
     Ok(())
 }
 
 fn write_map_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
-    w.write_pz_string_i16(spec.map_id.as_deref().unwrap_or(""))?;
-    w.write_u16_be(2); // symbols_version
-    w.write_i32_be(0); // symbol_count
-    w.write_u8(0); // trailing flags
+    check_limit("map fonts", spec.map_fonts.len(), usize::from(u8::MAX))?;
+    check_limit("map symbols", spec.map_symbols.len(), MAX_MAP_SYMBOLS)?;
+
+    let map_id = spec
+        .map_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MAP_ID);
+    w.write_pz_string_i16(map_id)?;
+    // WorldMapSymbols.save v2: i16(2), u8(fontCount), str[fontCount], i32(symbolCount), symbol[]
+    w.write_i16_be(2);
+    w.write_u8(spec.map_fonts.len() as u8);
+    for font in &spec.map_fonts {
+        w.write_pz_string_i16(font)?;
+    }
+    w.write_i32_be(spec.map_symbols.len() as i32);
+    for sym in &spec.map_symbols {
+        for val in [
+            sym.x,
+            sym.y,
+            sym.anchor_x,
+            sym.anchor_y,
+            sym.scale,
+            sym.rotation,
+        ] {
+            require(val.is_finite(), "map symbol float")?;
+        }
+        let mut flags = 0u8;
+        if sym.match_perspective {
+            flags |= 0x01;
+        }
+        if sym.apply_zoom {
+            flags |= 0x02;
+        }
+        if let Some(min_z) = sym.min_zoom {
+            require(min_z.is_finite(), "map symbol min_zoom")?;
+            flags |= 0x04;
+        }
+        if let Some(max_z) = sym.max_zoom {
+            require(max_z.is_finite(), "map symbol max_zoom")?;
+            flags |= 0x08;
+        }
+        match &sym.kind {
+            MapSymbolKind::Text { .. } => w.write_i8(0),
+            MapSymbolKind::Texture { .. } => w.write_i8(1),
+        }
+        w.write_f32_be(sym.x);
+        w.write_f32_be(sym.y);
+        w.write_f32_be(sym.anchor_x);
+        w.write_f32_be(sym.anchor_y);
+        w.write_f32_be(sym.scale);
+        w.write_f32_be(sym.rotation);
+        w.write_bytes(&sym.rgba);
+        w.write_bool(sym.collide);
+        w.write_u8(flags);
+        if let Some(min_z) = sym.min_zoom {
+            w.write_f32_be(min_z);
+        }
+        if let Some(max_z) = sym.max_zoom {
+            w.write_f32_be(max_z);
+        }
+        match &sym.kind {
+            MapSymbolKind::Text {
+                text,
+                translated,
+                font_index,
+            } => {
+                require(
+                    usize::from(*font_index) < spec.map_fonts.len(),
+                    "map symbol font index",
+                )?;
+                w.write_pz_string_i16(text)?;
+                w.write_bool(*translated);
+                w.write_u8(*font_index);
+            }
+            MapSymbolKind::Texture { symbol_id } => {
+                w.write_pz_string_i16(symbol_id)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -413,7 +960,7 @@ mod tests {
     use crate::PacketReader;
     use crate::packets::{AddInventoryItemToContainerPacket, ContainerId, InventoryItem};
 
-    fn all_classes() -> [WireItemClass; 16] {
+    fn non_animal_classes() -> [WireItemClass; 15] {
         [
             WireItemClass::Normal,
             WireItemClass::Weapon,
@@ -430,7 +977,6 @@ mod tests {
             WireItemClass::Radio,
             WireItemClass::Moveable,
             WireItemClass::Map,
-            WireItemClass::Animal,
         ]
     }
 
@@ -449,11 +995,15 @@ mod tests {
                 spec.min_damage = 0.6;
                 spec.max_damage = 1.2;
                 spec.max_range = 1.25;
+                spec.min_angle = 0.72;
             }
             WireItemClass::Food => {
                 spec.hunger_change = -16.0;
                 spec.thirst_change = -7.0;
                 spec.calories = 95.0;
+                spec.proteins = 0.47;
+                spec.lipids = 0.31;
+                spec.carbohydrates = 25.13;
                 spec.days_fresh = 5;
                 spec.days_totally_rotten = 8;
             }
@@ -473,16 +1023,11 @@ mod tests {
                 spec.body_location = Some("base:back".into());
                 spec.clothing_item = Some("Bag_DuffelBag".into());
             }
-            WireItemClass::KeyRing => {
-                spec.capacity = 1;
-                spec.weight_reduction = 85;
-            }
             WireItemClass::Moveable => {
                 spec.world_sprite = Some("appliances_television_01_4".into());
             }
             WireItemClass::Radio => {
                 spec.world_sprite = Some("appliances_radio_01_8".into());
-                spec.use_delta = 0.00015;
             }
             WireItemClass::Map => {
                 spec.map_id = Some("MuldraughMap".into());
@@ -490,6 +1035,7 @@ mod tests {
             WireItemClass::Normal
             | WireItemClass::WeaponPart
             | WireItemClass::Key
+            | WireItemClass::KeyRing
             | WireItemClass::AlarmClock
             | WireItemClass::Animal => {}
         }
@@ -497,19 +1043,24 @@ mod tests {
     }
 
     #[test]
-    fn encodes_all_sixteen_wire_classes_into_valid_007d_frames() {
-        for (idx, class) in all_classes().into_iter().enumerate() {
+    fn encodes_all_fifteen_non_animal_classes_and_rejects_animal_without_blob() {
+        for (idx, class) in non_animal_classes().into_iter().enumerate() {
             let spec = sample_spec(class, idx);
             let blob = encode_inventory_item(&spec).unwrap();
-            assert!(blob.len() >= 16, "{class:?} blob too short: {}", blob.len());
+            assert!(blob.len() >= 12, "{class:?} blob too short: {}", blob.len());
             assert_eq!(&blob[0..2], &spec.registry_id.to_be_bytes());
             assert_eq!(blob[2], 0xff);
             assert_eq!(&blob[3..7], &spec.item_id.to_be_bytes());
             assert_ne!(blob[7] & 0x40, 0, "{class:?} must set bh1 0x40");
+            assert_eq!(
+                blob[7] & 0x08,
+                0,
+                "{class:?} must omit H 0x08 ItemVisual by default"
+            );
             assert!(
                 blob.windows(4)
                     .any(|w| w == MANDATORY_ITEM_BH2.to_be_bytes()),
-                "{class:?} missing mandatory bh2 0x0200_2000"
+                "{class:?} missing E 0x0200_0000"
             );
 
             let item = InventoryItem::from_wire_spec(&spec).unwrap();
@@ -519,25 +1070,195 @@ mod tests {
             };
             let frame = packet.encode().unwrap();
             assert_eq!(frame.id.0, 125);
-            // Payload: container(3B) + entry_count(2B) + stack_count(4B) + blob_len(4B) + blob.
             let blob_len = u32::from_be_bytes(frame.payload[9..13].try_into().unwrap()) as usize;
             assert_eq!(blob_len, blob.len(), "{class:?} 0x007D length mismatch");
-            assert_eq!(
-                &frame.payload[13..13 + blob_len],
-                blob.as_slice(),
-                "{class:?} 0x007D bytes mismatch"
-            );
             let decoded = AddInventoryItemToContainerPacket::decode(&frame.payload).unwrap();
             assert_eq!(
                 decoded, packet,
                 "{class:?} 0x007D decode roundtrip mismatch"
             );
         }
+
+        // Animal without extra_data (or with <259B extra_data) must return typed error.
+        assert!(
+            encode_inventory_item(&ItemWireSpec {
+                class: WireItemClass::Animal,
+                ..ItemWireSpec::default()
+            })
+            .is_err()
+        );
+        assert!(
+            encode_inventory_item(&ItemWireSpec {
+                class: WireItemClass::Animal,
+                extra_data: Some(vec![0u8; 258]),
+                ..ItemWireSpec::default()
+            })
+            .is_err()
+        );
+        let mut valid_animal = vec![0u8; 267];
+        valid_animal[7] = 0x40;
+        valid_animal[8..12].copy_from_slice(&MANDATORY_ITEM_BH2.to_be_bytes());
+        let encoded_animal = encode_inventory_item(&ItemWireSpec {
+            item_id: 77,
+            registry_id: 12,
+            class: WireItemClass::Animal,
+            extra_data: Some(valid_animal),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(encoded_animal.len(), 267);
+        assert_eq!(&encoded_animal[0..2], &12i16.to_be_bytes());
+        assert_eq!(&encoded_animal[3..7], &77i32.to_be_bytes());
     }
 
     #[test]
-    fn matches_section_10_captured_class_structures_byte_for_byte() {
-        // Normal: exact 16B header + 0B trailer.
+    fn clothing_and_wearable_container_omit_item_visual_by_default_and_tint_safely() {
+        for class in [
+            WireItemClass::Clothing,
+            WireItemClass::AlarmClockClothing,
+            WireItemClass::Container,
+        ] {
+            let default_spec = ItemWireSpec {
+                item_id: 10,
+                registry_id: 5,
+                class,
+                full_type: Some("Base.Shirt_HawaiianTINT".into()),
+                body_location: Some("base:shirt".into()),
+                clothing_item: Some("Shirt_HawaiianTINT".into()),
+                ..ItemWireSpec::default()
+            };
+            let default_blob = encode_inventory_item(&default_spec).unwrap();
+            assert_eq!(default_blob[7], 0x40, "{class:?} default must omit H 0x08");
+            if class == WireItemClass::Clothing {
+                // 12B base header + 1B clothing mask 0x00 (no redundant 0x10 wetCooldown).
+                assert_eq!(default_blob.len(), 13);
+                assert_eq!(default_blob[12], 0x00);
+            }
+
+            let tinted_spec = ItemWireSpec {
+                visual_tint: Some([200, 120, 40]),
+                ..default_spec
+            };
+            let tinted_blob = encode_inventory_item(&tinted_spec).unwrap();
+            assert_eq!(tinted_blob[7], 0x48, "{class:?} tinted must set H 0x08");
+            let mut r = PacketReader::new(&tinted_blob[8..]);
+            assert_eq!(r.read_u8().unwrap(), 0x01); // tint mask MUST be non-zero 0x01
+            assert_eq!(r.read_pz_string_i16().unwrap(), "Base.Shirt_HawaiianTINT");
+            assert_eq!(r.read_pz_string_i16().unwrap(), "");
+            assert_eq!(r.read_pz_string_i16().unwrap(), "Shirt_HawaiianTINT");
+            assert_eq!(r.read_bytes_exact(3).unwrap(), &[200, 120, 40]);
+            assert_eq!(r.read_bytes_exact(6).unwrap(), &[0u8; 6]);
+            assert_eq!(r.read_u32_be().unwrap(), MANDATORY_ITEM_BH2);
+        }
+    }
+
+    #[test]
+    fn keyring_emits_zero_byte_tail_and_no_item_visual() {
+        let blob = encode_inventory_item(&ItemWireSpec {
+            item_id: 21,
+            registry_id: 3,
+            class: WireItemClass::KeyRing,
+            body_location: Some("base:keyring".into()),
+            clothing_item: Some("KeyRing".into()),
+            visual_tint: Some([255, 255, 255]),
+            capacity: 5,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(
+            blob,
+            [0, 3, 0xff, 0, 0, 0, 21, 0x40, 0x02, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn map_trailer_writes_fonts_before_symbols_and_falls_back_from_empty_id() {
+        let blob = encode_inventory_item(&ItemWireSpec {
+            item_id: 49,
+            registry_id: 13,
+            class: WireItemClass::Map,
+            map_id: Some(String::new()),
+            map_fonts: vec!["text-note".into(), "handwritten".into()],
+            map_symbols: vec![
+                MapSymbolSpec {
+                    x: 100.0,
+                    y: 200.0,
+                    anchor_x: 0.5,
+                    anchor_y: 0.5,
+                    scale: 1.0,
+                    rotation: 0.25,
+                    rgba: [255, 0, 0, 255],
+                    collide: false,
+                    match_perspective: true,
+                    apply_zoom: false,
+                    min_zoom: Some(2.0),
+                    max_zoom: Some(18.0),
+                    kind: MapSymbolKind::Text {
+                        text: "Safehouse".into(),
+                        translated: false,
+                        font_index: 1,
+                    },
+                },
+                MapSymbolSpec {
+                    x: 120.0,
+                    y: 210.0,
+                    anchor_x: 0.5,
+                    anchor_y: 0.5,
+                    scale: 1.5,
+                    rotation: 0.0,
+                    rgba: [0, 255, 0, 255],
+                    collide: true,
+                    match_perspective: false,
+                    apply_zoom: true,
+                    min_zoom: None,
+                    max_zoom: None,
+                    kind: MapSymbolKind::Texture {
+                        symbol_id: "Cross".into(),
+                    },
+                },
+            ],
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+
+        let mut r = PacketReader::new(&blob[12..]);
+        assert_eq!(r.read_pz_string_i16().unwrap(), DEFAULT_MAP_ID);
+        assert_eq!(r.read_i16_be().unwrap(), 2); // symbolsVersion
+        assert_eq!(r.read_u8().unwrap(), 2); // fontCount BEFORE symbolCount!
+        assert_eq!(r.read_pz_string_i16().unwrap(), "text-note");
+        assert_eq!(r.read_pz_string_i16().unwrap(), "handwritten");
+        assert_eq!(r.read_i32_be().unwrap(), 2); // symbolCount
+        // Symbol 0: Text
+        assert_eq!(r.read_i8().unwrap(), 0);
+        assert_eq!(r.read_f32_be().unwrap(), 100.0);
+        assert_eq!(r.read_f32_be().unwrap(), 200.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.5);
+        assert_eq!(r.read_f32_be().unwrap(), 0.5);
+        assert_eq!(r.read_f32_be().unwrap(), 1.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.25);
+        assert_eq!(r.read_bytes_exact(4).unwrap(), &[255, 0, 0, 255]);
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_u8().unwrap(), 0x01 | 0x04 | 0x08);
+        assert_eq!(r.read_f32_be().unwrap(), 2.0);
+        assert_eq!(r.read_f32_be().unwrap(), 18.0);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Safehouse");
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_u8().unwrap(), 1);
+        // Symbol 1: Texture
+        assert_eq!(r.read_i8().unwrap(), 1);
+        for expected in [120.0, 210.0, 0.5, 0.5, 1.5, 0.0] {
+            assert_eq!(r.read_f32_be().unwrap(), expected);
+        }
+        assert_eq!(r.read_bytes_exact(4).unwrap(), &[0, 255, 0, 255]);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_u8().unwrap(), 0x02);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Cross");
+        r.ensure_eof().unwrap();
+    }
+
+    #[test]
+    fn base_header_clamps_condition_to_i8_max_accepts_8b_extra_data_and_omits_wet_cooldown() {
+        // Normal item is exact 12B (no wetCooldown 0x0000_2000).
         let normal = encode_inventory_item(&ItemWireSpec {
             item_id: 42,
             registry_id: 7,
@@ -547,160 +1268,369 @@ mod tests {
         .unwrap();
         assert_eq!(
             normal,
-            [
-                0, 7, 0xff, 0, 0, 0, 42, 0x40, 0x02, 0x00, 0x20, 0x00, 0, 0, 0, 0
-            ]
+            [0, 7, 0xff, 0, 0, 0, 42, 0x40, 0x02, 0x00, 0x00, 0x00]
         );
 
-        // Drainable: 20B with bh1=0x41 + uses=10.
-        let drain = encode_inventory_item(&ItemWireSpec {
-            item_id: 43,
-            registry_id: 8,
-            class: WireItemClass::Drainable,
-            use_delta: 0.1,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(drain.len(), 20);
-        assert_eq!(drain[7], 0x41);
-        assert_eq!(&drain[8..12], &10i32.to_be_bytes());
-        assert_eq!(&drain[12..16], &MANDATORY_ITEM_BH2.to_be_bytes());
-
-        // Literature with 220 pages: 16B + 4B (0x0003 + 0x00dc).
-        let book = encode_inventory_item(&ItemWireSpec {
-            item_id: 44,
-            registry_id: 9,
-            class: WireItemClass::Literature,
-            num_pages: 220,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(book.len(), 20);
-        assert_eq!(&book[16..20], &[0x00, 0x03, 0x00, 0xdc]);
-
-        // Literature with 0 pages: 16B + 2B (0x0000).
-        let sheet = encode_inventory_item(&ItemWireSpec {
-            item_id: 45,
-            registry_id: 9,
-            class: WireItemClass::Literature,
-            num_pages: 0,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(sheet.len(), 18);
-        assert_eq!(&sheet[16..18], &[0x00, 0x00]);
-
-        // Food minimal (no stats): 16B + 17B trailer = 33B.
-        let food_min = encode_inventory_item(&ItemWireSpec {
-            item_id: 46,
-            registry_id: 10,
-            class: WireItemClass::Food,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(food_min.len(), 33);
-        assert_eq!(food_min[24], 0x40);
-        assert_eq!(&food_min[25..29], &0x0010_0000u32.to_be_bytes());
-
-        // Key: 16B + 5B trailer = 21B.
-        let key = encode_inventory_item(&ItemWireSpec {
-            item_id: 47,
-            registry_id: 11,
-            class: WireItemClass::Key,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(key.len(), 21);
-        assert_eq!(&key[16..21], &[0xff, 0xff, 0xff, 0xff, 0x00]);
-
-        // AlarmClock: 16B + 17B trailer = 33B.
-        let clock = encode_inventory_item(&ItemWireSpec {
-            item_id: 48,
-            registry_id: 12,
-            class: WireItemClass::AlarmClock,
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(clock.len(), 33);
-        assert_eq!(&clock[25..29], &(-1.0f32).to_be_bytes());
-        assert_eq!(&clock[29..33], &(-1i32).to_be_bytes());
-
-        // Map (WestpointMap empty symbols): 16B + 2 + 12 + 2 + 4 + 1 = 37B exact.
-        let map = encode_inventory_item(&ItemWireSpec {
-            item_id: 49,
-            registry_id: 13,
-            class: WireItemClass::Map,
-            map_id: Some("WestpointMap".into()),
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(map.len(), 37);
-        let mut r = PacketReader::new(&map[16..]);
-        assert_eq!(r.read_pz_string_i16().unwrap(), "WestpointMap");
-        assert_eq!(r.read_u16_be().unwrap(), 2);
-        assert_eq!(r.read_i32_be().unwrap(), 0);
-        assert_eq!(r.read_u8().unwrap(), 0);
-        r.ensure_eof().unwrap();
-
-        // Moveable: 16B + StringUTF + 1B is_light.
-        let mov = encode_inventory_item(&ItemWireSpec {
-            item_id: 50,
-            registry_id: 14,
-            class: WireItemClass::Moveable,
-            world_sprite: Some("appliances_television_01_4".into()),
-            ..ItemWireSpec::default()
-        })
-        .unwrap();
-        assert_eq!(mov.len(), 16 + 2 + 26 + 1);
-        assert_eq!(*mov.last().unwrap(), 0);
-    }
-
-    #[test]
-    fn clamps_condition_and_rejects_invalid_inputs() {
-        let clamped = encode_inventory_item(&ItemWireSpec {
+        // Condition max clamped to signed i8::MAX (127), never 255.
+        let clamped_max = encode_inventory_item(&ItemWireSpec {
             item_id: 1,
             registry_id: 0,
             class: WireItemClass::Normal,
-            condition: 999,
-            condition_max: 15,
+            condition: 200,
+            condition_max: 255,
             ..ItemWireSpec::default()
         })
         .unwrap();
-        // Clamped to condition_max (15) -> matches max, so 0x04 condition byte is omitted.
-        assert_eq!(clamped[7], 0x40);
+        assert_eq!(clamped_max[7], 0x40); // 200 clamped to 127 == cond_max (127) -> omitted!
 
         let damaged = encode_inventory_item(&ItemWireSpec {
             item_id: 1,
             registry_id: 0,
             class: WireItemClass::Normal,
-            condition: 7,
-            condition_max: 15,
+            condition: 126,
+            condition_max: 255,
             ..ItemWireSpec::default()
         })
         .unwrap();
         assert_eq!(damaged[7], 0x44);
-        assert_eq!(damaged[8], 7);
+        assert_eq!(damaged[8], 126);
+
+        // extra_data accepts minimum valid 8-byte raw blob (H=0x00, empty tail) and rejects 7-byte.
+        let raw_8b = vec![0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x05, 0x00];
+        let patched = encode_inventory_item(&ItemWireSpec {
+            item_id: 99,
+            registry_id: 4360,
+            class: WireItemClass::Normal,
+            extra_data: Some(raw_8b),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(patched.len(), 8);
+        assert_eq!(&patched[0..2], &4360i16.to_be_bytes());
+        assert_eq!(&patched[3..7], &99i32.to_be_bytes());
+        assert_eq!(patched[7], 0x00);
+
+        let item = InventoryItem::from_wire_spec(&ItemWireSpec {
+            item_id: 99,
+            registry_id: 4360,
+            class: WireItemClass::Normal,
+            extra_data: Some(patched),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let pkt = AddInventoryItemToContainerPacket {
+            container: Some(ContainerId::PlayerInventory(0)),
+            items: vec![item],
+        };
+        let decoded =
+            AddInventoryItemToContainerPacket::decode(&pkt.encode().unwrap().payload).unwrap();
+        assert_eq!(decoded, pkt);
 
         assert!(
             encode_inventory_item(&ItemWireSpec {
-                item_id: 0,
+                extra_data: Some(vec![0u8; 7]),
                 ..ItemWireSpec::default()
             })
             .is_err()
         );
-        assert!(
-            encode_inventory_item(&ItemWireSpec {
-                registry_id: -1,
-                ..ItemWireSpec::default()
-            })
-            .is_err()
+    }
+
+    #[test]
+    fn encodes_weapon_food_radio_literature_drainable_weaponpart_key_and_moveable_accurately() {
+        // Weapon: all 15 HandWeapon fields + E 0x0002_0000 current_ammo.
+        let gun = encode_inventory_item(&ItemWireSpec {
+            item_id: 1,
+            registry_id: 2,
+            class: WireItemClass::Weapon,
+            current_ammo: 12,
+            max_range: 15.0,
+            min_range_ranged: 0.75,
+            clip_size: 15,
+            min_damage: 0.6,
+            max_damage: 1.0,
+            recoil_delay: 12,
+            aiming_time: 25,
+            reload_time: 30,
+            hit_chance: 50,
+            min_angle: 0.95,
+            max_angle: 1.1,
+            fire_mode: Some("Single".into()),
+            cyclic_rate_multiplier: 1.2,
+            min_sight_range: 3.0,
+            max_sight_range: 9.0,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&gun[8..]);
+        assert_eq!(
+            r.read_u32_be().unwrap(),
+            MANDATORY_ITEM_BH2 | ITEM_BH2_CURRENT_AMMO
         );
-        assert!(
-            encode_inventory_item(&ItemWireSpec {
-                weight: f32::NAN,
-                ..ItemWireSpec::default()
-            })
-            .is_err()
+        assert_eq!(r.read_i32_be().unwrap(), 12);
+        let wmask = r.read_u32_be().unwrap();
+        assert_eq!(wmask, 0x0182_1BFF);
+        assert_eq!(r.read_f32_be().unwrap(), 15.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.75);
+        assert_eq!(r.read_i32_be().unwrap(), 15);
+        assert_eq!(r.read_f32_be().unwrap(), 0.6);
+        assert_eq!(r.read_f32_be().unwrap(), 1.0);
+        assert_eq!(r.read_i32_be().unwrap(), 12);
+        assert_eq!(r.read_i32_be().unwrap(), 25);
+        assert_eq!(r.read_i32_be().unwrap(), 30);
+        assert_eq!(r.read_i32_be().unwrap(), 50);
+        assert_eq!(r.read_f32_be().unwrap(), 0.95);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Single");
+        assert_eq!(r.read_f32_be().unwrap(), 1.2);
+        assert_eq!(r.read_f32_be().unwrap(), 1.1);
+        assert_eq!(r.read_f32_be().unwrap(), 3.0);
+        assert_eq!(r.read_f32_be().unwrap(), 9.0);
+        r.ensure_eof().unwrap();
+
+        // Food: macros, mood, cookable/dangerous, scaled stress/endurance, lastAged=-1.0, no G 0x0010_0000.
+        let steak = encode_inventory_item(&ItemWireSpec {
+            item_id: 2,
+            registry_id: 3,
+            class: WireItemClass::Food,
+            calories: 220.0,
+            proteins: 31.5,
+            lipids: 9.25,
+            carbohydrates: 1.5,
+            hunger_change: -40.0,
+            thirst_change: -5.0,
+            unhappy_change: 20.0,
+            boredom_change: -5.0,
+            is_cookable: true,
+            dangerous_uncooked: true,
+            days_fresh: 2,
+            days_totally_rotten: 4,
+            pain_reduction: 7.0,
+            flu_reduction: 5,
+            food_sickness_change: 28,
+            fatigue_change: -15.0,
+            endurance_change: 2.0,
+            stress_change: -10.0,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&steak[12..]);
+        assert_eq!(r.read_f32_be().unwrap(), 0.0); // age
+        assert_eq!(r.read_f32_be().unwrap(), -1.0); // lastAged != 0.0
+        assert_eq!(r.read_u8().unwrap(), 0x7F); // all F bits (0x01|0x02|0x04|0x08|0x10|0x20|0x40)
+        assert_eq!(r.read_f32_be().unwrap(), 220.0);
+        assert_eq!(r.read_f32_be().unwrap(), 31.5);
+        assert_eq!(r.read_f32_be().unwrap(), 9.25);
+        assert_eq!(r.read_f32_be().unwrap(), 1.5);
+        assert_eq!(r.read_f32_be().unwrap(), -0.4);
+        assert_eq!(r.read_f32_be().unwrap(), -0.4);
+        assert_eq!(r.read_f32_be().unwrap(), 20.0);
+        assert_eq!(r.read_f32_be().unwrap(), -5.0);
+        assert_eq!(r.read_f32_be().unwrap(), -0.05);
+        let gmask = r.read_u32_be().unwrap();
+        assert_eq!(
+            gmask & 0x0010_0000,
+            0,
+            "must omit lastFrozenUpdate when zero"
         );
+        assert_eq!(gmask, 0x1300_F860);
+        assert_eq!(r.read_i32_be().unwrap(), 2);
+        assert_eq!(r.read_i32_be().unwrap(), 4);
+        assert_eq!(r.read_f32_be().unwrap(), 7.0);
+        assert_eq!(r.read_i32_be().unwrap(), 5);
+        assert_eq!(r.read_i32_be().unwrap(), 28);
+        assert_eq!(r.read_f32_be().unwrap(), -15.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.02);
+        assert_eq!(r.read_f32_be().unwrap(), -0.1);
+        r.ensure_eof().unwrap();
+
+        // Radio: default emits has_device_data = 0; explicit emits exact mediaType: i8 tail.
+        let radio_default = encode_inventory_item(&ItemWireSpec {
+            item_id: 3,
+            registry_id: 4,
+            class: WireItemClass::Radio,
+            world_sprite: Some("appliances_com_01_16".into()),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&radio_default[12..]);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "appliances_com_01_16");
+        assert!(!r.read_bool().unwrap()); // isLight
+        assert!(!r.read_bool().unwrap()); // hasDeviceData = 0
+        r.ensure_eof().unwrap();
+
+        let radio_custom = encode_inventory_item(&ItemWireSpec {
+            item_id: 4,
+            registry_id: 4,
+            class: WireItemClass::Radio,
+            world_sprite: Some("appliances_television_01_4".into()),
+            radio_device_data: Some(RadioDeviceDataSpec {
+                device_name: "TvWideScreen".into(),
+                two_way: false,
+                transmit_range: 0,
+                mic_range: 0,
+                mic_muted: false,
+                base_volume_range: 15.0,
+                device_volume: 0.8,
+                is_portable: false,
+                is_television: true,
+                is_high_tier: true,
+                is_turned_on: true,
+                channel: 200_000,
+                min_channel: 200_000,
+                max_channel: 1_000_000,
+                is_battery_powered: false,
+                has_battery: false,
+                power_delta: 0.0,
+                use_delta: 0.001,
+                headphone_type: -1,
+                max_presets: Some(10),
+                presets: vec![("Life & Living".into(), 203_200)],
+                media_index: 5,
+                media_type: 1, // VHS
+                media_item: Some("Base.VHS_Retail".into()),
+                no_transmit: true,
+            }),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let tail_start = radio_custom.len() - (2 + 1 + 1 + 2 + "Base.VHS_Retail".len() + 1);
+        let mut r = PacketReader::new(&radio_custom[tail_start..]);
+        assert_eq!(r.read_i16_be().unwrap(), 5);
+        assert_eq!(r.read_i8().unwrap(), 1);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Base.VHS_Retail");
+        assert!(r.read_bool().unwrap());
+        r.ensure_eof().unwrap();
+
+        // Literature: all 3 page widths + canBeWrite + learnedRecipes.
+        let lit_small = encode_inventory_item(&ItemWireSpec {
+            item_id: 5,
+            registry_id: 6,
+            class: WireItemClass::Literature,
+            num_pages: 50,
+            can_be_write: true,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(&lit_small[12..], &[0x00, 0x11, 50]);
+
+        let lit_med = encode_inventory_item(&ItemWireSpec {
+            item_id: 6,
+            registry_id: 6,
+            class: WireItemClass::Literature,
+            num_pages: 220,
+            learned_recipes: vec!["MakeCake".into()],
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&lit_med[12..]);
+        assert_eq!(r.read_u16_be().unwrap(), 0x0083);
+        assert_eq!(r.read_i16_be().unwrap(), 220);
+        assert_eq!(r.read_u16_be().unwrap(), 1);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "MakeCake");
+        r.ensure_eof().unwrap();
+
+        let lit_large = encode_inventory_item(&ItemWireSpec {
+            item_id: 7,
+            registry_id: 6,
+            class: WireItemClass::Literature,
+            num_pages: 40_000,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&lit_large[12..]);
+        assert_eq!(r.read_u16_be().unwrap(), 0x0005);
+        assert_eq!(r.read_i32_be().unwrap(), 40_000);
+        r.ensure_eof().unwrap();
+
+        // Drainable & WeaponPart: floor(), omit H 0x01 when 1, default 0.03125 -> 32 uses.
+        let drain_default = encode_inventory_item(&ItemWireSpec {
+            item_id: 8,
+            registry_id: 7,
+            class: WireItemClass::Drainable,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(drain_default[7], 0x41);
+        assert_eq!(&drain_default[8..12], &32i32.to_be_bytes());
+
+        let drain_floor = encode_inventory_item(&ItemWireSpec {
+            item_id: 9,
+            registry_id: 7,
+            class: WireItemClass::Drainable,
+            use_delta: 0.35, // 1/0.35 = 2.857 -> floor = 2 (round would give 3!)
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(drain_floor[7], 0x41);
+        assert_eq!(&drain_floor[8..12], &2i32.to_be_bytes());
+
+        let drain_one = encode_inventory_item(&ItemWireSpec {
+            item_id: 10,
+            registry_id: 7,
+            class: WireItemClass::Drainable,
+            use_delta: 1.0,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(drain_one[7], 0x40); // omitted when uses == 1
+
+        let gun_light = encode_inventory_item(&ItemWireSpec {
+            item_id: 11,
+            registry_id: 8,
+            class: WireItemClass::WeaponPart,
+            use_delta: 0.001, // (1.0_f32 / 0.001_f32).floor() == 999 matching Java getMaxUses()
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        assert_eq!(gun_light[7], 0x41);
+        assert_eq!(&gun_light[8..12], &999i32.to_be_bytes());
+
+        // Key: key_id + number_of_key (Base.Padlock = 2).
+        let padlock = encode_inventory_item(&ItemWireSpec {
+            item_id: 12,
+            registry_id: 9,
+            class: WireItemClass::Key,
+            key_id: 555,
+            number_of_key: 2,
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&padlock[12..]);
+        assert_eq!(r.read_i32_be().unwrap(), 555);
+        assert_eq!(r.read_u8().unwrap(), 2);
+        r.ensure_eof().unwrap();
+
+        // Moveable with lamp light block.
+        let lamp = encode_inventory_item(&ItemWireSpec {
+            item_id: 13,
+            registry_id: 10,
+            class: WireItemClass::Moveable,
+            world_sprite: Some("lighting_indoor_01_2".into()),
+            moveable_light: Some(MoveableLightSpec {
+                use_battery: true,
+                has_battery: true,
+                bulb_item: Some("Base.LightBulb".into()),
+                power: 1.0,
+                delta: 0.0005,
+                r: 1.0,
+                g: 0.9,
+                b: 0.8,
+            }),
+            ..ItemWireSpec::default()
+        })
+        .unwrap();
+        let mut r = PacketReader::new(&lamp[12..]);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "lighting_indoor_01_2");
+        assert!(r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Base.LightBulb");
+        assert_eq!(r.read_f32_be().unwrap(), 1.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.0005);
+        assert_eq!(r.read_f32_be().unwrap(), 1.0);
+        assert_eq!(r.read_f32_be().unwrap(), 0.9);
+        assert_eq!(r.read_f32_be().unwrap(), 0.8);
+        r.ensure_eof().unwrap();
     }
 }

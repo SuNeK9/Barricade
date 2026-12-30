@@ -2,16 +2,19 @@
 
 mod common;
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use knox_core::{ChannelId, ChunkCoord, SquareCoord};
+use knox_core::{ChannelId, ChunkCoord, OnlineId, SquareCoord};
 use knox_formats::{
-    ExtractedContainer, ExtractedDoor, ExtractedRoom, LootEntry, LootTables, ProceduralTable,
-    RoomContainerLoot,
+    ExtractedContainer, ExtractedDoor, ExtractedRoom, ItemCatalog, LootEntry, LootTables,
+    ProceduralTable, RoomContainerLoot,
 };
 use knox_protocol::packets::*;
-use knox_protocol::{GamePacketFrame, PacketId, PacketWriter, WireEnvelope, packet_id};
+use knox_protocol::{
+    GamePacketFrame, PacketId, PacketReader, PacketWriter, WireEnvelope, packet_id,
+};
 use knox_raknet::ack::{AckRange, encode_ack};
 use knox_raknet::datagram::{
     DATAGRAM_FLAG_DATA_DEFAULT, DataDatagram, EncapsulatedFrame, SplitHeader, U24, WireReliability,
@@ -24,9 +27,12 @@ use knox_raknet::{DecodedDatagram, DecodedMessage, PassiveRakNetDecoder};
 use knox_server::chunks::{ChunkProvider, FlatWorldChunkProvider, LoadedChunk};
 use knox_server::config::ServerConfig;
 use knox_server::engine::EngineSummary;
+use knox_server::item_factory::ItemFactory;
 use knox_server::storage::WorldStore;
 use knox_server::transport::build_raknet_config;
-use knox_server::world::{ContainerKey, DoorKey, ItemId, WorldState};
+use knox_server::world::{
+    ContainerKey, DoorKey, ItemId, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA, WorldState,
+};
 use knox_server::{BoundServer, ServerError};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -274,7 +280,7 @@ impl Client {
                     let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
                     match &envelope {
                         WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(40 | 43 | 100 | 106 | 117 | 218 | 294),
+                            id: PacketId(40 | 43 | 100 | 105 | 106 | 108 | 117 | 218 | 271 | 294),
                             ..
                         }) => assert_eq!(frame.reliability, WireReliability::Reliable),
                         _ => {
@@ -608,6 +614,16 @@ impl Client {
             self.recv_control().await,
             Control::DisconnectionNotification
         );
+    }
+
+    async fn expect_server_quit_and_disconnect(&mut self) {
+        let quit = self.game_reply(packet_id::SERVER_QUIT).await;
+        assert_eq!(quit.encode().as_ref(), &[0x86, 0x00, 0x6c]);
+        assert_eq!(
+            ServerQuitPacket::decode(&quit.payload).unwrap(),
+            ServerQuitPacket
+        );
+        self.expect_disconnect().await;
     }
 }
 
@@ -1007,6 +1023,7 @@ impl ChunkProvider for SpawnChunk {
                 chest(SPAWN),
             ],
             rooms: Vec::new(),
+            square_rooms: HashMap::new(),
         })
     }
 }
@@ -1094,7 +1111,7 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     transfer_success(&mut client, None, chest, floor, 2).await;
 
     let (_, dir) = server.shutdown_and_save().await;
-    client.expect_disconnect().await;
+    client.expect_server_quit_and_disconnect().await;
     let saved = store.load().unwrap().unwrap().world;
     let key = |north| DoorKey {
         square: SPAWN,
@@ -1139,7 +1156,7 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     client.expect_open_door(SPAWN, 6).await;
     assert_eq!(client.items(floor).await, bandage);
     let (_, dir) = server.shutdown_and_save().await;
-    client.expect_disconnect().await;
+    client.expect_server_quit_and_disconnect().await;
 
     let (server, mut client, player) = enter_spawn_world(dir, addr).await;
     assert_eq!(
@@ -1152,7 +1169,7 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     client.request_items(floor).await;
     assert_eq!(client.items(floor).await, bandage);
     let (_, _dir) = server.shutdown_and_save().await;
-    client.expect_disconnect().await;
+    client.expect_server_quit_and_disconnect().await;
     let saved = store.load().unwrap().unwrap().world;
     assert!(saved.items_in_container(chest_key).is_empty());
     assert_eq!(
@@ -1350,6 +1367,7 @@ impl ChunkProvider for MultiClassLootChunk {
                     z: 0,
                     square_count: 16,
                 }],
+                square_rooms: HashMap::new(),
             });
         }
         Some(LoadedChunk {
@@ -1368,6 +1386,7 @@ impl ChunkProvider for MultiClassLootChunk {
                 z: 0,
                 square_count: 20,
             }],
+            square_rooms: HashMap::new(),
         })
     }
 }
@@ -1689,4 +1708,300 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     }
     assert_eq!(seen.len(), 8);
     assert!(final_world.get_item(ItemId(9)).is_none());
+}
+
+#[tokio::test]
+async fn player_timeout_0069_fifo_online_id_and_server_quit_006c_over_udp() {
+    let server = TestServer::start(ServerConfig {
+        max_players: 8,
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    assert_ne!(a, b);
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // A peer that disconnects pre-spawn MUST NOT broadcast 0x0069 PlayerTimeout.
+    let mut pre_spawn = server.connect().await;
+    pre_spawn.phase_one("prespawn", true).await;
+    pre_spawn
+        .send_control(Control::DisconnectionNotification)
+        .await;
+    pre_spawn.wait_ack().await;
+
+    // Alice disconnects while InWorld -> Bob receives exact 5-byte 0x0069 stamped with Alice's OnlineId.
+    alice.send_control(Control::DisconnectionNotification).await;
+    alice.wait_ack().await;
+    let timeout_pkt = bob.game_reply(packet_id::PLAYER_TIMEOUT).await;
+    let framed = timeout_pkt.encode();
+    assert_eq!(
+        framed.len(),
+        5,
+        "0x0069 PlayerTimeout must be exact 5 bytes"
+    );
+    assert_eq!(&framed[..3], &[0x86, 0x00, 0x69]);
+    assert_eq!(
+        PlayerTimeoutPacket::decode(&timeout_pkt.payload).unwrap(),
+        PlayerTimeoutPacket {
+            online_id: OnlineId(a),
+        }
+    );
+
+    // Alice reconnects -> FIFO queue allocates the next fresh OnlineId instead of immediately reusing `a`.
+    let mut alice2 = server.connect().await;
+    let a2 = alice2.enter_world("alice", 10695.5, 1).await;
+    assert_ne!(
+        a2, a,
+        "FIFO recycling must not immediately collide with departing OnlineId"
+    );
+    assert_ne!(a2, b);
+    tokio::join!(
+        alice2.expect_remote("bob", b),
+        bob.expect_remote("alice", a2)
+    );
+
+    // Graceful server shutdown sends exact 3-byte 0x006C ServerQuit to remaining InWorld peers.
+    let (_summary, _dir) = server.shutdown_and_save().await;
+    tokio::join!(
+        bob.expect_server_quit_and_disconnect(),
+        alice2.expect_server_quit_and_disconnect()
+    );
+}
+
+#[tokio::test]
+async fn stationary_player_2s_heartbeat_rebroadcasts_000d_over_udp() {
+    let server = TestServer::start(ServerConfig {
+        max_players: 4,
+        tick_rate_hz: 20,
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // Alice sends one movement update, then remains completely silent.
+    let mut update = PacketWriter::new();
+    update.write_bytes(&[134, 0, 13, 0, 0, 0]);
+    for v in [10696.5, 9383.5, 0.0, 0.5, 0.0, 0.0] {
+        update.write_f32_be(v);
+    }
+    update.write_bytes(&[0, 64, 0, 1, 0]);
+    update.write_f32_be(0.01);
+    update.write_bytes(&[0, 255, 255]);
+    alice.send(update.as_slice()).await;
+
+    let first = bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
+    assert_eq!(&first.payload[..2], &a.to_be_bytes());
+    let quiet_since = Instant::now();
+
+    // Wait up to 4.5s (well inside stock client's 5s timeoutRemotePlayers cutoff) for keepalive 0x000D.
+    let heartbeat = timeout(
+        Duration::from_millis(4_500),
+        bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE),
+    )
+    .await
+    .expect("observer must receive silent-player 0x000D heartbeat before 5s cutoff");
+    let elapsed = quiet_since.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1_800),
+        "heartbeat fired too early: {elapsed:?}"
+    );
+    let decoded = PlayerUpdateReliable::decode(&heartbeat.payload).unwrap();
+    assert_eq!(decoded.player_slot, a);
+    assert_eq!(decoded.pos.x, 10696.5);
+    assert_eq!(decoded.pos.y, 9383.5);
+    assert_eq!(decoded.pos.z, 0);
+
+    // Bob never sent movement after PlayerConnect, so Alice also receives Bob's stationary keepalive!
+    let bob_heartbeat = timeout(
+        Duration::from_millis(4_500),
+        alice.game_reply(packet_id::PLAYER_UPDATE_RELIABLE),
+    )
+    .await
+    .expect("alice must receive bob's stationary 0x000D heartbeat");
+    assert_eq!(
+        PlayerUpdateReliable::decode(&bob_heartbeat.payload)
+            .unwrap()
+            .player_slot,
+        b
+    );
+
+    let (_summary, _dir) = server.shutdown_and_save().await;
+    tokio::join!(
+        alice.expect_server_quit_and_disconnect(),
+        bob.expect_server_quit_and_disconnect()
+    );
+}
+
+fn parse_wire_world_dict(details: &[u8]) -> (i16, BTreeMap<String, (i16, u8)>) {
+    let wd_start = details
+        .windows(12)
+        .position(|w| w == b"\0\npz-vanilla")
+        .unwrap()
+        - 19;
+    let mut r = PacketReader::new(&details[wd_start..]);
+    let dict_len = r.read_u32_be().unwrap() as usize;
+    assert_eq!(dict_len, r.remaining());
+    assert_eq!(r.read_i32_be().unwrap(), 1);
+    let next_info_id = r.read_i16_be().unwrap();
+    assert_eq!(r.read_u8().unwrap(), 0);
+    assert_eq!(r.read_i32_be().unwrap(), 0);
+    assert_eq!(r.read_i32_be().unwrap(), 1);
+    assert_eq!(r.read_pz_string_i16().unwrap(), "pz-vanilla");
+    assert_eq!(r.read_i32_be().unwrap(), 1);
+    assert_eq!(r.read_pz_string_i16().unwrap(), "Base");
+    let count = r.read_i32_be().unwrap() as usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let id = r.read_i16_be().unwrap();
+        assert_eq!(r.read_u8().unwrap(), 0);
+        let short = r.read_pz_string_i16().unwrap();
+        let flags = r.read_u8().unwrap();
+        out.insert(format!("Base.{short}"), (id, flags));
+    }
+    (next_info_id, out)
+}
+
+#[tokio::test]
+async fn world_dictionary_v4_persists_ids_across_mod_changes_and_legacy_v3_upgrade() {
+    let dir = common::TestDir::new();
+    let store = WorldStore::new(&dir.0);
+
+    // 1. Seed a v4 world with initial catalog (Base.Axe, Base.Bandage, Base.LegacyWidget).
+    let mut cat1 = ItemCatalog::new();
+    cat1.ingest_script_str(
+        r#"
+module Base {
+    item Axe { ItemType = base:weapon, Weight = 3.0, }
+    item Bandage { ItemType = base:normal, Weight = 0.1, }
+    item LegacyWidget { ItemType = base:normal, Weight = 0.5, }
+}
+"#,
+    )
+    .unwrap();
+    let mut world = WorldState::default();
+    world
+        .reconcile_world_dictionary(cat1.stock_42_23_order())
+        .unwrap();
+    let axe_id = world
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.Axe")
+        .unwrap()
+        .id;
+    let legacy_id = world
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.LegacyWidget")
+        .unwrap()
+        .id;
+    store.save(&world, "knoxframe").unwrap();
+
+    // 2. Simulate restart after mod update: add alphabetically-earlier "Base.AAA_ModItem",
+    // remove "Base.LegacyWidget" -> Base.Axe ID must NOT shift, LegacyWidget stays tombstoned (0x08).
+    let mut cat2 = ItemCatalog::new();
+    cat2.ingest_script_str(
+        r#"
+module Base {
+    item AAA_ModItem { ItemType = base:normal, Weight = 0.2, }
+    item Axe { ItemType = base:weapon, Weight = 3.0, }
+    item Bandage { ItemType = base:normal, Weight = 0.1, }
+}
+"#,
+    )
+    .unwrap();
+    let mut reloaded = store.load().unwrap().unwrap().world;
+    assert!(
+        reloaded
+            .reconcile_world_dictionary(cat2.stock_42_23_order())
+            .unwrap()
+    );
+    store.save(&reloaded, "knoxframe").unwrap();
+
+    let persisted = store.load().unwrap().unwrap().world;
+    let factory = ItemFactory::from_catalog_and_world_dict(
+        cat2,
+        persisted.world_dict(),
+        persisted.next_dict_info_id(),
+    )
+    .unwrap();
+    assert_eq!(factory.registry_id("Base.Axe"), Some(axe_id));
+    assert_eq!(factory.registry_id("Base.AAA_ModItem"), Some(3));
+    assert_eq!(
+        factory.registry_id("Base.LegacyWidget"),
+        None,
+        "tombstoned removed item must not resolve as active"
+    );
+
+    // Confirm wire 0x002B/0 preserves exact IDs + tombstone flag 0x08!
+    let wire_details = connection_details_with_dictionary(
+        8,
+        factory.next_dict_info_id(),
+        factory.wire_dict_entries().unwrap(),
+    )
+    .unwrap();
+    let (wire_next, wire_map) = parse_wire_world_dict(&wire_details);
+    assert_eq!(wire_next, 4);
+    assert_eq!(wire_map["Base.Axe"], (axe_id, WORLD_DICT_FLAG_VANILLA));
+    assert_eq!(wire_map["Base.AAA_ModItem"], (3, WORLD_DICT_FLAG_VANILLA));
+    assert_eq!(
+        wire_map["Base.LegacyWidget"],
+        (legacy_id, WORLD_DICT_FLAG_VANILLA | WORLD_DICT_FLAG_REMOVED)
+    );
+
+    // 3. Verify live BoundServer persists v4 WorldDictionary on shutdown and serves identical IDs on restart.
+    let dir2 = common::TestDir::new();
+    let store2 = WorldStore::new(&dir2.0);
+    let server1 = TestServer::start_in(
+        ServerConfig {
+            strict_unknown_packets: true,
+            ..ServerConfig::default()
+        },
+        dir2,
+    )
+    .await;
+    let mut c1 = server1.connect().await;
+    c1.begin_login("alice", true).await;
+    for _ in 0..4 {
+        c1.game_reply(packet_id::SPAWN_REGION).await;
+    }
+    let details1 = c1.receive_resource(DataSection::ConnectionDetails).await;
+    let (next1, map1) = parse_wire_world_dict(&details1);
+    assert!(map1.contains_key("Base.Axe"));
+    let (_summary, dir2) = server1.shutdown_and_save().await;
+
+    let saved_v4 = store2.load().unwrap().unwrap().world;
+    assert_eq!(saved_v4.next_dict_info_id(), next1);
+    assert_eq!(saved_v4.world_dict().len(), map1.len());
+
+    let server2 = TestServer::start_in(
+        ServerConfig {
+            strict_unknown_packets: true,
+            ..ServerConfig::default()
+        },
+        dir2,
+    )
+    .await;
+    let mut c2 = server2.connect().await;
+    c2.begin_login("alice", true).await;
+    for _ in 0..4 {
+        c2.game_reply(packet_id::SPAWN_REGION).await;
+    }
+    let details2 = c2.receive_resource(DataSection::ConnectionDetails).await;
+    let (next2, map2) = parse_wire_world_dict(&details2);
+    assert_eq!(next2, next1);
+    assert_eq!(map2, map1);
+    let (_summary, _dir2) = server2.shutdown_and_save().await;
 }

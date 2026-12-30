@@ -25,7 +25,9 @@ pub mod packet_id {
     pub const ZOMBIE_REQUEST: PacketId = PacketId(51);
     pub const STATE: PacketId = PacketId(87);
     pub const TIME_SYNC: PacketId = PacketId(100);
+    pub const PLAYER_TIMEOUT: PacketId = PacketId(105);
     pub const SYNC_CLOCK: PacketId = PacketId(106);
+    pub const SERVER_QUIT: PacketId = PacketId(108);
     pub const META_DATA: PacketId = PacketId(110);
     pub const SPAWN_REGION: PacketId = PacketId(117);
     pub const ITEM_TRANSACTION: PacketId = PacketId(120);
@@ -50,6 +52,7 @@ pub mod packet_id {
     pub const FISHING_DATA: PacketId = PacketId(218);
     pub const INIT_PLAYER_CHAT: PacketId = PacketId(269);
     pub const PLAYER_JOIN_CHAT: PacketId = PacketId(270);
+    pub const PLAYER_LEAVE_CHAT: PacketId = PacketId(271);
     pub const ADD_CHAT_TAB: PacketId = PacketId(275);
     pub const PLAYER_CONNECTED_TO_CHAT: PacketId = PacketId(277);
     pub const RADIO_SERVER_DATA: PacketId = PacketId(294);

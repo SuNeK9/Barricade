@@ -295,8 +295,9 @@ async fn two_peers_exchange_frames_and_reuse_both_ids() {
     assert_eq!(summary.stats.rejected_peers, 0);
     assert_eq!(summary.stats.accepted_packets, 2);
     assert_eq!(summary.stats.malformed_packets, 0);
-    assert_eq!(summary.peers_at_shutdown[&PeerId(1)], OnlineId(1));
-    assert_eq!(summary.peers_at_shutdown[&PeerId(2)], OnlineId(0));
+    // FIFO OnlineId recycling: PeerId(1) disconnected before PeerId(2), so OnlineId(0) is reused first.
+    assert_eq!(summary.peers_at_shutdown[&PeerId(1)], OnlineId(0));
+    assert_eq!(summary.peers_at_shutdown[&PeerId(2)], OnlineId(1));
 }
 
 #[tokio::test]

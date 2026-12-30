@@ -396,17 +396,43 @@ impl InventoryItem {
         let item_id = item.read_i32_be()?;
         require(item_id > 0, "item ID")?;
         let flags = item.read_u8()?;
+        require(flags & 0x80 == 0, "item flags")?;
         // Minimum bytes before extended flags: ItemVisual has a mask, three
         // StringUTF lengths and six overlay counts. 0x52/53 carry four bytes.
         let prefix = match flags & !4 {
-            0x40 | 0x41 => 0,
-            0x48 => 13,
+            0x00 | 0x01 | 0x40 | 0x41 => 0,
+            0x08 | 0x09 | 0x48 | 0x49 => 13,
             0x52 | 0x53 => 4,
             _ => return Err(ProtocolError::InvalidField("item flags")),
         };
         let uses = (flags & 1 != 0).then(|| item.read_i32_be()).transpose()?;
         let condition = (flags & 4 != 0).then(|| item.read_u8()).transpose()?;
-        require(item.remaining() >= prefix + 8, "item fields")?;
+        let rest = item.read_remaining();
+        let has_ext = (flags & 0x40) != 0;
+        require(
+            rest.len() >= prefix + 4 * usize::from(has_ext),
+            "item fields",
+        )?;
+        if has_ext && matches!(flags & !4, 0x40 | 0x41 | 0x52 | 0x53) {
+            let ext_mask = u32::from_be_bytes([
+                rest[prefix],
+                rest[prefix + 1],
+                rest[prefix + 2],
+                rest[prefix + 3],
+            ]);
+            require(ext_mask != 0, "item extended mask")?;
+            let mut min_ext = 4usize;
+            if ext_mask & 0x0000_2000 != 0 {
+                min_ext += 4; // wetCooldown: f32
+            }
+            if ext_mask & 0x0002_0000 != 0 {
+                min_ext += 4; // currentAmmoCount: i32
+            }
+            if ext_mask & 0x0020_0000 != 0 {
+                min_ext += 4; // maxCapacity: i32
+            }
+            require(rest.len() >= prefix + min_ext, "item fields")?;
+        }
         let stack_ids = read_ids(r, stack_count - 1)?;
         Ok(Self {
             item_id,
@@ -415,7 +441,7 @@ impl InventoryItem {
             stack_ids,
             flags: flags & !4,
             uses,
-            fields: Bytes::copy_from_slice(item.read_remaining()),
+            fields: Bytes::copy_from_slice(rest),
         })
     }
 
@@ -465,7 +491,7 @@ impl AddInventoryItemToContainerPacket {
         };
         let count = usize::from(r.read_u16_be()?);
         check_limit("item entries", count, MAX_ITEMS)?;
-        require(count > 0 && count <= r.remaining() / 24, "item entry count")?;
+        require(count > 0 && count <= r.remaining() / 16, "item entry count")?;
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
             items.push(InventoryItem::read(&mut r)?);
@@ -677,7 +703,7 @@ mod tests {
                 (12, 7),
                 (13, 255),
                 (15, 0),
-                (20, 0),
+                (20, 0x80),
             ] {
                 let mut invalid = body.clone();
                 invalid[i] = bad;

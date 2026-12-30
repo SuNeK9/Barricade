@@ -5,51 +5,97 @@ use std::collections::BTreeMap;
 use knox_formats::{ItemCatalog, ItemClass, ItemDef};
 use knox_protocol::ProtocolError;
 use knox_protocol::packets::{
-    InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WireItemClass, world_dict_item_registry_ids,
+    InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WireItemClass, WorldDictWireEntry,
     world_dict_ordered_short_names,
 };
 
 use crate::ServerError;
 use crate::config::ConfigError;
-use crate::world::ItemRecord;
+use crate::world::{
+    ItemRecord, WORLD_DICT_FLAG_OBSOLETE, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA,
+    WorldDictEntry,
+};
 
-/// Maps all catalog items to deterministic `WorldDictionary` short IDs and Build `42.23.0` wire specs.
+/// Maps all catalog items to persisted `WorldDictionary` short IDs and Build `42.23.0` wire specs.
 #[derive(Debug, Clone)]
 pub struct ItemFactory {
     catalog: ItemCatalog,
     registry_ids: BTreeMap<String, i16>,
-    id_to_full_type: Vec<String>,
+    id_to_full_type: BTreeMap<i16, String>,
+    dict_entries: Vec<WorldDictEntry>,
+    next_dict_info_id: i16,
 }
 
 impl ItemFactory {
-    /// Builds an [`ItemFactory`] from a loaded [`ItemCatalog`], indexing all `Base` module items
-    /// with the exact `WorldDictionary` ID ordering advertised in `0x002B/0`.
+    /// Builds an [`ItemFactory`] from a loaded [`ItemCatalog`], seeding a fresh `WorldDictionary`
+    /// in Build `42.23.0` Java `HashMap` bucket order (`stock_42_23_order`).
     pub fn from_catalog(catalog: ItemCatalog) -> Result<Self, ServerError> {
-        let base_full_types: Vec<String> = catalog
-            .iter()
-            .filter(|(_, def)| def.module == "Base")
-            .map(|(full_type, _)| full_type.to_owned())
+        let ordered_base: Vec<String> = catalog
+            .stock_42_23_order()
+            .into_iter()
+            .filter(|ft| catalog.get(ft).is_some_and(|def| def.module == "Base"))
+            .map(str::to_owned)
             .collect();
-        if base_full_types.is_empty() {
+        if ordered_base.is_empty() {
             return Err(
                 ConfigError::Invalid("no Base items found under game_dir/media/scripts").into(),
             );
         }
-        let registry_ids = world_dict_item_registry_ids(&base_full_types)?;
-        let ordered_shorts = world_dict_ordered_short_names(&registry_ids)?;
-        let id_to_full_type = ordered_shorts
-            .into_iter()
-            .map(|short| format!("Base.{short}"))
-            .collect();
+        let mut entries = Vec::with_capacity(ordered_base.len());
+        let mut next_id = 0i16;
+        for full_type in ordered_base {
+            entries.push(WorldDictEntry {
+                id: next_id,
+                full_type,
+                flags: WORLD_DICT_FLAG_VANILLA,
+            });
+            next_id = next_id
+                .checked_add(1)
+                .ok_or(ProtocolError::InvalidField("item count"))?;
+        }
+        Self::from_catalog_and_world_dict(catalog, &entries, next_id)
+    }
+
+    /// Builds an [`ItemFactory`] adopting an authoritative persisted `WorldDictionary` table
+    /// (preserving exact IDs and tombstoned/removed entries verbatim across restarts/mod updates).
+    pub fn from_catalog_and_world_dict(
+        catalog: ItemCatalog,
+        entries: &[WorldDictEntry],
+        next_dict_info_id: i16,
+    ) -> Result<Self, ServerError> {
+        if entries.is_empty() {
+            return Err(
+                ConfigError::Invalid("persisted WorldDictionary has no item entries").into(),
+            );
+        }
+        let mut registry_ids = BTreeMap::new();
+        let mut id_to_full_type = BTreeMap::new();
+        for entry in entries {
+            if entry.id < 0 || entry.id >= next_dict_info_id {
+                return Err(ProtocolError::InvalidField("item registry ID").into());
+            }
+            if id_to_full_type
+                .insert(entry.id, entry.full_type.clone())
+                .is_some()
+            {
+                return Err(ProtocolError::InvalidField("duplicate item registry ID").into());
+            }
+            let active = (entry.flags & (WORLD_DICT_FLAG_REMOVED | WORLD_DICT_FLAG_OBSOLETE)) == 0;
+            if active {
+                registry_ids.insert(entry.full_type.clone(), entry.id);
+            }
+        }
         Ok(Self {
             catalog,
             registry_ids,
             id_to_full_type,
+            dict_entries: entries.to_vec(),
+            next_dict_info_id,
         })
     }
 
     /// Minimal built-in catalog used by headless tests when `game_dir == None`.
-    pub fn fallback_minimal() -> Result<Self, ServerError> {
+    pub fn fallback_catalog() -> Result<ItemCatalog, ServerError> {
         const FALLBACK_SCRIPT: &str = r#"
 module Base {
     item Apple {
@@ -59,6 +105,9 @@ module Base {
         HungerChange = -16,
         ThirstChange = -7,
         Calories = 95,
+        Proteins = 0.47,
+        Lipids = 0.31,
+        Carbohydrates = 25.13,
         DaysFresh = 5,
         DaysTotallyRotten = 8,
     }
@@ -159,16 +208,20 @@ module Base {
         BodyLocation = base:pants,
     }
     item WaterBottle {
-        ItemType = base:drainable,
+        ItemType = base:normal,
         Weight = 0.8,
         ConditionMax = 100,
-        UseDelta = 0.1,
     }
 }
 "#;
         let mut catalog = ItemCatalog::new();
         catalog.ingest_script_str(FALLBACK_SCRIPT)?;
-        Self::from_catalog(catalog)
+        Ok(catalog)
+    }
+
+    /// Minimal built-in factory used by headless tests when `game_dir == None`.
+    pub fn fallback_minimal() -> Result<Self, ServerError> {
+        Self::from_catalog(Self::fallback_catalog()?)
     }
 
     #[must_use]
@@ -181,12 +234,56 @@ module Base {
         &self.registry_ids
     }
 
-    /// Returns the ordered short names for `connection_details` (`0x002B/0`).
+    #[must_use]
+    pub fn next_dict_info_id(&self) -> i16 {
+        self.next_dict_info_id
+    }
+
+    /// Returns persisted `WorldDictionary` wire entries (preserving IDs and removed/obsolete flags)
+    /// for `connection_details_with_dictionary` (`0x002B/0`).
+    pub fn wire_dict_entries(&self) -> Result<Vec<WorldDictWireEntry<'_>>, ProtocolError> {
+        let mut out = Vec::with_capacity(self.dict_entries.len());
+        for entry in &self.dict_entries {
+            let short_name = entry
+                .full_type
+                .strip_prefix("Base.")
+                .unwrap_or(&entry.full_type);
+            if short_name.is_empty() || short_name.contains('.') {
+                return Err(ProtocolError::InvalidField("item name"));
+            }
+            out.push(WorldDictWireEntry {
+                id: entry.id,
+                short_name,
+                flags: entry.flags,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Returns the ordered short names matching contiguous `registry_ids` for `connection_details`.
     pub fn ordered_short_names(&self) -> Result<Vec<&str>, ProtocolError> {
         world_dict_ordered_short_names(&self.registry_ids)
     }
 
-    /// Resolves `"Base.<short>"` or `"<short>"` to its `WorldDictionary` short ID.
+    /// Returns `true` when `full_type` can be safely minted into world loot containers.
+    ///
+    /// Explicitly excludes `ItemClass::Animal` (`Base.Animal` requires >=259B `IsoAnimal` payload)
+    /// and unsupported `ItemClass::KeyRing`, as well as removed/unknown dictionary entries.
+    #[must_use]
+    pub fn is_mintable(&self, full_type: &str) -> bool {
+        let Some(def) = self.lookup_def(full_type) else {
+            return false;
+        };
+        if !self.registry_ids.contains_key(&def.full_type) {
+            return false;
+        }
+        !matches!(
+            def.typed_stats().class,
+            ItemClass::Animal | ItemClass::KeyRing
+        )
+    }
+
+    /// Resolves `"Base.<short>"` or `"<short>"` to its active `WorldDictionary` short ID.
     #[must_use]
     pub fn registry_id(&self, full_type: &str) -> Option<i16> {
         if let Some(&id) = self.registry_ids.get(full_type) {
@@ -201,8 +298,7 @@ module Base {
     /// Returns `(body_location, clothing_item)` for a `WorldDictionary` short ID.
     #[must_use]
     pub fn worn_metadata(&self, registry_id: i16) -> Option<(Option<String>, Option<String>)> {
-        let idx = usize::try_from(registry_id).ok()?;
-        let full_type = self.id_to_full_type.get(idx)?;
+        let full_type = self.id_to_full_type.get(&registry_id)?;
         let def = self.catalog.get(full_type)?;
         Some((
             get_non_empty_prop_ci(def, "BodyLocation"),
@@ -210,13 +306,13 @@ module Base {
         ))
     }
 
-    /// Returns the safely clamped full condition for freshly minted items of `full_type`.
+    /// Returns the safely clamped full condition (signed `i8::MAX` = 127) for freshly minted items.
     #[must_use]
     pub fn default_condition(&self, full_type: &str) -> u16 {
         let Some(def) = self.lookup_def(full_type) else {
             return ItemRecord::DEFAULT_CONDITION;
         };
-        let max_cond = def.typed_stats().condition_max.clamp(1, i32::from(u8::MAX));
+        let max_cond = def.typed_stats().condition_max.clamp(1, i32::from(i8::MAX));
         max_cond as u16
     }
 
@@ -232,8 +328,16 @@ module Base {
         let registry_id = *self.registry_ids.get(&def.full_type)?;
         let stats = def.typed_stats();
         let class = map_item_class(&stats.class);
-        let condition_max = stats.condition_max.clamp(1, i32::from(u8::MAX));
+        let condition_max = stats.condition_max.clamp(1, i32::from(i8::MAX));
         let clamped_condition = condition.min(condition_max as u16);
+        let use_delta = if class == WireItemClass::WeaponPart
+            && !stats.has_explicit_use_delta
+            && !stats.uses_battery
+        {
+            1.0
+        } else {
+            stats.use_delta
+        };
 
         Some(ItemWireSpec {
             item_id,
@@ -245,22 +349,59 @@ module Base {
             weight: stats.weight,
             max_ammo: stats.max_ammo,
             current_ammo: 0,
-            use_delta: stats.use_delta,
+            use_delta,
+            food_age: 0.0,
+            food_last_aged: -1.0,
             hunger_change: stats.hunger_change,
             thirst_change: stats.thirst_change,
             calories: stats.calories,
+            proteins: stats.proteins,
+            lipids: stats.lipids,
+            carbohydrates: stats.carbohydrates,
+            unhappy_change: stats.unhappy_change,
+            boredom_change: stats.boredom_change,
+            is_cookable: stats.is_cookable,
+            dangerous_uncooked: stats.dangerous_uncooked,
+            stress_change: stats.stress_change,
+            fatigue_change: stats.fatigue_change,
+            endurance_change: stats.endurance_change,
+            pain_reduction: stats.pain_reduction,
+            flu_reduction: stats.flu_reduction,
+            food_sickness_change: stats.food_sickness_change,
+            poison_power: stats.poison_power,
             days_fresh: stats.days_fresh,
             days_totally_rotten: stats.days_totally_rotten,
             min_damage: stats.min_damage,
             max_damage: stats.max_damage,
             max_range: stats.max_range,
+            min_range_ranged: stats.min_range_ranged,
+            clip_size: stats.clip_size,
+            recoil_delay: stats.recoil_delay,
+            aiming_time: stats.aiming_time,
+            reload_time: stats.reload_time,
+            hit_chance: stats.hit_chance,
+            min_angle: stats.min_angle,
+            max_angle: stats.max_angle,
+            fire_mode: stats.fire_mode,
+            cyclic_rate_multiplier: stats.cyclic_rate_multiplier,
+            min_sight_range: stats.min_sight_range,
+            max_sight_range: stats.max_sight_range,
             capacity: stats.capacity,
             weight_reduction: stats.weight_reduction,
             num_pages: stats.num_pages,
+            can_be_write: stats.can_be_write,
+            learned_recipes: Vec::new(),
             body_location: stats.body_location,
             clothing_item: stats.clothing_item,
-            map_id: get_non_empty_prop_ci(def, "Map"),
+            visual_tint: None,
+            key_id: -1,
+            number_of_key: if stats.is_padlock { 2 } else { 0 },
             world_sprite: get_non_empty_prop_ci(def, "WorldObjectSprite"),
+            moveable_light: None,
+            radio_device_data: None,
+            map_id: get_non_empty_prop_ci(def, "Map"),
+            map_fonts: Vec::new(),
+            map_symbols: Vec::new(),
             extra_data: None,
         })
     }
@@ -338,18 +479,19 @@ mod tests {
     use crate::world::{ContainerKey, ItemId};
 
     #[test]
-    fn encodes_synthetic_items_covering_every_vanilla_item_class() {
+    fn encodes_synthetic_items_covering_every_vanilla_item_class_and_excludes_animal_from_minting()
+    {
         let script = r#"
 module Base {
     item TestNormal { ItemType = base:normal, Weight = 0.5, ConditionMax = 10, }
-    item TestWeapon { ItemType = base:weapon, Weight = 2.0, ConditionMax = 15, MinDamage = 0.6, MaxDamage = 1.2, MaxRange = 1.3, }
+    item TestWeapon { ItemType = base:weapon, Weight = 2.0, ConditionMax = 15, MinDamage = 0.6, MaxDamage = 1.2, MaxRange = 1.3, MinAngle = 0.72, }
     item TestWeaponPart { ItemType = base:weaponpart, Weight = 0.3, ConditionMax = 10, }
-    item TestFood { ItemType = base:food, Weight = 0.2, HungerChange = -20, ThirstChange = -5, Calories = 180, DaysFresh = 4, DaysTotallyRotten = 9, }
+    item TestFood { ItemType = base:food, Weight = 0.2, HungerChange = -20, ThirstChange = -5, Calories = 180, Proteins = 12.0, IsCookable = true, DaysFresh = 4, DaysTotallyRotten = 9, }
     item TestClothing { ItemType = base:clothing, Weight = 0.6, BodyLocation = base:jacket, ClothingItem = Jacket_Black, }
     item TestDrainable { ItemType = base:drainable, Weight = 0.8, UseDelta = 0.125, }
-    item TestLiterature { ItemType = base:literature, Weight = 0.5, NumberOfPages = 220, }
+    item TestLiterature { ItemType = base:literature, Weight = 0.5, NumberOfPages = 220, CanBeWrite = true, }
     item TestContainer { ItemType = base:container, Weight = 1.2, Capacity = 18, WeightReduction = 65, BodyLocation = base:back, ClothingItem = Bag_Hiking, }
-    item TestKey { ItemType = base:key, Weight = 0.05, }
+    item TestKey { ItemType = base:key, Weight = 0.05, Padlock = true, }
     item TestKeyRing { ItemType = base:keyring, Weight = 0.1, Capacity = 1, WeightReduction = 85, }
     item TestAlarmClock { ItemType = base:alarmclock, Weight = 0.5, }
     item TestAlarmClockClothing { ItemType = base:alarmclockclothing, Weight = 0.1, BodyLocation = base:leftwrist, ClothingItem = Watch_Black, }
@@ -363,8 +505,18 @@ module Base {
         catalog.ingest_script_str(script).unwrap();
         let factory = ItemFactory::from_catalog(catalog).unwrap();
         assert_eq!(factory.registry_ids().len(), 16);
+        assert!(!factory.is_mintable("Base.TestAnimal"));
+        assert!(!factory.is_mintable("Base.TestKeyRing"));
+        assert!(factory.is_mintable("Base.TestWeapon"));
+        assert_eq!(
+            factory
+                .build_wire_spec("Base.TestKey", 1, 10)
+                .unwrap()
+                .number_of_key,
+            2
+        );
 
-        for (next_id, (full_type, _)) in (1u64..).zip(factory.catalog().iter()) {
+        for (next_id, (full_type, def)) in (1u64..).zip(factory.catalog().iter()) {
             let cond = factory.default_condition(full_type);
             let record = ItemRecord {
                 id: ItemId(next_id),
@@ -372,6 +524,10 @@ module Base {
                 condition: cond,
                 location: ContainerKey::PlayerInventory(OnlineId(0)),
             };
+            if def.typed_stats().class == ItemClass::Animal {
+                assert!(factory.encode_wire_item(&record).is_err());
+                continue;
+            }
             let wire = factory.encode_wire_item(&record).unwrap().unwrap();
             let packet = AddInventoryItemToContainerPacket {
                 container: Some(ContainerId::PlayerInventory(0)),
@@ -381,5 +537,17 @@ module Base {
             let decoded = AddInventoryItemToContainerPacket::decode(&frame.payload).unwrap();
             assert_eq!(decoded, packet, "failed 0x007D roundtrip for {full_type}");
         }
+
+        // Verify fallback_minimal classifies WaterBottle as Build 42.23.0 base:normal.
+        let fallback = ItemFactory::fallback_minimal().unwrap();
+        assert_eq!(
+            fallback
+                .catalog()
+                .get("Base.WaterBottle")
+                .unwrap()
+                .typed_stats()
+                .class,
+            ItemClass::Normal
+        );
     }
 }

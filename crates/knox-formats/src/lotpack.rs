@@ -908,6 +908,67 @@ pub fn extract_chunk_rooms(
     extracted
 }
 
+/// Resolves the exact room name for one chunk-local square `(lx, ly, z)` inside `tiles`.
+///
+/// Checks Build `42.23.0` `.lotheader` room rectangles first using `(tiles.local_cx * 8 + lx,
+/// tiles.local_cy * 8 + ly, z)`, then falls back to per-square `.lotpack` `room_id` metadata.
+/// Returns `None` for out-of-bounds coordinates or squares outside any named room.
+#[must_use]
+pub fn room_name_for_square<'a>(
+    header: &'a LotHeaderFull,
+    tiles: &LotChunkTiles,
+    lx: u8,
+    ly: u8,
+    z: i8,
+) -> Option<&'a str> {
+    if i32::from(lx) >= CHUNK_SIZE_SQUARES
+        || i32::from(ly) >= CHUNK_SIZE_SQUARES
+        || !SquareCoord::is_valid_z(z)
+    {
+        return None;
+    }
+
+    let cell_x = i32::from(tiles.local_cx)
+        .saturating_mul(CHUNK_SIZE_SQUARES)
+        .saturating_add(i32::from(lx));
+    let cell_y = i32::from(tiles.local_cy)
+        .saturating_mul(CHUNK_SIZE_SQUARES)
+        .saturating_add(i32::from(ly));
+
+    for room in &header.rooms {
+        if room.layer != i32::from(z) || room.name.is_empty() {
+            continue;
+        }
+        for rect in &room.rects {
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            if cell_x >= rect.x
+                && cell_x < rect.x.saturating_add(rect.width)
+                && cell_y >= rect.y
+                && cell_y < rect.y.saturating_add(rect.height)
+            {
+                return Some(room.name.as_str());
+            }
+        }
+    }
+
+    for sq in &tiles.squares {
+        if sq.local_x == lx
+            && sq.local_y == ly
+            && sq.z == z
+            && let Some(room_id) = sq.room_id
+            && let Ok(room_idx) = usize::try_from(room_id)
+            && let Some(room) = header.rooms.get(room_idx)
+            && !room.name.is_empty()
+        {
+            return Some(room.name.as_str());
+        }
+    }
+
+    None
+}
+
 /// Classifies Build 42 standard and garage door tile names, returning `Some(north)`.
 ///
 /// Explicitly excludes door frames (`fixtures_doors_frames_*`) and unrelated `indoor`/`outdoor`
@@ -1457,5 +1518,94 @@ mod tests {
             containers: Vec::new(),
         };
         assert!(extract_chunk_rooms(ChunkCoord { x: 10, y: 10 }, &header, &empty_tiles).is_empty());
+    }
+
+    #[test]
+    fn room_name_for_square_distinguishes_exact_rooms_and_levels_within_one_chunk() {
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            width: 8,
+            height: 8,
+            min_level: 0,
+            max_level: 1,
+            tile_names: vec!["floors_interior_tilesandwood_01_0".to_owned()],
+            rooms: vec![
+                LotRoom {
+                    name: "livingroom".to_owned(),
+                    layer: 0,
+                    rects: vec![LotRoomRect {
+                        x: 8,
+                        y: 16,
+                        width: 4,
+                        height: 8,
+                    }],
+                    meta_objects: Vec::new(),
+                },
+                LotRoom {
+                    name: "kitchen".to_owned(),
+                    layer: 0,
+                    rects: vec![LotRoomRect {
+                        x: 12,
+                        y: 16,
+                        width: 4,
+                        height: 4,
+                    }],
+                    meta_objects: Vec::new(),
+                },
+                LotRoom {
+                    name: "bedroom".to_owned(),
+                    layer: 1,
+                    rects: vec![LotRoomRect {
+                        x: 12,
+                        y: 16,
+                        width: 4,
+                        height: 4,
+                    }],
+                    meta_objects: Vec::new(),
+                },
+                LotRoom {
+                    name: "garage".to_owned(),
+                    layer: 0,
+                    rects: Vec::new(),
+                    meta_objects: Vec::new(),
+                },
+            ],
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+        let tiles = LotChunkTiles {
+            local_cx: 1,
+            local_cy: 2,
+            squares: vec![LotSquareTiles {
+                local_x: 7,
+                local_y: 7,
+                z: 0,
+                room_id: Some(3),
+                tile_indices: vec![0],
+            }],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+
+        assert_eq!(
+            room_name_for_square(&header, &tiles, 0, 0, 0),
+            Some("livingroom")
+        );
+        assert_eq!(
+            room_name_for_square(&header, &tiles, 4, 0, 0),
+            Some("kitchen")
+        );
+        assert_eq!(
+            room_name_for_square(&header, &tiles, 4, 0, 1),
+            Some("bedroom")
+        );
+        assert_eq!(
+            room_name_for_square(&header, &tiles, 7, 7, 0),
+            Some("garage")
+        );
+        assert_eq!(room_name_for_square(&header, &tiles, 5, 5, 0), None);
+        assert_eq!(room_name_for_square(&header, &tiles, 8, 0, 0), None);
+        assert_eq!(room_name_for_square(&header, &tiles, 0, 0, 32), None);
     }
 }

@@ -131,6 +131,35 @@ fn sessions_reject_duplicates_and_recycle_ids_after_removal() {
 }
 
 #[test]
+fn sessions_use_fifo_online_id_recycling_and_monotonic_generation_fence() {
+    let mut sessions = SessionManager::new(4).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 4321));
+    let admit = |sessions: &mut SessionManager, peer| {
+        sessions.admit_peer(
+            PeerId(peer),
+            addr,
+            peer,
+            1400,
+            ServerTick(1),
+            PeerRateLimiter::new(10, 10, 2, Instant::now()),
+        )
+    };
+    assert_eq!(admit(&mut sessions, 1), Some(OnlineId(0)));
+    assert_eq!(admit(&mut sessions, 2), Some(OnlineId(1)));
+    let gen1 = sessions.get(PeerId(1)).unwrap().session_generation;
+    let gen2 = sessions.get(PeerId(2)).unwrap().session_generation;
+    assert!(gen2 > gen1);
+
+    // Free OnlineId(0) -> FIFO must push it behind OnlineId(2) and OnlineId(3).
+    sessions.remove_peer(PeerId(1)).unwrap();
+    assert_eq!(admit(&mut sessions, 3), Some(OnlineId(2)));
+    assert_eq!(admit(&mut sessions, 4), Some(OnlineId(3)));
+    assert_eq!(admit(&mut sessions, 5), Some(OnlineId(0)));
+    let gen5 = sessions.get(PeerId(5)).unwrap().session_generation;
+    assert!(gen5 > gen2);
+}
+
+#[test]
 fn chunk_membership_tracks_spawn_move_unsubscribe_and_despawn() {
     let mut world = WorldState::default();
     assert_eq!(world.advance_tick(), ServerTick(1));

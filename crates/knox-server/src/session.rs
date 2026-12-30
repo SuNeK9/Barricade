@@ -1,8 +1,9 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use knox_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use knox_protocol::packets::CreatePlayerResponse;
+use knox_protocol::packets::{CreatePlayerResponse, PlayerUpdateReliable};
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
@@ -39,13 +40,18 @@ pub struct PeerMetrics {
 pub struct PeerSession {
     pub peer_id: PeerId,
     pub online_id: OnlineId,
+    /// Strictly monotonic per-session fence guarding against OnlineId reuse races.
+    pub session_generation: u64,
     pub addr: SocketAddr,
     pub client_guid: u64,
     pub mtu: u16,
     pub state: SessionState,
+    pub(crate) was_in_world: bool,
     pub(crate) loading: LoadingStage,
     pub(crate) appearance: Option<CreatePlayerResponse>,
     pub(crate) awaiting_initial_grid: bool,
+    pub(crate) last_movement_tx: Option<Instant>,
+    pub(crate) last_movement_packet: Option<PlayerUpdateReliable>,
     pub username: Option<String>,
     pub connected_at_tick: ServerTick,
     pub last_activity_tick: ServerTick,
@@ -65,7 +71,9 @@ impl PeerSession {
 #[derive(Debug)]
 pub struct SessionManager {
     sessions: HashMap<PeerId, PeerSession>,
-    free_ids: Vec<OnlineId>,
+    /// FIFO recycling queue so freshly freed `OnlineId`s are not immediately reused.
+    free_ids: VecDeque<OnlineId>,
+    next_generation: u64,
 }
 
 impl SessionManager {
@@ -73,7 +81,8 @@ impl SessionManager {
         validate_max_players(max_players)?;
         Ok(Self {
             sessions: HashMap::with_capacity(max_players),
-            free_ids: (0..max_players as i16).rev().map(OnlineId).collect(),
+            free_ids: (0..max_players as i16).map(OnlineId).collect(),
+            next_generation: 1,
         })
     }
 
@@ -89,17 +98,23 @@ impl SessionManager {
         let Entry::Vacant(slot) = self.sessions.entry(peer_id) else {
             return None;
         };
-        let online_id = self.free_ids.pop()?;
+        let online_id = self.free_ids.pop_front()?;
+        let session_generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
         slot.insert(PeerSession {
             peer_id,
             online_id,
+            session_generation,
             addr,
             client_guid,
             mtu,
             state: SessionState::Handshaking,
+            was_in_world: false,
             loading: LoadingStage::Profile,
             appearance: None,
             awaiting_initial_grid: true,
+            last_movement_tx: None,
+            last_movement_packet: None,
             username: None,
             connected_at_tick: tick,
             last_activity_tick: tick,
@@ -111,7 +126,7 @@ impl SessionManager {
 
     pub fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
         let session = self.sessions.remove(&peer)?;
-        self.free_ids.push(session.online_id);
+        self.free_ids.push_back(session.online_id);
         Some(session)
     }
 
@@ -137,6 +152,10 @@ impl SessionManager {
 
     pub fn iter(&self) -> impl Iterator<Item = &PeerSession> {
         self.sessions.values()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut PeerSession> {
+        self.sessions.values_mut()
     }
 
     pub(crate) fn in_world(&self) -> impl Iterator<Item = &PeerSession> {

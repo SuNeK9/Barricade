@@ -6,11 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::FormatError;
-use crate::item_schema::ItemTypedStats;
+use crate::item_schema::{ItemClass, ItemTypedStats};
 use crate::script::{MAX_SCRIPT_BYTES, parse_script};
 
 const MAX_DIR_WALK_DEPTH: usize = 32;
 const MAX_SCANNED_FILES: usize = 65_536;
+const STOCK_42_23_HASHMAP_MASK: usize = 8192 - 1;
 
 /// One item definition extracted from a script `item <short_name> { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +59,7 @@ pub struct CatalogLoadReport {
 #[derive(Debug, Clone, Default)]
 pub struct ItemCatalog {
     items: BTreeMap<String, ItemDef>,
+    load_order: Vec<String>,
 }
 
 impl ItemCatalog {
@@ -98,6 +100,9 @@ impl ItemCatalog {
                     weight,
                     properties: block.properties,
                 };
+                if !self.items.contains_key(&full_type) {
+                    self.load_order.push(full_type.clone());
+                }
                 self.items.insert(full_type, def);
                 count = count.saturating_add(1);
             }
@@ -199,17 +204,34 @@ impl ItemCatalog {
                 }
 
                 match fs::read_to_string(&path) {
-                    Ok(content) => match report.catalog.ingest_script_str(&content) {
-                        Ok(loaded) => {
-                            report.items_loaded = report.items_loaded.saturating_add(loaded);
+                    Ok(content) => {
+                        let prev_len = report.catalog.load_order.len();
+                        match report.catalog.ingest_script_str(&content) {
+                            Ok(loaded) => {
+                                report.items_loaded = report.items_loaded.saturating_add(loaded);
+                                for full_type in &report.catalog.load_order[prev_len..] {
+                                    if let Some(def) = report.catalog.items.get(full_type)
+                                        && def.item_type.as_deref().is_some_and(|raw| {
+                                            ItemClass::from_item_type(raw) == ItemClass::KeyRing
+                                        })
+                                    {
+                                        report.warnings.push(CatalogLoadWarning {
+                                            path: path.clone(),
+                                            message: format!(
+                                                "item `{full_type}` declares unsupported `ItemType = base:keyring` (Build 42.23.0 vanilla keyrings use `base:container`)"
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                report.warnings.push(CatalogLoadWarning {
+                                    path,
+                                    message: err.to_string(),
+                                });
+                            }
                         }
-                        Err(err) => {
-                            report.warnings.push(CatalogLoadWarning {
-                                path,
-                                message: err.to_string(),
-                            });
-                        }
-                    },
+                    }
                     Err(err) => {
                         report.warnings.push(CatalogLoadWarning {
                             path,
@@ -262,12 +284,34 @@ impl ItemCatalog {
         histogram
     }
 
-    /// Returns every loaded `full_type` in deterministic lexicographical order for
-    /// `WorldDictionary` ID assignment.
+    /// Returns every loaded `full_type` in deterministic lexicographical order.
     #[must_use]
     pub fn sorted_full_types(&self) -> Vec<&str> {
         self.items.keys().map(String::as_str).collect()
     }
+
+    /// Reproduces Build `42.23.0` fresh `WorldDictionary` Java `HashMap` bucket order
+    /// (`cap = 8192`, `(h ^ (h >>> 16)) & 8191`, UTF-16 `String.hashCode`, wrapping 32-bit math),
+    /// preserving first-seen declaration order within bucket collisions.
+    #[must_use]
+    pub fn stock_42_23_order(&self) -> Vec<&str> {
+        let mut ordered: Vec<&str> = self.load_order.iter().map(String::as_str).collect();
+        ordered.sort_by_key(|ft| java_hashmap_bucket(ft, STOCK_42_23_HASHMAP_MASK));
+        ordered
+    }
+}
+
+fn java_string_hash_code(s: &str) -> u32 {
+    let mut h = 0u32;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(u32::from(unit));
+    }
+    h
+}
+
+fn java_hashmap_bucket(s: &str, cap_mask: usize) -> usize {
+    let h = java_string_hash_code(s);
+    ((h ^ (h >> 16)) as usize) & cap_mask
 }
 
 fn is_txt_file(path: &Path) -> bool {
@@ -365,6 +409,69 @@ module Farming {
         assert!(report.warnings[0].path.ends_with("broken.txt"));
         assert!(report.catalog.get("Base.Lantern").is_some());
         assert_eq!(report.catalog.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stock_42_23_order_reproduces_java_hashmap_buckets_and_preserves_ties() {
+        assert_eq!(java_string_hash_code("Base.Axe"), 0x9D2C_8671);
+        assert_eq!(
+            java_hashmap_bucket("Base.Axe", STOCK_42_23_HASHMAP_MASK),
+            7005
+        );
+        assert_eq!(
+            java_hashmap_bucket("Base.Fertilizer", STOCK_42_23_HASHMAP_MASK),
+            7005
+        );
+        assert_eq!(
+            java_hashmap_bucket("Base.Bandage", STOCK_42_23_HASHMAP_MASK),
+            4235
+        );
+
+        let script = r#"
+module Base {
+    item Fertilizer { ItemType = base:drainable }
+    item Axe { ItemType = base:weapon }
+    item Bandage { ItemType = base:normal }
+}
+"#;
+        let mut catalog = ItemCatalog::new();
+        catalog.ingest_script_str(script).unwrap();
+        // Bandage (bucket 4235) precedes Fertilizer and Axe (both bucket 7005),
+        // and Fertilizer precedes Axe because declaration order is preserved within ties.
+        assert_eq!(
+            catalog.stock_42_23_order(),
+            vec!["Base.Bandage", "Base.Fertilizer", "Base.Axe"]
+        );
+        // Existing lexicographical helper remains untouched.
+        assert_eq!(
+            catalog.sorted_full_types(),
+            vec!["Base.Axe", "Base.Bandage", "Base.Fertilizer"]
+        );
+    }
+
+    #[test]
+    fn load_dir_warns_on_modded_base_keyring_item_type() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "knox_formats_keyring_warn_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mod_keyring.txt"),
+            "module Base { item ModRing { ItemType = base:keyring, Weight = 0.1, } }\n",
+        )
+        .unwrap();
+
+        let report = ItemCatalog::load_dir(&dir).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].message.contains("base:keyring"));
 
         let _ = fs::remove_dir_all(&dir);
     }

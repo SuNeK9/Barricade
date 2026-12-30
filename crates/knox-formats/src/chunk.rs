@@ -1,6 +1,6 @@
 //! Build `42.23.0` (`WorldVersion 253`) `IsoChunk` synthesizer, verifier, and bounded `NativeMapLoader`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use crate::error::FormatError;
 use crate::lotpack::{
     ExtractedContainer, ExtractedDoor, ExtractedRoom, LotChunkTiles, LotHeaderFull, LotPackIndex,
     extract_chunk_features, extract_chunk_rooms, parse_lotheader_full, parse_lotpack_chunk_indexed,
+    room_name_for_square as lotpack_room_name_for_square,
 };
 use crate::map::{
     MAX_CHUNK_BIN_BYTES, cell_lotheader_path, cell_lotpack_path, parse_chunk_bin_header,
@@ -1415,6 +1416,137 @@ impl NativeMapLoader {
         Ok(Some(extract_chunk_rooms(coord, &loaded.header, &tiles)))
     }
 
+    /// Resolves the exact room name at global `square`, returning `Ok(None)` if the cell does
+    /// not exist, `square.z` is out of range, or the square is outside any named room.
+    pub fn room_name_for_square(
+        &mut self,
+        square: SquareCoord,
+    ) -> Result<Option<String>, FormatError> {
+        if !SquareCoord::is_valid_z(square.z) {
+            return Ok(None);
+        }
+        let coord = square.chunk_coord();
+        let cell = coord.cell_coord();
+        self.ensure_cell_cached(cell)?;
+        let Some((_, entry)) = self.cache.back() else {
+            return Err(FormatError::InvalidLayout {
+                context: "cell cache",
+                message: "cache unexpectedly empty after load".to_owned(),
+            });
+        };
+        let CellCacheEntry::Loaded(loaded) = entry else {
+            return Ok(None);
+        };
+
+        let local_cx = coord.x.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let local_cy = coord.y.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let tiles = parse_lotpack_chunk_indexed(
+            &loaded.lotpack_bytes,
+            &loaded.index,
+            &loaded.header,
+            local_cx,
+            local_cy,
+        )?;
+        let lx = square.x.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+        let ly = square.y.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+        Ok(
+            lotpack_room_name_for_square(&loaded.header, &tiles, lx, ly, square.z)
+                .map(str::to_owned),
+        )
+    }
+
+    /// Builds a per-square room map for every square inside `coord` belonging to a named room.
+    pub fn load_chunk_square_rooms(
+        &mut self,
+        coord: ChunkCoord,
+    ) -> Result<Option<HashMap<SquareCoord, String>>, FormatError> {
+        let cell = coord.cell_coord();
+        self.ensure_cell_cached(cell)?;
+        let Some((_, entry)) = self.cache.back() else {
+            return Err(FormatError::InvalidLayout {
+                context: "cell cache",
+                message: "cache unexpectedly empty after load".to_owned(),
+            });
+        };
+        let CellCacheEntry::Loaded(loaded) = entry else {
+            return Ok(None);
+        };
+
+        let local_cx = coord.x.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let local_cy = coord.y.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let tiles = parse_lotpack_chunk_indexed(
+            &loaded.lotpack_bytes,
+            &loaded.index,
+            &loaded.header,
+            local_cx,
+            local_cy,
+        )?;
+        let base_x = coord.x.saturating_mul(CHUNK_SIZE_SQUARES);
+        let base_y = coord.y.saturating_mul(CHUNK_SIZE_SQUARES);
+        let chunk_x0 = i32::from(local_cx).saturating_mul(CHUNK_SIZE_SQUARES);
+        let chunk_y0 = i32::from(local_cy).saturating_mul(CHUNK_SIZE_SQUARES);
+        let chunk_x1 = chunk_x0.saturating_add(CHUNK_SIZE_SQUARES);
+        let chunk_y1 = chunk_y0.saturating_add(CHUNK_SIZE_SQUARES);
+
+        let mut map: HashMap<SquareCoord, String> = HashMap::new();
+        for room in &loaded.header.rooms {
+            if room.name.is_empty() {
+                continue;
+            }
+            let Ok(z) = i8::try_from(room.layer) else {
+                continue;
+            };
+            if !SquareCoord::is_valid_z(z) {
+                continue;
+            }
+            for rect in &room.rects {
+                if rect.width <= 0 || rect.height <= 0 {
+                    continue;
+                }
+                let ix0 = rect.x.max(chunk_x0);
+                let iy0 = rect.y.max(chunk_y0);
+                let ix1 = rect.x.saturating_add(rect.width).min(chunk_x1);
+                let iy1 = rect.y.saturating_add(rect.height).min(chunk_y1);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+                for cx in ix0..ix1 {
+                    let lx = cx - chunk_x0;
+                    for cy in iy0..iy1 {
+                        let ly = cy - chunk_y0;
+                        let world_sq = SquareCoord {
+                            x: base_x.saturating_add(lx),
+                            y: base_y.saturating_add(ly),
+                            z,
+                        };
+                        map.entry(world_sq).or_insert_with(|| room.name.clone());
+                    }
+                }
+            }
+        }
+        for sq in &tiles.squares {
+            if i32::from(sq.local_x) >= CHUNK_SIZE_SQUARES
+                || i32::from(sq.local_y) >= CHUNK_SIZE_SQUARES
+                || !SquareCoord::is_valid_z(sq.z)
+            {
+                continue;
+            }
+            if let Some(room_id) = sq.room_id
+                && let Ok(room_idx) = usize::try_from(room_id)
+                && let Some(room) = loaded.header.rooms.get(room_idx)
+                && !room.name.is_empty()
+            {
+                let world_sq = SquareCoord {
+                    x: base_x.saturating_add(i32::from(sq.local_x)),
+                    y: base_y.saturating_add(i32::from(sq.local_y)),
+                    z: sq.z,
+                };
+                map.entry(world_sq).or_insert_with(|| room.name.clone());
+            }
+        }
+        Ok(Some(map))
+    }
+
     /// Loads a raw Build `42.23.0` saved chunk blob from `save_dir/map/<x>/<y>.bin`, validating
     /// its header and length bounds. Returns `Ok(None)` if the file does not exist.
     pub fn load_save_chunk_blob(
@@ -2024,6 +2156,30 @@ mod tests {
         assert_eq!(rooms[0].name, "kitchen");
         assert_eq!(rooms[0].z, 0);
         assert_eq!(rooms[0].square_count, 6);
+        assert_eq!(
+            loader
+                .room_name_for_square(SquareCoord { x: 0, y: 0, z: 0 })
+                .unwrap()
+                .as_deref(),
+            Some("kitchen")
+        );
+        assert_eq!(
+            loader
+                .room_name_for_square(SquareCoord { x: 7, y: 7, z: 0 })
+                .unwrap(),
+            None
+        );
+        let sq_rooms = loader
+            .load_chunk_square_rooms(ChunkCoord { x: 0, y: 0 })
+            .unwrap()
+            .unwrap();
+        assert_eq!(sq_rooms.len(), 6);
+        assert_eq!(
+            sq_rooms
+                .get(&SquareCoord { x: 2, y: 1, z: 0 })
+                .map(String::as_str),
+            Some("kitchen")
+        );
         assert!(
             loader
                 .load_chunk_rooms(ChunkCoord { x: 999, y: 999 })

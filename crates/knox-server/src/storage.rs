@@ -1,5 +1,6 @@
 //! Versioned, deterministic world snapshots. Sessions and secondary indexes are transient.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -9,14 +10,20 @@ use knox_protocol::{PacketLimits, PacketReader, PacketWriter, ProtocolError, TAR
 use thiserror::Error;
 
 use crate::world::{
-    ContainerKey, DoorKey, DoorState, ItemId, ItemRecord, WorldError, WorldState, valid_pos,
+    ContainerKey, DoorKey, DoorState, ItemId, ItemRecord, WORLD_DICT_FLAG_MODDED,
+    WORLD_DICT_FLAG_OBSOLETE, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA, WorldDictEntry,
+    WorldError, WorldState, valid_pos,
 };
 
 #[cfg(test)]
 mod tests;
 
 const MAGIC: &[u8; 8] = b"KNOXDB01";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
+const ALLOWED_WORLD_DICT_FLAGS: u8 = WORLD_DICT_FLAG_MODDED
+    | WORLD_DICT_FLAG_VANILLA
+    | WORLD_DICT_FLAG_OBSOLETE
+    | WORLD_DICT_FLAG_REMOVED;
 const HEADER_SIZE: usize = 24;
 const LIMITS: PacketLimits = PacketLimits {
     max_bytes_len: 64 * 1024 * 1024,
@@ -214,6 +221,7 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         world.profiles.len(),
         items.len(),
         world.seeded_loot_chunks.len(),
+        world.world_dict.len(),
     ]
     .into_iter()
     .any(|len| len > LIMITS.max_collection_len)
@@ -274,6 +282,26 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     for &(cx, cy) in &world.seeded_loot_chunks {
         w.write_i32_be(cx);
         w.write_i32_be(cy);
+        if w.len() > LIMITS.max_bytes_len {
+            return Err(StorageError::InvalidLength);
+        }
+    }
+    if world.next_dict_info_id < 0 {
+        return Err(StorageError::InvalidData("negative next dictionary ID"));
+    }
+    w.write_i16_be(world.next_dict_info_id);
+    w.write_u32_be(world.world_dict.len() as u32);
+    for entry in &world.world_dict {
+        if entry.id < 0
+            || entry.id >= world.next_dict_info_id
+            || entry.full_type.trim().is_empty()
+            || (entry.flags & !ALLOWED_WORLD_DICT_FLAGS) != 0
+        {
+            return Err(StorageError::InvalidData("invalid world dictionary entry"));
+        }
+        w.write_i16_be(entry.id);
+        w.write_u8(entry.flags);
+        w.write_pz_string(&entry.full_type)?;
         if w.len() > LIMITS.max_bytes_len {
             return Err(StorageError::InvalidLength);
         }
@@ -405,6 +433,37 @@ fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, StorageError> {
                 return Err(StorageError::InvalidData("duplicate seeded loot chunk"));
             }
         }
+    }
+    if version >= 4 {
+        let next_dict_info_id = r.read_i16_be()?;
+        if next_dict_info_id < 0 {
+            return Err(StorageError::InvalidData("negative next dictionary ID"));
+        }
+        let dict_len = count(&mut r, 5)?;
+        let mut seen_ids = HashSet::with_capacity(dict_len);
+        let mut seen_types = HashSet::with_capacity(dict_len);
+        let mut entries = Vec::with_capacity(dict_len);
+        for _ in 0..dict_len {
+            let id = r.read_i16_be()?;
+            let flags = r.read_u8()?;
+            let full_type = r.read_pz_string()?;
+            if id < 0
+                || id >= next_dict_info_id
+                || full_type.trim().is_empty()
+                || (flags & !ALLOWED_WORLD_DICT_FLAGS) != 0
+                || !seen_ids.insert(id)
+                || !seen_types.insert(full_type.clone())
+            {
+                return Err(StorageError::InvalidData("invalid world dictionary entry"));
+            }
+            entries.push(WorldDictEntry {
+                id,
+                full_type,
+                flags,
+            });
+        }
+        world.next_dict_info_id = next_dict_info_id;
+        world.world_dict = entries;
     }
     r.ensure_eof()?;
     Ok(LoadedWorld { world_name, world })

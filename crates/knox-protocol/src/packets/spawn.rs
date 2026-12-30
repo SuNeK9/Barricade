@@ -675,7 +675,7 @@ impl CreatePlayerResponse {
         }
         fresh_settings(&mut w);
         write_text(&mut w, &self.display_name)?;
-        player_trailer(&mut w, self.descriptor.voice_type);
+        PlayerTrailer::fresh(self.descriptor.voice_type as i8).write(&mut w)?;
         check_limit("CreatePlayer response", w.len(), MAX_PLAYER)?;
         Ok(frame(packet_id::CREATE_PLAYER, w))
     }
@@ -716,9 +716,11 @@ impl CreatePlayerResponse {
         fresh_settings(&mut settings);
         match_fresh(&mut r, settings)?;
         let display_name = text(&mut r)?;
-        let mut trailer = PacketWriter::new();
-        player_trailer(&mut trailer, descriptor.voice_type);
-        match_fresh(&mut r, trailer)?;
+        let trailer = PlayerTrailer::read(&mut r)?;
+        require(
+            trailer == PlayerTrailer::fresh(descriptor.voice_type as i8),
+            "fresh character trailer",
+        )?;
         r.ensure_eof()?;
         let result = Self {
             slot,
@@ -839,14 +841,184 @@ fn fresh_settings(w: &mut PacketWriter) {
     }
 }
 
-fn player_trailer(w: &mut PacketWriter, voice_type: u8) {
-    w.write_bytes(&[1, 0, 1, 0, 0]); // Show tag, faction PvP, auto drink, extra flags, vehicle
-    w.write_i32_be(0); // Mechanics history
-    w.write_bytes(&[0; 5 * 4]); // Fitness collections
-    w.write_i16_be(0); // Books
-    w.write_i16_be(0); // Media
-    w.write_i32_be(voice_type.into());
-    w.write_i32_be(0); // Craft history
+/// Build `42.23.0` `Fitness.save/load` collections (`WorldVersion 253`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerFitness {
+    pub pending_stiffness: Vec<(String, f32)>,
+    pub stiffness_timer: Vec<(String, i32)>,
+    pub regularity: Vec<(String, f32)>,
+    pub bodypart_to_inc_stiffness: Vec<String>,
+    pub exe_timer: Vec<(String, i64)>,
+}
+
+impl PlayerFitness {
+    pub fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        w.write_u32_be(u32::from(count(self.pending_stiffness.len())?));
+        for (group, value) in &self.pending_stiffness {
+            write_text(w, group)?;
+            floats(w, &[*value])?;
+        }
+        w.write_u32_be(u32::from(count(self.stiffness_timer.len())?));
+        for (group, timer) in &self.stiffness_timer {
+            write_text(w, group)?;
+            w.write_i32_be(*timer);
+        }
+        w.write_u32_be(u32::from(count(self.regularity.len())?));
+        for (exercise, reg) in &self.regularity {
+            write_text(w, exercise)?;
+            floats(w, &[*reg])?;
+        }
+        write_strings(w, &self.bodypart_to_inc_stiffness)?;
+        w.write_u32_be(u32::from(count(self.exe_timer.len())?));
+        for (exercise, timer) in &self.exe_timer {
+            write_text(w, exercise)?;
+            w.write_i64_be(*timer);
+        }
+        Ok(())
+    }
+
+    pub fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+        let mut pending_stiffness = Vec::new();
+        for _ in 0..count(r.read_u32_be()? as usize)? {
+            let group = text(r)?;
+            let [value] = read_floats(r)?;
+            pending_stiffness.push((group, value));
+        }
+        let mut stiffness_timer = Vec::new();
+        for _ in 0..count(r.read_u32_be()? as usize)? {
+            let group = text(r)?;
+            let timer = r.read_i32_be()?;
+            stiffness_timer.push((group, timer));
+        }
+        let mut regularity = Vec::new();
+        for _ in 0..count(r.read_u32_be()? as usize)? {
+            let exercise = text(r)?;
+            let [reg] = read_floats(r)?;
+            regularity.push((exercise, reg));
+        }
+        let inc_len = r.read_u32_be()? as usize;
+        let bodypart_to_inc_stiffness = read_strings(r, inc_len)?;
+        let mut exe_timer = Vec::new();
+        for _ in 0..count(r.read_u32_be()? as usize)? {
+            let exercise = text(r)?;
+            let timer = r.read_i64_be()?;
+            exe_timer.push((exercise, timer));
+        }
+        Ok(Self {
+            pending_stiffness,
+            stiffness_timer,
+            regularity,
+            bodypart_to_inc_stiffness,
+            exe_timer,
+        })
+    }
+}
+
+/// Build `42.23.0` `IsoPlayer.save` trailing fields after `displayName`.
+///
+/// Matches exact wire order: `showTag:B, factionPvP:B, autoDrink:B, extraInfoFlags:PlayerCheats(i32 + u8[]),
+/// hasVehicle:B, mechanics:list32((i64,i64)), Fitness, readBooks:list16(i16), knownMediaLines:list16(str),
+/// voiceType:i8 (1 byte), craftHistory:list32(...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerTrailer {
+    pub show_tag: bool,
+    pub faction_pvp: bool,
+    pub auto_drink: bool,
+    pub extra_info_flags: Vec<u8>,
+    pub has_vehicle: bool,
+    pub mechanics_history: Vec<(i64, i64)>,
+    pub fitness: PlayerFitness,
+    pub read_books: Vec<i16>,
+    pub known_media_lines: Vec<String>,
+    pub voice_type: i8,
+}
+
+impl PlayerTrailer {
+    #[must_use]
+    pub fn fresh(voice_type: i8) -> Self {
+        Self {
+            show_tag: true,
+            faction_pvp: false,
+            auto_drink: true,
+            extra_info_flags: Vec::new(),
+            has_vehicle: false,
+            mechanics_history: Vec::new(),
+            fitness: PlayerFitness::default(),
+            read_books: Vec::new(),
+            known_media_lines: Vec::new(),
+            voice_type,
+        }
+    }
+
+    pub fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        require(!self.has_vehicle, "fresh player vehicle state")?;
+        w.write_bool(self.show_tag);
+        w.write_bool(self.faction_pvp);
+        w.write_bool(self.auto_drink);
+        // PlayerCheats.save writes i32 count followed by u8 cheat ordinals (4 bytes when empty).
+        w.write_u32_be(u32::from(count(self.extra_info_flags.len())?));
+        w.write_bytes(&self.extra_info_flags);
+        w.write_bool(self.has_vehicle);
+        w.write_u32_be(u32::from(count(self.mechanics_history.len())?));
+        for &(item_id, value) in &self.mechanics_history {
+            w.write_i64_be(item_id);
+            w.write_i64_be(value);
+        }
+        self.fitness.write(w)?;
+        w.write_u16_be(u16::from(count(self.read_books.len())?));
+        for &book_id in &self.read_books {
+            w.write_i16_be(book_id);
+        }
+        w.write_u16_be(u16::from(count(self.known_media_lines.len())?));
+        for guid in &self.known_media_lines {
+            write_text(w, guid)?;
+        }
+        // Build 42.23.0 IsoPlayer.save/load writes voiceType as a single signed byte (i8).
+        w.write_i8(self.voice_type);
+        w.write_i32_be(0); // Craft history
+        Ok(())
+    }
+
+    pub fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+        let show_tag = r.read_bool()?;
+        let faction_pvp = r.read_bool()?;
+        let auto_drink = r.read_bool()?;
+        let cheat_count = usize::from(count(r.read_u32_be()? as usize)?);
+        let extra_info_flags = r.read_bytes_exact(cheat_count)?.to_vec();
+        let has_vehicle = r.read_bool()?;
+        require(!has_vehicle, "fresh player vehicle state")?;
+        let mech_count = usize::from(count(r.read_u32_be()? as usize)?);
+        let mut mechanics_history = Vec::with_capacity(mech_count);
+        for _ in 0..mech_count {
+            mechanics_history.push((r.read_i64_be()?, r.read_i64_be()?));
+        }
+        let fitness = PlayerFitness::read(r)?;
+        let book_count = usize::from(count(r.read_u16_be()?.into())?);
+        let mut read_books = Vec::with_capacity(book_count);
+        for _ in 0..book_count {
+            read_books.push(r.read_i16_be()?);
+        }
+        let media_count = usize::from(count(r.read_u16_be()?.into())?);
+        let mut known_media_lines = Vec::with_capacity(media_count);
+        for _ in 0..media_count {
+            known_media_lines.push(text(r)?);
+        }
+        let voice_type = r.read_i8()?;
+        let craft_count = r.read_i32_be()?;
+        require(craft_count == 0, "fresh player craft history")?;
+        Ok(Self {
+            show_tag,
+            faction_pvp,
+            auto_drink,
+            extra_info_flags,
+            has_vehicle,
+            mechanics_history,
+            fitness,
+            read_books,
+            known_media_lines,
+            voice_type,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1413,6 +1585,59 @@ mod tests {
         let mut bad = response;
         bad.worn[0].1 = 2;
         assert!(bad.encode().is_err());
+    }
+
+    #[test]
+    fn player_trailer_uses_4_byte_extra_info_flags_and_1_byte_voice_type_without_shift() {
+        // 1. Fresh trailer with non-zero voice_type must stay exact 41 bytes with voice_type at byte 36.
+        let mut w = PacketWriter::new();
+        let fresh = PlayerTrailer::fresh(3);
+        fresh.write(&mut w).unwrap();
+        let raw = w.finish();
+        assert_eq!(raw.len(), 41);
+        assert_eq!(&raw[0..3], &[1, 0, 1]); // showTag, factionPvP, autoDrink
+        assert_eq!(&raw[3..7], &0i32.to_be_bytes()); // extraInfoFlags: PlayerCheats count = 0
+        assert_eq!(raw[7], 0); // hasVehicle
+        assert_eq!(raw[36], 3); // voiceType: single i8 byte
+        assert_eq!(&raw[37..41], &0i32.to_be_bytes()); // craftHistory count = 0
+        let mut r = PacketReader::new(&raw);
+        assert_eq!(PlayerTrailer::read(&mut r).unwrap(), fresh);
+        r.ensure_eof().unwrap();
+
+        // 2. Non-zero extraInfoFlags, Fitness, readBooks, knownMediaLines, and voiceType roundtrip cleanly.
+        let populated = PlayerTrailer {
+            show_tag: true,
+            faction_pvp: true,
+            auto_drink: false,
+            extra_info_flags: vec![2, 7],
+            has_vehicle: false,
+            mechanics_history: vec![(101, 202)],
+            fitness: PlayerFitness {
+                pending_stiffness: vec![("arms".into(), 12.5)],
+                stiffness_timer: vec![("arms".into(), 720)],
+                regularity: vec![("pushups".into(), 45.0)],
+                bodypart_to_inc_stiffness: vec!["arms".into(), "chest".into()],
+                exe_timer: vec![("pushups".into(), 987_654)],
+            },
+            read_books: vec![84, 4360],
+            known_media_lines: vec!["media-guid-1".into(), "media-guid-2".into()],
+            voice_type: 5,
+        };
+        let mut w2 = PacketWriter::new();
+        populated.write(&mut w2).unwrap();
+        let bytes = w2.finish();
+        let mut r2 = PacketReader::new(&bytes);
+        assert_eq!(PlayerTrailer::read(&mut r2).unwrap(), populated);
+        r2.ensure_eof().unwrap();
+
+        // 3. CreatePlayerResponse roundtrips with non-zero voice_type.
+        let mut req = request();
+        req.descriptor.voice_type = 4;
+        let resp = CreatePlayerResponse::from_request(&req, 31, POS, "test", |_| Some(1)).unwrap();
+        let frame = resp.encode().unwrap();
+        assert_eq!(frame.payload[frame.payload.len() - 5], 4);
+        assert_eq!(&frame.payload[frame.payload.len() - 4..], &[0, 0, 0, 0]);
+        assert_eq!(CreatePlayerResponse::decode(&frame.payload).unwrap(), resp);
     }
 
     #[test]
