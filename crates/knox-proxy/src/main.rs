@@ -1,33 +1,147 @@
-//! Command-line interface for capture and inspection.
+//! Command-line interface for transparent 42.23 UDP capture and `.knoxcap` inspection.
 
 use std::error::Error;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::Parser;
-use knox_core::BuildVersion;
-// TZ-02 connects the CLI to the async transport.
-use knox_raknet as _;
+use clap::{Parser, Subcommand};
+use knox_proxy::inspect::{
+    DirectionFilter, InspectOptions, format_report, inspect_capture, parse_packet_id,
+};
+use knox_proxy::relay::{RelayConfig, start_relay};
+use tracing::info;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(version, about = "Knoxframe capture and inspection CLI (stub)")]
-enum Cli {
-    /// Validate recorder arguments without opening sockets or writing a capture.
-    Run {
-        #[arg(long)]
-        listen: SocketAddr,
-        #[arg(long)]
-        upstream: SocketAddr,
-        #[arg(long)]
-        capture_dir: PathBuf,
-    },
-    /// Accept a capture path without reading it.
-    Inspect { capture_file: PathBuf },
+#[command(
+    version,
+    about = "Knoxframe transparent UDP capture proxy and .knoxcap inspector for PZ 42.23"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
 }
 
-fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    Cli::parse();
-    tracing_subscriber::fmt().try_init()?;
-    tracing::info!(build = %BuildVersion::PZ_42_23, "knox-proxy stub ready");
+#[derive(Subcommand)]
+enum Command {
+    /// Run a zero-interference transparent UDP relay and stream traffic to `.knoxcap`.
+    Run {
+        /// Primary listen address for client traffic.
+        #[arg(long, default_value = "127.0.0.1:16265")]
+        listen: SocketAddr,
+        /// Primary upstream PZ server address.
+        #[arg(long, default_value = "127.0.0.1:16261")]
+        upstream: SocketAddr,
+        /// Optional auxiliary listen address (e.g. secondary UDP port 16262).
+        #[arg(long, requires = "aux_upstream")]
+        aux_listen: Option<SocketAddr>,
+        /// Optional auxiliary upstream address (required when --aux-listen is set).
+        #[arg(long, requires = "aux_listen")]
+        aux_upstream: Option<SocketAddr>,
+        /// Directory where `.knoxcap` files are written (created if missing).
+        #[arg(long, default_value = ".captures")]
+        capture_dir: PathBuf,
+        /// Label included in the capture filename (`<unix_secs>_<name>.knoxcap`).
+        #[arg(long, default_value = "session")]
+        name: String,
+    },
+    /// Passively decode and inspect a recorded `.knoxcap` file.
+    Inspect {
+        /// Path to the `.knoxcap` file to analyze.
+        capture_file: PathBuf,
+        /// Show capture summary and PZ `0x86` packet frequency table (default mode).
+        #[arg(long)]
+        summary: bool,
+        /// Show chronological log of decoded offline, control, and PZ `0x86` packets.
+        #[arg(long)]
+        timeline: bool,
+        /// Filter timeline/hex output to a specific PZ `0x86` packet ID (decimal or 0x hex).
+        #[arg(long, value_parser = parse_packet_id)]
+        packet_id: Option<u16>,
+        /// Filter output by traffic direction.
+        #[arg(long, value_enum, default_value_t = DirectionFilter::Both)]
+        direction: DirectionFilter,
+        /// Include formatted hex + ASCII payload dumps (with raw 3-byte `0x86` header).
+        #[arg(long)]
+        hex: bool,
+        /// Maximum payload bytes dumped per packet when `--hex` is active.
+        #[arg(long, default_value_t = 64)]
+        max_hex_bytes: usize,
+        /// List raw UDP datagrams prior to RakNet reassembly.
+        #[arg(long)]
+        raw_udp: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Run {
+            listen,
+            upstream,
+            aux_listen,
+            aux_upstream,
+            capture_dir,
+            name,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .try_init()?;
+
+            let config = RelayConfig {
+                listen,
+                upstream,
+                aux_listen,
+                aux_upstream,
+                capture_dir,
+                name,
+            };
+            let (relay, shutdown) = start_relay(config).await?;
+            tokio::signal::ctrl_c().await?;
+            info!("Ctrl+C received; flushing capture and stopping relay");
+            shutdown.shutdown();
+            let summary = relay.finish().await?;
+            info!(
+                capture = %summary.capture_path.display(),
+                duration_secs = format_args!("{:.3}", summary.duration.as_secs_f64()),
+                c2s_datagrams = summary.c2s_datagrams,
+                s2c_datagrams = summary.s2c_datagrams,
+                total_bytes = summary.total_bytes(),
+                dropped_records = summary.dropped_records,
+                "knox-proxy capture complete"
+            );
+        }
+        Command::Inspect {
+            capture_file,
+            summary,
+            timeline,
+            packet_id,
+            direction,
+            hex,
+            max_hex_bytes,
+            raw_udp,
+        } => {
+            let options = InspectOptions {
+                summary,
+                timeline,
+                raw_udp,
+                packet_id,
+                direction,
+                hex,
+                max_hex_bytes,
+            };
+            let report = inspect_capture(&capture_file, &options)?;
+            let rendered = format_report(&report, &options);
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(rendered.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+
     Ok(())
 }
