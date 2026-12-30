@@ -70,7 +70,7 @@ impl RakNetServer {
             local_addr,
             config,
             protocol_version: DEFAULT_PROTOCOL_VERSION,
-            motd: Bytes::from_static(b"Knoxframe"),
+            motd: Bytes::new(),
         })
     }
 

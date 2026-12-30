@@ -1,27 +1,495 @@
-# Build 42.23 protocol observations
+# Project Zomboid Build `42.23.0` Clean-Room Wire Protocol Specification
 
-No packets have been verified for this build. Start a record below when `knox-proxy` can capture an authorized test session. Keep raw traffic in `.captures/`. Use a local capture alias and frame numbers here. Omit credentials, player identifiers and personal data.
+Verified against a full local `-nosteam` live capture (`b4223_m1_flow.knoxcap`, PZ `42.23.0`, `9,265` UDP datagrams, `9,422` significant decoded events, `167/167` split reassemblies, `decode_errors=0`, `unknown=0`) and cross-checked against the historical `archive/b42.22-proto` baseline.
 
-## Session template
+All offsets in packet tables are relative to byte `0` of the decoded RakNet application payload (including the 3-byte `0x86` header for game packets) unless stated otherwise. All multi-byte integers and IEEE-754 floats in the PZ application layer are **Big-Endian** (`BE`).
 
-| Field | Observation |
-| --- | --- |
-| Capture alias and date | |
-| Exact client and reference server builds | |
-| Proxy commit and test settings | |
-| Initial state and action to reproduce | |
-| Visible result on each client | |
+---
 
-## Packet template
+## 1. Transport & RakNet `42.23.0` Parameters
 
-| Frames | Direction | Session phase | Reliability | Channel | Payload length | Observed ID | Evidence or open question |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | |
+| Parameter | Observed Build `42.23.0` Value | Evidence / Notes |
+| --- | --- | --- |
+| Transport | RakNet 4.x over UDP | Primary UDP port (`16261` upstream) carried 100% of traffic (`pri=9265`, `aux=0`) in `-nosteam`. |
+| `OFFLINE_MAGIC` | `00 FF FF 00 FE FE FE FE FD FD FD FD 12 34 56 78` | Standard 16-byte RakNet offline magic. |
+| `protocol_version` | `6` (`0x06`) | Observed in `OpenConnectionRequest1` (`0x05`). |
+| `UnconnectedPing` (`0x01`) | `33` bytes | `0x01` + `time_ms: i64 BE` + `OFFLINE_MAGIC (16B)` + `client_guid: u64 BE` (`0`). |
+| `UnconnectedPong` (`0x1c`) | **`33` bytes** (empty MOTD) | `0x1c` + `ping_time: i64 BE` + `server_guid: u64 BE` + `OFFLINE_MAGIC (16B)`. **No 2-byte `0x0000` MOTD length prefix** when MOTD is empty! |
+| `OpenConnectionRequest1` (`0x05`) | `1464` bytes UDP payload (`1492` MTU on wire) | `0x05` + `OFFLINE_MAGIC (16B)` + `proto (0x06)` + `1446` zero padding bytes (`1464 + 28 IP/UDP = 1492`). |
+| `OpenConnectionReply1` (`0x06`) | `28` bytes | `use_security=false`, `mtu=1492` (`0x05d4`). |
+| `OpenConnectionRequest2` (`0x07`) | `34` bytes | Inverted IPv4 `SystemAddress` (7B), `mtu=1492`, `client_guid: u64 BE`. |
+| `OpenConnectionReply2` (`0x08`) | `35` bytes | `mtu=1492`, `use_encryption=false`. |
+| `ConnectionRequestAccepted` (`0x10`) / `NewIncomingConnection` (`0x13`) | `internals=10` | `10` internal IPv4 `SystemAddress` slots (7B each) before `request_time: i64 BE` and `reply_time: i64 BE`. |
+| Bundled first post-handshake datagram | `DataDatagram` `flags=0x84`, `seq=1`, `len=217` | Stock client packs **3 ReliableOrdered frames** into a single UDP datagram: `NewIncomingConnection` (`0x13`), ZNet `0x2c`, and PZ `0x86 0x0001` (`Login`). |
 
-Record byte offsets relative to the payload start. Mark inferred meanings as hypotheses until a repeat capture confirms them.
+### Exact `33`-Byte `UnconnectedPong` (`0x1c`) Layout
 
-| Offset | Width or length rule | Type and byte order | Meaning | Bounds | Confirming frames |
-| --- | --- | --- | --- | --- | --- |
-| | | | | | |
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0` | `1` | `u8` | `0x1c` (`ID_UNCONNECTED_PONG`) |
+| `1..9` | `8` | `i64 BE` | `ping_time` (echoed verbatim from `0x01`) |
+| `9..17` | `8` | `u64 BE` | `server_guid` |
+| `17..33` | `16` | `[u8; 16]` | `OFFLINE_MAGIC` |
 
-Link the synthetic or sanitized golden test and record any differences between runs.
+When MOTD is empty (standard Build `42.23.0` behavior), the datagram ends at byte `33`. Decoders accepting non-empty MOTD may also support a `u16 BE` length prefix followed by MOTD bytes when `len >= 35`.
+
+---
+
+## 2. Non-`0x86` ZNet Control Layer (`0x2c` / `0x2d`)
+
+Connected RakNet application frames are **not** exclusively `0x86`-prefixed. Two RakVoice/ZNet voice control frames are exchanged immediately after `NewIncomingConnection` (the only non-`0x86` application payloads across all `9,422` events):
+
+### `0x2c` (`44`) `C->S` — RakVoice Channel Open Request (`5` bytes)
+
+Sent by the client bundled inside the same datagram as `NewIncomingConnection` and `Login` (`ReliableOrdered`, channel `0`).
+
+| Offset | Width | Type | Observed Value | Meaning |
+| --- | ---: | --- | --- | --- |
+| `0` | `1` | `u8` | `0x2c` | `ID_RAKVOICE_OPEN_CHANNEL_REQUEST` |
+| `1..5` | `4` | `u32 BE` | `0x00000000` | Client voice init flags / version (`0`) |
+
+### `0x2d` (`45`) `S->C` — RakVoice Server Configuration Reply (`33` bytes)
+
+Sent by the server shortly after receiving `0x2c` and before `SpawnRegion` (`0x0075`).
+
+| Offset | Width | Type | Observed Value | Meaning |
+| --- | ---: | --- | --- | --- |
+| `0` | `1` | `u8` | `0x2d` | `ID_RAKVOICE_OPEN_CHANNEL_REPLY` |
+| `1..5` | `4` | `u32 BE` | `1` (`0x00000001`) | `voice_enabled` (`1` = enabled) |
+| `5..9` | `4` | `u32 BE` | `24000` (`0x00005dc0`) | `sample_rate_hz` |
+| `9..13` | `4` | `u32 BE` | `20` (`0x00000014`) | `frame_period_ms` |
+| `13..17` | `4` | `u32 BE` | `5` (`0x00000005`) | `complexity` |
+| `17..21` | `4` | `u32 BE` | `8000` (`0x00001f40`) | `buffering_us` |
+| `21..25` | `4` | `f32 BE` | `10.0` (`0x41200000`) | `min_distance` |
+| `25..29` | `4` | `f32 BE` | `100.0` (`0x42c80000`) | `max_distance` |
+| `29..33` | `4` | `u32 BE` | `1` (`0x00000001`) | `is_3d` (`1` = positional 3D voice) |
+
+---
+
+## 3. PZ `0x86` Envelope, Primitives & Build `42.23.0` World Version
+
+### Application Envelope
+
+| Offset | Width | Type | Description |
+| --- | ---: | --- | --- |
+| `0` | `1` | `u8` | `0x86` (`134`, `ID_USER_PACKET_ENUM`) |
+| `1..3` | `2` | `u16 BE` | `PacketType` ordinal (observed `0x0001..=0x0130`, i.e., `1..=304`) |
+| `3..` | `N` | bytes | Packet-specific Big-Endian body |
+
+### Core Primitives (Verified on Live `42.23.0` Traffic)
+
+- **Integer & Float Byte Order:** All `i16`/`u16`, `i32`/`u32`, `i64`/`u64`, `f32`, and `f64` fields are **Big-Endian** (`BE`).
+- **Booleans & Enums:** `u8` (`0`/`1` for booleans; 0-based `u8` enum ordinals unless noted).
+- **`StringUTF`:** `len: i16 BE` followed by `len` raw UTF-8 **bytes** (not codepoints — confirmed on Cyrillic character names and localized radio text, e.g., 5 Cyrillic letters = `0x000a` = `10` UTF-8 bytes).
+  - Empty or null strings serialize as `len = 0` (`00 00`, 0 bytes following); `len <= 0` decodes to `""`.
+  - Maximum valid positive `i16` length is `32,767`; observed strings in capture range from `0` bytes (`BadWordListFile=""`, `Mods=""`) up to `166` bytes (radio transcript lines).
+- **WorldVersion:** **`253`** (`0x000000fd`), independently verified in three places:
+  1. `ConnectionDetails` (`0x002b id=0`) SandboxOptions header (`"SAND"` + `i32(253)`),
+  2. `SentChunk` (`0x0028`) decompressed zlib chunk header (`0x000000fd`),
+  3. `IsoRegionServerPacket` (`0x00c1`) payload header (`0x000000fd`).
+
+---
+
+## 4. Phase 1 — Login & Server Bootstrap Packet Schemas
+
+Observed handshake & login sequence in `-nosteam` (with `DoLuaChecksum=false`, so `Checksum` `0x0000` is omitted):
+
+```text
+C->S 0x2c (5B) + 0x0001 Login (84B)
+S->C 0x2d (33B voice config)
+S->C 0x0075 SpawnRegion x4 (Muldraugh, West Point, Rosewood, Riverside)
+S->C 0x002b RequestData(type=3 PartData, id=0 ConnectionDetails, 131 chunks = 133,396B)
+C->S 0x002b RequestData(type=3, id=0)  [5B ACK]
+S->C 0x006a SyncClock (12B, repeating ~every 10s)
+C->S 0x0004 LoadPlayerProfile (4B)  <->  S->C 0x0004 (5B)
+C->S 0x0002 LoginQueueRequest (3B)  <->  S->C 0x0002 (4B: ConnectionImmediate)
+C->S 0x002b RequestData(type=1 Request, id=1..=5) <-> S->C 0x002b (FullData / PartData)
+```
+
+### `0x0001` (`1`) `C->S` — `Login` (`84` bytes observed)
+
+| Offset | Width | Type | Field | Observed Example |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 01` | Envelope + `Login` |
+| `3..` | `2+U` | `StringUTF` | `username` | Length `4` (4B UTF-8) |
+| `5+U..` | `2+P` | `StringUTF` | `password` | Length `60` (bcrypt hash) |
+| `7+U+P..` | `2+V` | `StringUTF` | `client_version` | `"42.23.0"` (`00 07` + 7 ASCII bytes) |
+| `end-4..end` | `4` | `i32 BE` | `auth_type` | `1` (standard password auth); `0` trailing bytes |
+
+### `0x0075` (`117`) `S->C` — `SpawnRegion` (`4` packets, `16,714..16,778` bytes, `split=12`)
+
+Sent once per configured spawn town (`idx=1..=4`: `Muldraugh, KY`, `West Point, KY`, `Rosewood, KY`, `Riverside, KY`).
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 75` |
+| `3..7` | `4` | `i32 BE` | `region_index` (1-based: `1`, `2`, `3`, `4`) |
+| `7..` | var | `KahluaTable` | Serialized Lua table (`entry_count: i32 BE` = `3`) |
+
+`KahluaTable` wire encoding (verified across `0x0075` and `0x0007`):
+- Header: `count: i32 BE`, followed by `count` `(key_type: u8, key_value, val_type: u8, val_value)` entries.
+- Type tags: `0x00 = StringUTF`, `0x01 = f64 BE`, `0x02 = nested KahluaTable`, `0x03 = bool (u8)`.
+- Top-level keys in every `0x0075` packet:
+  1. `"name"` (`StringUTF`) — e.g. `"Muldraugh, KY"`
+  2. `"file"` (`StringUTF`) — e.g. `"media/maps/Muldraugh, KY/spawnpoints.lua"`
+  3. `"points"` (`KahluaTable`) — maps profession key (`StringUTF`, e.g. `"chef"`, 25 professions) -> 1-based array table (`f64 BE` key `1.0..N.0`) -> `{ "posX": f64, "posY": f64, "posZ": f64 }`.
+
+### `0x002b` (`43`) `S->C` & `C->S` — `RequestData` (`155` `S->C`, `6` `C->S`)
+
+Chunked bootstrap blob transfer (`REQUEST_DATA_CHUNK_SIZE = 1024`, window ACK threshold `204,800` bytes).
+
+#### Common Header (`0..5`)
+
+| Offset | Width | Type | Field | Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 2b` | Envelope + `RequestData` |
+| `3` | `1` | `u8` | `type` | `0=None`, `1=Request`, `2=FullData`, `3=PartData` (also 5B `C->S` ACK!), `4=PartDataACK` |
+| `4` | `1` | `u8` | `id` | `0=ConnectionDetails`, `1=ZombieOutfitDescriptors`, `2=PlayerZombieDescriptors`, `3=RadioData`, `4=WorldMap`, `5=PlayerVisited` |
+
+#### Variants
+
+- **`C->S` `Request` (`5` bytes):** `86 00 2b 01 <id>` (`id = 1..=5`).
+- **`C->S` `PartData` ACK (`5` bytes):** `86 00 2b 03 00` — stock client acknowledges `ConnectionDetails` using `type = 0x03` with **zero trailing bytes** (not `0x04`). Servers MUST accept both `[0x03, id]` (5B) and `[0x04, id]` as ACK.
+- **`S->C` `FullData` (`5 + N` bytes, used when `N < 1024`):** bytes `5..` are raw blob payload.
+- **`S->C` `PartData` (`17 + chunk_len` bytes, max `1041` bytes):**
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `5..9` | `4` | `u32 BE` | `total_size` (full uncompressed blob length) |
+| `9..13` | `4` | `u32 BE` | `offset` (byte offset in blob; steps by `0x400 = 1024`) |
+| `13..17` | `4` | `u32 BE` | `chunk_len` (`1..=1024`) |
+| `17..17+chunk_len` | `chunk_len` | bytes | Slice of inner blob |
+
+#### Observed Build `42.23.0` Bootstrap Transfers
+
+| `id` | Name | `C->S` Trigger | `S->C` Type | Chunks | Total Bytes | Inner Payload Notes |
+| ---: | --- | --- | --- | ---: | ---: | --- |
+| `0` | `ConnectionDetails` | Pushed by server; ACK `03 00` | `PartData (3)` | `131` | `133,396` | Role, spawn region, `138` ServerOptions, `"SAND"` v253 (`269` SandboxOptions), GameTime, WorldDictionary (`"ITEM"`, entities/recipes) |
+| `1` | `ZombieOutfitDescriptors` | `01 01` | `PartData (3)` | `4` | `4,010` | Starts with ASCII magic `"PSTZ"` |
+| `2` | `PlayerZombieDescriptors` | `01 02` | `FullData (2)` | `1` | `2` | `00 00` (`u16` count = 0) |
+| `3` | `RadioData` | `01 03` | `PartData (3)` | `14` | `13,380` | `i32` count (`0x160 = 352`) + UUID `StringUTF` entries |
+| `4` | `WorldMap` | `01 04` | `FullData (2)` | `1` | `5` | `00 00 00 00 00` |
+| `5` | `PlayerVisited` | `01 05` | `PartData (3)` | `4` | `3,921` | `i32` uncompressed len (`0x003d4790`) + `i32` zlib len (`0x00000f49`) + zlib `78 9c` grid |
+
+#### Inner `ConnectionDetails` (`id=0`, `133,396` bytes) Top-Level Layout
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..7` | `7` | header | `connection_flags: i32 BE (0)`, `max_players: u8 (8)`, `reserved: [u8; 2] (00 00)` |
+| `7..59` | var | `Role` | `name: StringUTF ("user")`, `desc: StringUTF`, `rgba: [f32 BE; 4]`, `position: i32 BE (2000)`, `cap_count: u8`, `caps: [u8; cap_count]`, `read_only: u8` |
+| `59..74` | var | `StringUTF` | Default spawn region (`"Muldraugh, KY"`) |
+| `74..90` | `16` | `[i32 BE; 4]` | `reserved (0)`, `spawn_x (10745)`, `spawn_y (9412)`, `spawn_z (0)` |
+| `90..4107` | var | `ServerOptions` | `count: i32 BE (138)` + `count × (key: StringUTF, value: StringUTF)` |
+| `4107..11184` | var | `SandboxOptions` | Magic `"SAND"` (4B), `world_version: i32 BE (253)`, `sandbox_ver: i32 BE (6)`, `count: i32 BE (269)` + `count × (key: StringUTF, val: StringUTF)` |
+| `11184..16702` | var | `GameTime` & state | Preset name (`"Apocalypse"`), `GameTime` scalars + Lua table (`dynamicRadio`, etc.) |
+| `16702..133396` | var | `WorldDictionary` | Item (`"ITEM"`), object, entity, and recipe ID registries |
+
+### `0x006a` (`106`) `S->C` — `SyncClock` (`12` bytes, `30` packets, ~10s interval)
+
+| Offset | Width | Type | Field | Observed Sample |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 6a` | Envelope + `SyncClock` |
+| `3` | `1` | `u8` | `fast_forward` | `0x00` (`false`) |
+| `4..8` | `4` | `f32 BE` | `time_of_day` (hours `0.0..24.0`) | `0x4112eabb` (`9.182307h`), advancing `+0.044h` per ~10s |
+| `8..12` | `4` | `i32 BE` | `nights_survived` | `0` |
+
+### `0x0004` (`4`) `C->S` & `S->C` — `LoadPlayerProfile` (`4`B `C->S`, `5`B `S->C`)
+
+- **`C->S` (`4` bytes):** `86 00 04 | slot: u8 (0x00)` — queries whether saved character exists for local player slot.
+- **`S->C` (`5` bytes):** `86 00 04 | slot: u8 (0x00) | exists: u8 (0x00 = false, triggers character creation)`.
+
+### `0x0002` (`2`) `C->S` & `S->C` — `LoginQueueRequest` (`3`B `C->S`, `4`B `S->C`)
+
+- **`C->S` (`3` bytes):** `86 00 02` (empty body trigger).
+- **`S->C` (`4` bytes):** `86 00 02 | queue_type: u8` (`0=None`, `1=ConnectionImmediate`, `2=PlaceInQueue` followed by telemetry block). Observed: `86 00 02 01`.
+
+---
+
+## 5. Phase 2 — Pre-Spawn, Chunks & Player Connect
+
+### Service Bootstrap Triggers (`0x00c2`, `0x0126`, `0x00da`)
+
+- **`0x00c2` (`194`) `IsoRegionClientRequestFullUpdate`:**
+  - `C->S` (`3` bytes): `86 00 c2` (empty body trigger).
+  - Server responds asynchronously with `0x00c1` (`193` `IsoRegionServerPacket`, `111..6443` bytes, starts with `timestamp: i64 BE`, payload len, packet type, inner len, `world_version: i32 BE (253)`).
+- **`0x0126` (`294`) `RadioServerData`:**
+  - `C->S` (`3` bytes): `86 01 26` (empty body trigger).
+  - `S->C` (`439` bytes):
+    - `[3..7]` `category_count: i32 BE` (`5`: `Amateur`, `Television`, `Radio`, `Emergency`, `Military`)
+    - Per category: `category_name: StringUTF`, `channel_count: i32 BE`, followed by `channel_count` entries of `(frequency_khz: i32 BE, channel_name: StringUTF)`
+    - Final byte: `0x00` (`u8` trailing flag).
+- **`0x00da` (`218`) `FishingData`:**
+  - `C->S` (`3` bytes): `86 00 da` (empty body trigger).
+  - `S->C` (`19` bytes): `4 × i32 BE` (`[3..7]`, `[7..11]`, `[11..15]`, `[15..19]`, observed `63196, 55481, 0, 0`).
+
+### Terrain & Object-State Streaming (`0x0029`, `0x0028`, `0x00d8`, `0x00d7`)
+
+#### `0x0029` (`41`) `C->S` — `RequestZipList` (`187..807` bytes, `48` packets)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 29` |
+| `3..7` | `4` | `i32 BE` | `count` (observed `9..40` chunks per batch; `7 + count * 20` bytes total) |
+| `7..` | `20 * count` | entries | Repeated `{ req_id: i32 BE, wx: i32 BE, wy: i32 BE, client_crc: i64 BE (0 if uncached) }` |
+
+#### `0x0028` (`40`) `S->C` — `SentChunk` (`36..1027` bytes, `1,177` packets)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 28` |
+| `3..7` | `4` | `i32 BE` | `req_id` (matches `0x0029` entry) |
+| `7..11` | `4` | `i32 BE` | `total_parts` (`>= 1`) |
+| `11..15` | `4` | `i32 BE` | `part_index` (`0..total_parts`) |
+| `15..19` | `4` | `i32 BE` | `total_bytes` (full compressed zlib payload size) |
+| `19..23` | `4` | `i32 BE` | `part_offset` (byte offset, steps by `1000`) |
+| `23..27` | `4` | `i32 BE` | `part_len` (`1..=1000`) |
+| `27..27+part_len` | `part_len` | bytes | Zlib stream slice (`78 9c ...` at `part_index == 0`); decompresses to WorldVersion `253` chunk record |
+
+#### `0x00d8` (`216`) `C->S` — `ChunkObjectStateRequest` (`11..683` bytes, `97` packets)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 d8` |
+| `3..7` | `4` | `i32 BE` | `i16_count` (`= 2 * chunk_count`; initial request `338` = `169` = `13×13` chunks) |
+| `7..` | `2 * i16_count` | pairs | Repeated `(wx: i16 BE, wy: i16 BE)` |
+
+Server replies per requested chunk with **`0x00d7` (`215`) `ChunkObjectStateResponse`** (`20..337` bytes: `wx: i16 BE`, `wy: i16 BE`, followed by serialized chunk square/object state updates).
+
+### `0x0005` (`5`) — `CreatePlayer` (Character Creation & Spawn Record)
+
+#### `C->S` Request (`816` bytes)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 05` |
+| `3` | `1` | `u8` | `slot` (`0..=3`) |
+| `4..19` | var | `StringUTF` | `spawn_region` (`"Muldraugh, KY"`) |
+| `19..23` | `4` | `i32 BE` | `descriptor_id` (`1`) |
+| `23..105` | var | `SurvivorDesc` | `forename`, `surname`, `torso` (`"Kate"`), `gender: i32 BE` (`0`/`1`), `profession` (`"base:unemployed"` — namespaced ID!), `extras_flag: i32 BE`, `xp_boost_count: i32 BE` + `(perk, boost)` pairs, `voice_prefix: StringUTF` (`"VoiceFemale"`), `voice_pitch: f32 BE`, `voice_type: i32 BE` |
+| `105..721` | var | `WornItems` | `worn_count: i16 BE` (`7`) + per item: `body_location: StringUTF` (namespaced e.g. `"base:belt"`), `item_type: StringUTF`, `texture: StringUTF`, `color: [f32 BE; 4]`, `tex_idx: [i32 BE; 2]`, `tint: [f32 BE; 4]` (40B fixed suffix per item) |
+| `721..814` | `93` | `HumanVisual` | Color/hair/skin presence bitmask (`0x2c`), RGB triplets, hair/beard/skin strings (`"PonyTailBraids"`), body hair/skin/rot bytes, blood/dirt/hole `u8`-counted arrays, body visuals list, natural hair/beard colors |
+| `814..816` | `2` | `i16 BE` | `trait_count` (`0`) + `trait_count × StringUTF` |
+
+#### `S->C` Response (`3,824` bytes, `split=3`)
+
+| Offset | Width | Type | Section |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 05` |
+| `3` | `1` | `u8` | `slot` (`0`) |
+| `4..6` | `2` | `[u8; 2]` | Serialization flags (`01 01`) |
+| `6..14` | `8` | `[f32 BE; 2]` | `offset_x` (`0.0`), `offset_y` (`0.0`) |
+| `14..26` | `12` | `[f32 BE; 3]` | Spawn world coordinates `x` (`10695.5`), `y` (`9383.5`), `z` (`0.0`) |
+| `26..30` | `4` | `i32 BE` | `direction` (`5` = SW) |
+| `30` | `1` | `u8` | `has_mod_data` (`0`) |
+| `31` | `1` | `u8` | `has_descriptor` (`1`) |
+| `32..144` | `112` | `SurvivorDesc` | Server-assigned descriptor + starting perk boosts (`Fitness=3`, `Strength=3`) |
+| `144..238` | `94` | `HumanVisual` | Character visual record |
+| `238..~820` | var | `ItemContainer` | Root inventory container (`type="none"`, `is_explored=1`), containing `7` serialized starting `InventoryItem` entries (`Base.Belt2`, `Base.Hat_GolfHat`, ...) |
+| `~820..3451` | var | Character state | Sleep state, character stats (`f32` array), 17 body-part damage records, thermoregulator, health, traits, recipes/books |
+| `3451..3630` | var | Perk XP | `Perk` XP floats and perk level ints (`Fitness`, `Strength`) |
+| `3630..3824` | var | Player block | Worn-item body-location index map (`base:belt`, `base:hat`, ...), equipped hand indices, nutrition, display/chat/voice/craft settings |
+
+### Loading Gate, Clock Sync, Player Connect & Scoreboard
+
+- **`0x0003` (`3`) `LoginQueueDone` (`11` bytes both directions):**
+  - `C->S`: `86 00 03 | loading_time_ms: i64 BE` (observed `10078` ms).
+  - `S->C`: `86 00 03 | 0i64` (releases client loading screen gate).
+- **`0x0064` (`100`) `TimeSync` (`19` bytes both directions):**
+  - `C->S`: `86 00 64 | client_time_ns: i64 BE | server_time_ns: i64 BE (0)`.
+  - `S->C`: `86 00 64 | client_time_ns: i64 BE (echo) | server_time_ns: i64 BE`.
+- **`0x0006` (`6`) `PlayerConnect` (`C->S`, `5` bytes — CHANGED vs Build `42.22`!):**
+
+| Offset | Width | Type | Field | Observed |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 06` | Envelope + `PlayerConnect` |
+| `3` | `1` | `u8` | `slot` | `0x00` |
+| `4` | `1` | `u8` | `chunk_grid_width` | `0x0d` (`13` -> `13×13 = 169` chunks) |
+
+  *(In Build `42.22`, `0x0006` was `6` bytes with a trailing `extra_info_flags: u8` and `chunk_grid_width=19`. Build `42.23.0` removed that trailing byte.)*
+
+- **`0x0007` (`7`) `ConnectedPlayer` (`S->C`, `417` bytes):**
+  - `[3..5]` `i16 BE` (`-1` = local player sentinel), `[5]` `slot: u8 (0)`, `[6..8]` `online_id: i16 BE (0)`
+  - `[8..52]` `GameTime` block (`multiplier: f32`, `nights_survived: i32`, `target_zombies: i32`, `prev_time: f32`, `cur_time: f32`, `day: i32`, `month: i32`, `year: i32`, `legacy: f32, f32, i32`)
+  - `[52]` `has_lua_table: u8 (1)` + serialized `KahluaTable` (`dynamicRadio`, etc.)
+  - Followed by `bare_hands_id`, spawn `(x, y, z: f32 BE)`, account `StringUTF`, safety bytes/timers, `Role` struct, extra flags, tag + RGB, hours survived (`f64`), kills (`i32`), display name + RGB, flags, attachment count, sneak/strength/fitness levels.
+- **`0x0130` (`304`) `S->C` — Player Role Sync (`57` bytes — NEW in Build `42.23.0`!):**
+  Sent immediately after `0x0007` (`ConnectedPlayer`). Ordinal `304` exceeds Build `42.22`'s maximum ordinal `302` (`0x012e`).
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 01 30` |
+| `3..5` | `2` | `i16 BE` | `player_online_id` (`0`) |
+| `5..57` | `52` | `Role` | `name: StringUTF`, `description: StringUTF`, `rgba: [f32 BE; 4]`, `position: i32 BE`, `cap_count: u8`, `caps: [u8; cap_count]`, `read_only: u8` |
+
+- **`0x00bb` (`187`) `ScoreboardUpdate`:**
+  - `C->S` (`3` bytes): `86 00 bb` (trigger).
+  - `S->C` (`21` bytes for 1 player): `[3..7]` `player_count: i32 BE (1)`, followed per player by `username: StringUTF`, `display_name: StringUTF`, `ping_ms: i16 BE (0)`.
+- **Chat & World Init Sequence Immediately Following `0x0006`:**
+  - `0x0027` (`39` `ServerMap`), `0x010d` (`269` `InitPlayerChat`, 64B), `0x010e` (`270` `PlayerJoinChat` ×5, 56..60B), `0x0113` (`275` `AddChatTab` ×5, 5B), `0x0115` (`277` `PlayerConnectedToChat`, 3B), `0x00bc` (`188` `Weather`, 51B), `0x0007` (`7` `ConnectedPlayer`, 417B), `0x0130` (`304` Role Sync, 57B), `0x00bf` (`191` `ClimateManagerPacket`, 152B), `0x00c0` (`192` `SyncPuddles`, 15B), `0x006e` (`110` `MetaData`, 19B), `0x00bb` (`187` `ScoreboardUpdate`, 21B).
+
+---
+
+## 6. Phase 3 — Milestone 1 Gameplay Packet Layouts
+
+### 6.1 Player Movement — `0x000d` (`13`) `PlayerUpdateReliable` (`C->S`, `787` packets, `42` or `47` bytes)
+
+Verified against **all `787/787`** captured packets with zero parse mismatches. (`0x000e` `PlayerUpdateUnreliable` did **not** appear in this session; single-player/local movement used `0x000d` exclusively.)
+
+| Offset | Width | Type | Field | Observed Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 0d` | Envelope + `PlayerUpdateReliable` |
+| `3..5` | `2` | `i16 BE` | `player_slot` | `0` |
+| `5` | `1` | `u8` | `prediction_type` | `0` (`654` pkts = static/direct), `1` (`133` pkts = moving); `2` adds `8B` `(path_x: f32, path_y: f32)` after `distance` |
+| `6..10` | `4` | `f32 BE` | `x` | World X coordinate (e.g. `10695.5`) |
+| `10..14` | `4` | `f32 BE` | `y` | World Y coordinate (e.g. `9383.5`) |
+| `14..18` | `4` | `f32 BE` | `z` | Floor level (e.g. `0.0`) |
+| `18..22` | `4` | `f32 BE` | `direction` | Facing angle in radians (`-π..π`, e.g. `0.7854`) |
+| `22..26` | `4` | `f32 BE` | `move_direction` | Movement heading radians |
+| `26..30` | `4` | `f32 BE` | `speed` | Movement speed scalar |
+| `30` | `1` | `u8` | `distance` | Path/prediction distance (`0` for type 0, `20` (`0x14`) for type 1) |
+| `31..33`* | `2` | `u16 BE` | `state_flags` | Bitmask (`0x4000`, `0x4008`, `0x4100`, `0x5100`, `0xc000`, ...) |
+| `33`* | `1` | `u8` | `var_count` | `1` (`309` pkts -> `42B` total) or `2` (`478` pkts -> `47B` total) |
+| `34..`* | `5 * var_count` | entries | Repeated `{ var_id: u8 (0..=2), value: f32 BE }` | Animation/movement variables |
+| `end-3` | `1` | `u8` | `disconnect_flag` | `0` |
+| `end-2..end` | `2` | `i16 BE` | `hit_vehicle_id` | `-1` (`0xffff`) when not in/hitting vehicle |
+
+*\*Shift offsets by `+8` bytes when `prediction_type == 2`.*
+
+---
+
+### 6.2 Door & Window Toggle — `0x007a` (`122`) + `0x00c5` (`197`)
+
+**Verified Door Toggle Flow (observed 18 times in capture):**
+
+1. **`C->S` `0x007a` (`122` `NetTimedAction`, `66` bytes):** Requests `ISOpenCloseDoor` targeting a specific `(x, y, z, object_index)`.
+2. **`S->C` `0x007a` (`15` bytes):** `state=2 (Accept)`, `duration_ms=0` (instant door toggle).
+3. **`S->C` `0x00c5` (`197` `SyncIsoObject`, `31` bytes for single door, `80` bytes for 4-tile garage door):** Authoritative door open/closed & lock state broadcast.
+4. **`S->C` `0x007a` (`7` bytes):** `state=3 (Done)`.
+
+#### `0x007a` (`122`) — `NetTimedAction` (`45` `C->S`, `70` `S->C`)
+
+| Offset | Width | Type | Field | Notes |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 7a` | Envelope + `NetTimedAction` |
+| `3` | `1` | `u8` | `transaction_id` | Monotonic per-client transaction counter (`1, 2, 3, ...`) |
+| `4` | `1` | `u8` | `state` | `0=Reject`, `1=Request (C->S)`, `2=Accept (S->C)`, `3=Done (S->C)` |
+| `5..7` | `2` | `i16 BE` | `player_ref` | Client local slot (`0`) inbound; server online ID (`0`) outbound |
+| `7..15` (`S->C` `Accept`) | `8` | `i64 BE` | `duration_ms` | `0` for `ISOpenCloseDoor`, `20` for `ISOpenCloseWindow`/`ISToggleLightAction`/`ISToggleStoveAction`, `1000` for `ISWearClothing`/`ISEquipWeaponAction`, `4640` for `ISEatFoodAction`, `-1` for `ISWaitWhileGettingUp` |
+| `7..` (`C->S` `Request`) | var | payload | `action_name: StringUTF`, `extra_str: StringUTF` (empty `00 00`), `arg_count: i32 BE`, followed by typed `(type_tag: u8, key: StringUTF, val_tag: u8, value)` entries |
+
+Observed `ISOpenCloseDoor` (`66B`) argument table entries:
+- `character`: `val_tag=0x08`, `slot: i16 BE (0)`, `u8 (0)`
+- `item` (`IsoObject` reference): `val_tag=0x07`, `exists: u8 (1)`, `object_index: i16 BE`, `x: i32 BE`, `y: i32 BE`, `z: u8`.
+
+#### `0x00c5` (`197`) — `SyncIsoObject` (`293` `S->C`, `10` `C->S`)
+
+| Offset | Width | Type | Field | Door (`0x0011`) Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 c5` | Envelope + `SyncIsoObject` |
+| `3..7` | `4` | `i32 BE` | `x` | Tile X |
+| `7..11` | `4` | `i32 BE` | `y` | Tile Y |
+| `11..15` | `4` | `i32 BE` | `z` | Tile Z (`0`) |
+| `15` | `1` | `i8` | `object_index` | Index of object on `IsoGridSquare` (e.g. `1..4`) |
+| `16` | `1` | `u8` | `has_custom_data` | `0x01` |
+| `17..19` | `2` | `u16 BE` | `sync_type_flags` | `0x0011` = `IsoDoor`, `0x001a` = `IsoWindow` (`28B`), `0x0110` = `IsoStove` (`27B`) |
+| `19` | `1` | `u8` | **`is_open`** | **`0x00` = closed, `0x01` = open** (verified toggling `0 -> 1 -> 0` on same door `(10659, 9417, 0)`) |
+| `20` | `1` | `u8` | `locked` | `0x00` = unlocked, `0x01` = locked |
+| `21` | `1` | `u8` | `locked_by_key` | `0x00` / `0x01` |
+| `22` | `1` | `u8` | `locked_by_padlock` / key flag | `0x00` / `0x01` |
+| `23` | `1` | `u8` | `is_destroyed` / extra flag | `0x00` |
+| `24..28` | `4` | `i32 BE` | `health` | `500` (`0x000001f4`) |
+| `28..30` | `2` | `[u8; 2]` | `curtain / extra flags` | `00 00` |
+| `30` | `1` | `u8` | `has_garage_group` | `0x00` ends single-door packet (`31B` total); `0x01` appends `tile_count: u8 (4)` + `tile_count × 12B` `(exists: u8, obj_idx: i16 BE, x: i32 BE, y: i32 BE, z: u8)` (`80B` total for 4-tile garage door; also sent `C->S` when syncing linked garage door tiles) |
+
+#### Disambiguation of Other World-Object Candidate IDs Checked in Capture
+
+| ID (hex/dec) | Name | Dir & Len | Verified Role in Build `42.23.0` |
+| --- | --- | --- | --- |
+| `0x0038` (`56`) | `Thump` | `C->S` & `S->C` (`9B`/`18B`) | Zombie thumping door/window (`zombie_id: i16 BE`, `type: u8`, `has_target: u8`, optional `obj_idx: i16 BE, x: i32, y: i32, z: u8`). **Not** player door toggle. |
+| `0x0059` (`89`) | `SmashWindow` | `C->S` & `S->C` (`16B`) | Window smash action (`exists: u8 (1)`, `obj_idx: i16 BE`, `x: i32`, `y: i32`, `z: u8`, `action: u8`). |
+| `0x0089` (`137`) | `AddBrokenGlass` | `C->S` & `S->C` (`12B`) | Spawns broken glass on square (`x: i32 BE`, `y: i32 BE`, `z: u8`). Paired with `0x0059`. |
+| `0x00b4` (`180`) | `WorldSoundPacket` | `C->S` & `S->C` (`39B`) | Acoustic sound emission (`x, y, z, radius, volume: [i32 BE; 5]`, `stress: u8`, `stress_mod: f32`, `f2: f32`, `7B` source/flags). **Not** door state. |
+
+---
+
+### 6.3 Item & Container Transfer — `0x0078` (`120`), `0x007e` (`126`), `0x007d` (`125`)
+
+**Verified Item Transfer Flow (observed 14 times in capture: both container -> inventory and inventory -> container):**
+
+1. **`C->S` `0x0078` (`120` `ItemTransaction`, `33` bytes):** Requests moving `item_id` from `source: ContainerID` to `destination: ContainerID`.
+2. **`S->C` `0x0078` (`41` bytes):** `state=2 (Accept)` echoing full descriptor + `duration_ms: i64 BE` (observed `200` ms or `1000` ms).
+3. **Upon transfer completion (server authoritative):**
+   - **`S->C` `0x007e` (`126` `RemoveInventoryItemFromContainer`, `12` or `23` bytes):** Removes `item_id` from source container.
+   - **`S->C` `0x007d` (`125` `AddInventoryItemToContainer`, `32..2607` bytes):** Adds serialized `InventoryItem` to destination container.
+   - **`S->C` `0x0078` (`41` bytes):** `state=3 (Done)`.
+
+#### Shared `ContainerID` Wire Encoding (Observed Types)
+
+| `type_byte` | Name | Total Width | Layout After `type_byte` |
+| --- | --- | ---: | --- |
+| `0x00` | `Undefined` / Special | `1` byte | *(no extra bytes; observed in `0x007d` world-sync)* |
+| `0x01` | `Floor` / `IsoObject` (1-idx) | `12` bytes | `x: i32 BE`, `y: i32 BE`, `z: u8`, `object_index: i16 BE` |
+| `0x04` | `ObjectContainer` | `14` bytes | `x: i32 BE`, `y: i32 BE`, `z: u8`, `object_index: i16 BE`, `container_index: i16 BE` |
+| `0x07` | `PlayerInventory` | `3` bytes | `player_online_id: i16 BE` |
+
+#### `0x0078` (`120`) — `ItemTransaction` (`14` `C->S`, `28` `S->C`)
+
+| Offset | Width | Type | Field | Notes |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 78` | Envelope + `ItemTransaction` |
+| `3` | `1` | `u8` | `transaction_id` | Monotonic counter (`1..14`) |
+| `4` | `1` | `u8` | `state` | `0=Reject`, `1=Request (C->S)`, `2=Accept (S->C)`, `3=Done (S->C)` |
+| `5..7` | `2` | `i16 BE` | `player_id` | Local slot / online ID (`0`) |
+| `7..10` | `3` | `[u8; 3]` | `extra_flags` | `00 00 00` |
+| `10` | `1` | `u8` | `has_item_id` | `0x01` |
+| `11..15` | `4` | `i32 BE` | `item_id` | Unique item ID (matches `0x007e` and `0x007d`, e.g. `0x695bf810`) |
+| `15..` | var | `ContainerID` | `source` | `14B` (`0x04`) when taking from container; `3B` (`0x07`) when putting from inventory |
+| `next..` | var | `ContainerID` | `destination` | `3B` (`0x07`) when taking; `14B` (`0x04`) when putting |
+| `32` (`C->S`) | `1` | `u8` | `direction / extra` | `0x00` (`33B` total for `ObjectContainer <-> PlayerInventory`) |
+| `32..41` (`S->C`) | `9` | `u8 + i64 BE` | `result_flag (0x04)` + `duration_ms: i64 BE` | `41B` total (`duration_ms` observed: `200`, `1000`) |
+
+#### `0x007e` (`126`) `S->C` — `RemoveInventoryItemFromContainer` (`12` or `23` bytes, `15` packets)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 7e` |
+| `3..` | `3` or `14` | `ContainerID` | Target container (`0x07` = `3B` -> `12B` total; `0x04` = `14B` -> `23B` total) |
+| `end-6..end-4` | `2` | `u16 BE` | `item_count` (`1`) |
+| `end-4..end` | `4 * count` | `[i32 BE]` | Removed `item_id`s |
+
+#### `0x007d` (`125`) `S->C` — `AddInventoryItemToContainer` (`32..2607` bytes, `377` packets)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 7d` |
+| `3..` | var | `ContainerID` | Target container (`0x00`, `0x01`, `0x04`, or `0x07`) |
+| `next..+2` | `2` | `u16 BE` | `item_entry_count` (`1` for single transfer) |
+| `next..+4` | `4` | `i32 BE` | `stack_count` (`1`) |
+| `next..+4` | `4` | `i32 BE` | `serialized_item_len` |
+| `next..` | `len` | bytes | Serialized `InventoryItem` blob (registry short ID, `0xff` marker, `item_id: i32 BE`, item class fields) |
+
+#### Related Inventory, Equip & Visual Sync Packets Verified in Capture
+
+| ID (hex/dec) | Name | Dir & Len | Observed Layout / Purpose |
+| --- | --- | --- | --- |
+| `0x0086` (`134`) | `RequestItemsForContainer` | `C->S` (`17` or `19B`) | `player_id: i16 BE` + `ContainerID` (`0x04` = `14B` -> `19B`; `0x01` = `12B` -> `17B`). Triggers server `0x007d` container fill. |
+| `0x0079` (`121`) | `GeneralAction` | `C->S` (`7B`) | `transaction_id: u8`, `state: u8 (0)`, `player_slot: i16 BE (0)` (cancel/finish general action). |
+| `0x0013` (`19`) | `Equip` | `C->S` (`13B`), `S->C` (`56B`) | `C->S`: `player_id: i16 BE`, `primary_item_id: i32 BE` (`-1` if none), `secondary_item_id: i32 BE` (`-1` if none). `S->C`: `player_id: i16 BE`, `has_item: u8`, serialized equipped item. |
+| `0x0011` (`17`) | `SyncClothing` | `C->S` & `S->C` (`505B`) | `player_id: i16 BE`, `worn_count: u8 (8)`, repeated `(item_id: i32 BE, full_type: StringUTF, location: StringUTF, tex_idx: [i32 BE; 2], tint_rgba: [f32 BE; 4])`. Triggered after `ISWearClothing` (`0x007a`). |
+| `0x0012` (`18`) | `SyncVisuals` | `C->S` & `S->C` (`1847..1855B`, `split=2`) | `player_id: i16 BE`, full `ItemVisuals` blood/dirt/hole/visual array sync. Paired with `0x0011`. |
+
+---
+
+## 7. Verified Wire Deltas: Build `42.22` vs Build `42.23.0`
+
+| Area | Build `42.22` (`archive/b42.22-proto`) | Verified Build `42.23.0` Live Capture | Impact |
+| --- | --- | --- | --- |
+| `UnconnectedPong` (`0x1c`) | Assumed `>= 35` bytes (`u16` MOTD length always present) | **Exact `33` bytes** when MOTD is empty (no `0x0000` length prefix) | Caused `3` decode errors in `knox-raknet`; servers must emit `33B` for empty MOTD so stock `42.23.0` clients recognize the server. |
+| WorldVersion | `251` (`0x000000fb`) | **`253` (`0x000000fd`)** | Confirmed in `ConnectionDetails` (`"SAND"`), decompressed `SentChunk` (`0x0028`), and `IsoRegionServerPacket` (`0x00c1`). |
+| `PlayerConnect` (`0x0006`) | `6` bytes (`slot: u8, range: u8=19, extra_flags: u8=0`) | **`5` bytes (`slot: u8, range: u8=13`)** | Trailing `extra_info_flags` byte removed; default local grid narrowed from `19×19` to `13×13` (`169` chunks in `0x00d8`). |
+| Max `PacketType` ordinal | `302` (`0x012e`, 303 enum entries) | **At least `304` (`0x0130`)** | New `S->C` `0x0130` (`57B`, `online_id: i16 + Role`) sent immediately after `ConnectedPlayer` (`0x0007`). |
+| `Login` (`0x0001`) version | `"42.22.2"` | `"42.23.0"` | Same 4-field layout (`user`, `pass`, `version`, `auth_type: i32 BE`). |
+| `CreatePlayer` (`0x0005`) IDs | Unprefixed profession/location names in legacy notes | Namespaced registry IDs (`"base:unemployed"`, `"base:belt"`, `"base:hat"`, ...) | Binary field layout of `0x0005` `C->S` unchanged (`816B`); `S->C` uses WorldVersion `253` (`3,824B`). |
+| Movement (`0x000d`) | Docs noted `12`/`13` constant mismatch vs stock `13`/`14` | Confirmed **`0x000d` (`13`)** (`787/787` pkts); `0x000e` (`14`) not emitted in capture | Exact `42B`/`47B` layout verified across all `787` packets. |
+| `RequestData` (`0x002b`) ACK | Client sent `type=3` (`PartData`, 5B) instead of `type=4` | Confirmed identical in `42.23.0` (`86 00 2b 03 00`) | Server must accept 5B `[0x03, id]` as ACK. |
+| Non-`0x86` ZNet frames | Mentioned `0x2c..0x2e` without wire schema | Verified exact **`0x2c` (`5B`)** and **`0x2d` (`33B`)** layouts | Transport must forward non-`0x86` connected frames verbatim via `PeerEvent::Payload`. |

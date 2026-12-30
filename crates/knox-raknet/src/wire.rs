@@ -151,24 +151,32 @@ impl OfflinePacket {
                 })))
             }
             ID_UNCONNECTED_PONG => {
-                if bytes.len() < 35 {
+                if bytes.len() < 33 {
                     return Err(RakNetError::MalformedPacket);
                 }
                 let time_ms = read_i64_be(bytes, 1)?;
                 let server_guid = read_u64_be(bytes, 9)?;
                 verify_magic(bytes, 17)?;
-                let motd_len = usize::from(read_u16_be(bytes, 33)?);
-                if motd_len > MAX_MOTD_BYTES {
-                    return Err(RakNetError::PacketTooLarge);
-                }
-                let end = 35usize
-                    .checked_add(motd_len)
-                    .ok_or(RakNetError::MalformedPacket)?;
-                let motd_slice = bytes.get(35..end).ok_or(RakNetError::MalformedPacket)?;
+                let motd = if bytes.len() == 33 {
+                    Bytes::new()
+                } else {
+                    if bytes.len() < 35 {
+                        return Err(RakNetError::MalformedPacket);
+                    }
+                    let motd_len = usize::from(read_u16_be(bytes, 33)?);
+                    if motd_len > MAX_MOTD_BYTES {
+                        return Err(RakNetError::PacketTooLarge);
+                    }
+                    let end = 35usize
+                        .checked_add(motd_len)
+                        .ok_or(RakNetError::MalformedPacket)?;
+                    let motd_slice = bytes.get(35..end).ok_or(RakNetError::MalformedPacket)?;
+                    Bytes::copy_from_slice(motd_slice)
+                };
                 Ok(Some(Self::UnconnectedPong(UnconnectedPong {
                     time_ms,
                     server_guid,
-                    motd: Bytes::copy_from_slice(motd_slice),
+                    motd,
                 })))
             }
             ID_OPEN_CONNECTION_REQUEST_1 => {
@@ -271,6 +279,14 @@ impl OfflinePacket {
             Self::UnconnectedPong(pong) => {
                 if pong.motd.len() > MAX_MOTD_BYTES {
                     return Err(RakNetError::PacketTooLarge);
+                }
+                if pong.motd.is_empty() {
+                    let mut out = BytesMut::with_capacity(33);
+                    out.put_u8(ID_UNCONNECTED_PONG);
+                    out.put_i64(pong.time_ms);
+                    out.put_u64(pong.server_guid);
+                    out.put_slice(&OFFLINE_MAGIC);
+                    return Ok(out.freeze());
                 }
                 let motd_len =
                     u16::try_from(pong.motd.len()).map_err(|_| RakNetError::PacketTooLarge)?;
@@ -856,11 +872,54 @@ mod tests {
             assert_eq!(decoded, Some(pkt));
         }
 
-        // User payload returns Ok(None).
+        // User payload returns Ok(None), including non-0x86 ZNet frames (0x2c, 0x2d).
         assert_eq!(
             ConnectedControlPacket::decode(&[ID_USER_PACKET_ENUM, 0, 1]).unwrap(),
             None
         );
+        assert_eq!(
+            ConnectedControlPacket::decode(&[0x2C, 0x00, 0x00, 0x00, 0x00]).unwrap(),
+            None
+        );
+        assert_eq!(
+            ConnectedControlPacket::decode(&[0x2D, 0x00, 0x00, 0x00, 0x01]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unconnected_pong_empty_motd_uses_33_byte_b4223_wire_layout() {
+        let pong = OfflinePacket::UnconnectedPong(UnconnectedPong {
+            time_ms: 1_798_593_276_119,
+            server_guid: 0x0560_0033_AE81_A3FE,
+            motd: Bytes::new(),
+        });
+        let encoded = pong.encode().unwrap();
+        assert_eq!(encoded.len(), 33);
+        assert_eq!(encoded[0], ID_UNCONNECTED_PONG);
+        assert_eq!(&encoded[1..9], &1_798_593_276_119i64.to_be_bytes());
+        assert_eq!(&encoded[9..17], &0x0560_0033_AE81_A3FEu64.to_be_bytes());
+        assert_eq!(&encoded[17..33], &OFFLINE_MAGIC);
+
+        let decoded = OfflinePacket::decode(&encoded).unwrap();
+        assert_eq!(decoded, Some(pong.clone()));
+
+        // Legacy 35-byte zero-length MOTD still decodes cleanly to empty MOTD.
+        let mut legacy = encoded.to_vec();
+        legacy.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(OfflinePacket::decode(&legacy).unwrap(), Some(pong));
+
+        // 32-byte (truncated magic) and 34-byte (truncated MOTD length) are rejected.
+        assert!(matches!(
+            OfflinePacket::decode(&encoded[..32]),
+            Err(RakNetError::MalformedPacket)
+        ));
+        let mut trunc_len = encoded.to_vec();
+        trunc_len.push(0x00);
+        assert!(matches!(
+            OfflinePacket::decode(&trunc_len),
+            Err(RakNetError::MalformedPacket)
+        ));
     }
 
     #[test]

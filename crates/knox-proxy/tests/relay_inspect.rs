@@ -405,11 +405,14 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: true,
         raw_udp: true,
         report: false,
-        limit: 40,
+        limit: Some(40),
+        offset: 0,
+        event: None,
         redact: false,
         packet_id: None,
         direction: DirectionFilter::Both,
         hex: true,
+        full_hex: false,
         max_hex_bytes: 32,
     };
     let report = inspect_capture(&summary.capture_path, &opts).unwrap();
@@ -462,15 +465,20 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: true,
         raw_udp: false,
         report: false,
-        limit: 40,
+        limit: Some(40),
+        offset: 0,
+        event: None,
         redact: false,
         packet_id: Some(0x0028),
         direction: DirectionFilter::S2c,
         hex: false,
+        full_hex: false,
         max_hex_bytes: 64,
     };
     let filtered = inspect_capture(&summary.capture_path, &filtered_opts).unwrap();
     assert_eq!(filtered.timeline.len(), 1);
+    let target_event_index = filtered.timeline[0].event_index;
+    assert!(target_event_index >= 1);
     assert!(matches!(
         filtered.timeline[0].kind,
         TimelineKind::PzPacket {
@@ -479,6 +487,52 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
             ..
         }
     ));
+
+    // Verify --event <INDEX> + --full-hex dumps the entire 4096-byte reassembled packet
+    let single_opts = InspectOptions {
+        summary: false,
+        timeline: false,
+        raw_udp: false,
+        report: false,
+        limit: None,
+        offset: 0,
+        event: Some(target_event_index),
+        redact: false,
+        packet_id: None,
+        direction: DirectionFilter::Both,
+        hex: false,
+        full_hex: true,
+        max_hex_bytes: 64,
+    };
+    let single = inspect_capture(&summary.capture_path, &single_opts).unwrap();
+    assert_eq!(single.timeline.len(), 1);
+    assert_eq!(single.timeline[0].event_index, target_event_index);
+    let single_rendered = format_report(&single, &single_opts);
+    assert!(single_rendered.contains(&format!("#{target_event_index} ")));
+    assert!(single_rendered.contains("PZ id=0x0028 (40) len=4096 split="));
+    assert!(single_rendered.contains("0ff0: "));
+    assert!(!single_rendered.contains("more bytes omitted"));
+
+    // Verify --offset + --limit paginates timeline deterministically
+    let paged_opts = InspectOptions {
+        summary: false,
+        timeline: true,
+        raw_udp: false,
+        report: false,
+        limit: Some(2),
+        offset: 1,
+        event: None,
+        redact: false,
+        packet_id: None,
+        direction: DirectionFilter::Both,
+        hex: false,
+        full_hex: false,
+        max_hex_bytes: 64,
+    };
+    let paged = inspect_capture(&summary.capture_path, &paged_opts).unwrap();
+    assert_eq!(paged.timeline.len(), 2);
+    assert_eq!(paged.timeline[0].event_index, 2);
+    assert_eq!(paged.timeline[1].event_index, 3);
 
     let _ = fs::remove_dir_all(&capture_dir);
 }
@@ -701,6 +755,37 @@ async fn relay_inspect_markdown_report_and_redaction_via_cli() {
     // Unknown UDP "TestHost" (8 chars) is also masked
     assert!(md_redacted.contains("5a 01 XX XX XX XX XX XX XX XX"));
     assert!(!md_redacted.contains("54 65 73 74"));
+
+    // 3) Invoke CLI with --event and --full-hex on the login packet
+    let login_line = md_redacted
+        .lines()
+        .find(|line| line.contains("0x0001") && line.contains("**PZ `0x86`**"))
+        .expect("missing 0x0001 sequence entry in report");
+    let login_event = login_line
+        .split('.')
+        .next()
+        .expect("event number prefix")
+        .trim();
+    let event_out = std::process::Command::new(bin)
+        .args([
+            "inspect",
+            summary.capture_path.to_str().unwrap(),
+            "--event",
+            login_event,
+            "--full-hex",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        event_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&event_out.stderr)
+    );
+    let event_text = String::from_utf8(event_out.stdout).unwrap();
+    assert!(event_text.contains(&format!("#{login_event} ")));
+    assert!(event_text.contains("PZ id=0x0001 (1) len=19"));
+    assert!(event_text.contains("53 65 63 72 65 74 55 73 65 72"));
+    assert!(!event_text.contains("more bytes omitted"));
 
     let _ = fs::remove_dir_all(&capture_dir);
 }
