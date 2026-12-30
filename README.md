@@ -154,7 +154,7 @@ The public project name is **Barricade**; the local Cargo workspace and crate na
 
 **Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/knox-protocol/src/registry.rs](crates/knox-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
-More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributor rules](AGENTS.md).
+More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md).
 
 ## Clean room and license
 

@@ -154,7 +154,7 @@ cargo build --release --locked -p knox-server
 
 **Покрытие протокола:** `66 / 306` игровых опкодов `0x86` Build `42.23.0` зарегистрированы в [crates/knox-protocol/src/registry.rs](crates/knox-protocol/src/registry.rs), плюс `2` кадра согласования RakVoice (`0x2C` / `0x2D`).
 
-Дополнительные документы: [Архитектура](docs/ARCHITECTURE.md) · [Протокол](docs/PROTOCOL.md) · [Журнал статуса](docs/STATUS.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Правила разработки](AGENTS.md).
+Дополнительные документы: [Архитектура](docs/ARCHITECTURE.md) · [Протокол](docs/PROTOCOL.md) · [Журнал статуса](docs/STATUS.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md).
 
 ## Чистая разработка и лицензия
 
