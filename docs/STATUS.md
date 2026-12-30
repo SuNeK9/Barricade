@@ -10,24 +10,44 @@
 ## Milestone 0: stock capture and login
 
 - [x] Capture a local stock 42.23.0 client and reference server through `knox-proxy` (M1, both directions). The Phase 1 codecs reproduced all 211 matching application messages byte for byte. The capture stays outside the repository.
+- [x] TZ-07: merge the 33-byte `UnconnectedPong` fix, capture inspector and [42.23.0 protocol specification](PROTOCOL.md) into `main` (`2b2bc35`).
 - [x] TZ-08: implement RakVoice negotiation, Login, SpawnRegion, RequestData, profile lookup for a new character, immediate queue admission, radio, fishing and clock messages. Localhost UDP tests cover two concurrent logins and duplicate-name rejection.
 
 M1 events 14–15 carry `0x2c` and Login before the `0x2d` reply at event 24. Four `0x0075` spawn regions follow. `0x002b` section 0 carries the options, game time and world dictionary (133,396 bytes in 131 parts). The client acknowledges it with `03 00`, checks slot zero and joins the queue. It then requests sections 1–5 separately. The first terrain request is `0x0029`.
 
-`knox-server --game-dir <PATH>` reads `media/scripts` once at startup. Without this flag the server uses eight vanilla item names. Both modes generate the bootstrap in Rust with one fallback spawn point per region. Phase 1 checks the build and reserves a username for the connection. It does not verify passwords. Use a private test network and a disposable client cache.
+`knox-server --game-dir <PATH>` reads `media/scripts` once at startup. The same ordered catalog supplies the world dictionary, clothing slots, model aliases and inventory IDs. Without game files, tests use a 15-item catalog. Phase 1 checks the build and reserves a username for the connection. It does not verify passwords. Use a private test network and a disposable client cache.
 
-Direct test on 2026-12-30: a stock 42.23.0 `-nosteam` client connected to `knox-server` with `--game-dir` (5,093 items). It left `LoadingQueueState`, completed `WorldDictionary.init()` and sent two `RequestZipList` batches for 1 and 39 chunks. The client then waited in `WorldStreamer.isBusy()`. Tests without game files use simulated UDP clients.
-
-Discovery mode logs unknown `0x86` IDs, lengths and up to 16 payload bytes at `info`. Keep these logs private. Terrain, character creation records and movement still need handlers.
+Discovery mode logs unknown `0x86` IDs, lengths and up to 16 payload bytes at `info`. Keep these logs private.
 
 ## Milestone 1: share a persistent world
 
+- [x] TZ-10: stream v253 chunks, spawn clothed characters, announce players in both directions, relay movement with server-assigned IDs, and handle single doors and single-item transfers. The server updates a 13×13 subscription grid as players cross chunk boundaries.
+
+An offline replay of `1798593222_b4223_m1_flow.knoxcap` reproduced 2,391 Phase 2 and 633 Phase 3 messages byte for byte. The door count includes 79 single-door `0x00c5` messages. Garage groups and other object types have different layouts. The capture has no rejection samples. The UDP tests exercise both rejection formats.
+
 `knox-server` saves `<save_dir>/world.knoxdb` every 60 seconds and on graceful shutdown. Set `autosave_interval_secs = 0` for shutdown only. After a crash, the server resumes from the last committed snapshot. Startup stops if the snapshot is corrupt or its world name differs from `world_name`.
 
-The checks below require captured Build 42.23 gameplay packets and two stock clients.
+Snapshot v2 stores each door's object index. The reader accepts v1 and assigns index 1 to north doors and 2 to west doors. Older binaries cannot read a v2 snapshot. Reconnect restores position and transferred items by username. The client still creates the character and chooses its starting outfit on each login.
 
-- [ ] Connect two unmodified 42.23 clients to the same Knoxframe world.
-- [ ] Verify that each player sees the other move.
+`milestone_shared_world_race_and_restart_over_udp` starts two clients against a seeded `BoundServer`. Both see one door open. One pickup succeeds and the other receives `Reject`. After a graceful restart the test checks the door, positions and inventory over UDP, then transfers the recovered item through the ground to the other player. A separate test delays ACKs across 676 reliable chunk parts, exceeding the RakNet send window of 512.
+
+### Direct stock client test, 2026-12-30
+
+Two stock `42.23.0 bda9fe80f6` clients used `-nosteam`, separate temporary caches and a direct connection to `knox-server` at `127.0.0.1:16471`. The Rust server loaded 5,093 items from `--game-dir`. No proxy or Java server ran in the connection path. Both clients logged `WorldStreamer.isBusy() loop end`, `Player data received from the server`, `game loading took 6 seconds`, `STATE: exit zombie.gameStates.GameLoadingState` and `ReceivePlayerConnect` (MTU 1400).
+
+| Online ID | `CreatePlayer` UTC | `PlayerConnect: InWorld` UTC | Worn slots in the inventory UI | Applied `0x000d` |
+| --- | --- | --- | --- | ---: |
+| 0 | 02:17:23.070720 | 02:17:26.434007 | 5: belt, polo, long socks, sneakers, pants | 134 |
+| 1 | 02:17:26.879156 | 02:17:31.116391 | 6: belt, cap, crop top, socks, strapped shoes, skirt | 123 |
+
+Each client received 169 initial chunks in batches of 40, 40, 40, 40 and 9. Both spawned at `(10695.5, 9383.5, 0)`, saw the other character move and walked on the visible surface. The server accepted `ScoreboardUpdate` and `SyncPerks` before `PlayerConnect` on both connections. Neither client logged a Java exception or crashed. Each console recorded 49 warnings, 57 Lua `WARN:MISSING` settings messages and 14 error-level messages about fonts, fluid names, a recipe icon and map metadata. The server logged no malformed or rejected packets in this run. Both peers timed out after the test processes stopped.
+
+`FlatWorldChunkProvider` keeps `floors_exterior_natural_01_0` as the walkable base. The stock texture pack has no image for `_0`, so the second object draws `_17`. TZ-11 can replace the provider with `BoundServer::set_chunk_provider` and register native door indices through `WorldState::register_door_object`. The flat world has no buildings or seeded loot.
+
+### Two-client live sign-off
+
+- [x] Connect two unmodified 42.23 clients to the same Knoxframe world.
+- [x] Verify that each player sees the other move.
 - [ ] Open a shared door and verify its state on both clients.
 - [ ] Transfer one item exactly once. Confirm that only the recipient holds it.
 - [ ] Restart the server and reconnect both clients. Verify the door state and item ownership again.

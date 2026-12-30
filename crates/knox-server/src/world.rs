@@ -37,10 +37,28 @@ pub struct PlayerEntity {
     pub loaded_chunks: ChunkInterest,
 }
 
+impl PlayerEntity {
+    pub(crate) fn chunk(&self) -> ChunkCoord {
+        SquareCoord {
+            x: self.pos.x.floor() as i32,
+            y: self.pos.y.floor() as i32,
+            z: self.pos.z,
+        }
+        .chunk_coord()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DoorKey {
     pub square: SquareCoord,
     pub north: bool,
+}
+
+impl DoorKey {
+    // v1 saves knew only the two edges. Index zero is the floor in the flat world.
+    pub(crate) fn default_index(self) -> u8 {
+        if self.north { 1 } else { 2 }
+    }
 }
 
 impl Ord for DoorKey {
@@ -58,6 +76,7 @@ impl PartialOrd for DoorKey {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DoorState {
+    pub object_index: u8,
     pub is_open: bool,
     pub is_locked: bool,
     pub revision: u64,
@@ -369,6 +388,26 @@ impl WorldState {
         }
     }
 
+    pub(crate) fn refresh_chunk_interest(&mut self, id: OnlineId) {
+        let Some(player) = self.players.get(&id) else {
+            return;
+        };
+        let center = player.chunk();
+        let mut wanted = HashSet::with_capacity(13 * 13);
+        for y in center.y - 6..=center.y + 6 {
+            for x in center.x - 6..=center.x + 6 {
+                wanted.insert(ChunkCoord { x, y });
+            }
+        }
+        let removed: Vec<_> = player.loaded_chunks.difference(&wanted).copied().collect();
+        for chunk in removed {
+            self.set_chunk_interest(id, chunk, false);
+        }
+        for chunk in wanted {
+            self.set_chunk_interest(id, chunk, true);
+        }
+    }
+
     fn unsubscribe(&mut self, id: OnlineId, chunk: ChunkCoord) {
         if let Some(subscribers) = self.chunk_subscribers.get_mut(&chunk) {
             subscribers.remove(&id);
@@ -384,16 +423,41 @@ impl WorldState {
 
     /// Map registration must not reset a door restored from a snapshot.
     pub fn register_door(&mut self, key: DoorKey, is_open: bool, is_locked: bool) {
+        self.register_door_object(key, key.default_index(), is_open, is_locked);
+    }
+
+    pub fn register_door_object(
+        &mut self,
+        key: DoorKey,
+        object_index: u8,
+        is_open: bool,
+        is_locked: bool,
+    ) -> bool {
         if SquareCoord::is_valid_z(key.square.z)
+            && object_index <= i8::MAX as u8
+            && self.door_for_object(key.square, object_index).is_none()
             && let std::collections::btree_map::Entry::Vacant(slot) = self.doors.entry(key)
         {
             slot.insert(DoorState {
+                object_index,
                 is_open,
                 is_locked,
                 ..DoorState::default()
             });
             self.changed();
+            return true;
         }
+        false
+    }
+
+    pub(crate) fn door_for_object(&self, square: SquareCoord, index: u8) -> Option<DoorKey> {
+        [false, true]
+            .into_iter()
+            .map(|north| DoorKey { square, north })
+            .find(|key| {
+                self.door_state(*key)
+                    .is_some_and(|door| door.object_index == index)
+            })
     }
 
     pub fn door_state(&self, key: DoorKey) -> Option<&DoorState> {
@@ -409,7 +473,19 @@ impl WorldState {
         if !SquareCoord::is_valid_z(key.square.z) {
             return Err(WorldError::InvalidSquare(key.square));
         }
-        let mut door = self.door_state(key).copied().unwrap_or_default();
+        let mut door = match self.door_state(key) {
+            Some(door) => *door,
+            None if self
+                .door_for_object(key.square, key.default_index())
+                .is_some() =>
+            {
+                return Err(WorldError::InvalidSquare(key.square));
+            }
+            None => DoorState {
+                object_index: key.default_index(),
+                ..DoorState::default()
+            },
+        };
         if door.is_locked {
             return Err(WorldError::DoorLocked(key));
         }
@@ -445,12 +521,18 @@ impl WorldState {
     }
 
     pub fn items_in_container(&self, container: ContainerKey) -> Vec<&ItemRecord> {
+        self.container_items(container).collect()
+    }
+
+    pub(crate) fn container_items(
+        &self,
+        container: ContainerKey,
+    ) -> impl Iterator<Item = &ItemRecord> {
         self.container_index
             .get(&container)
             .into_iter()
             .flatten()
             .filter_map(|id| self.get_item(*id))
-            .collect()
     }
 
     pub(crate) fn inventory_owner(&self, key: ContainerKey) -> Option<&str> {

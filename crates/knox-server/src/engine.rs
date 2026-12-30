@@ -11,6 +11,7 @@ use tokio::time;
 use tracing::{debug, error, info};
 
 use crate::ServerError;
+use crate::chunks::ChunkProvider;
 use crate::config::ServerConfig;
 use crate::protocol_handler::{DispatchError, ProtocolHandler};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
@@ -93,6 +94,10 @@ impl ServerEngine {
 
     pub fn world_mut(&mut self) -> &mut WorldState {
         &mut self.world
+    }
+
+    pub fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
+        self.protocol.chunks = Box::new(provider);
     }
 
     fn save_if_dirty(
@@ -199,7 +204,8 @@ impl ServerEngine {
                 self.stats.admitted_peers += 1;
                 None
             }
-            PeerEvent::Disconnected { peer, .. } => {
+            PeerEvent::Disconnected { peer, reason } => {
+                debug!(peer_id = peer.0, ?reason, "peer disconnected");
                 self.remove_peer(peer);
                 None
             }
@@ -276,7 +282,8 @@ impl ServerEngine {
                             "unknown game packet"
                         );
                     }
-                    IncomingPacketPolicy::Rejected(_) => {
+                    IncomingPacketPolicy::Rejected(error) => {
+                        debug!(peer_id = peer.0, %error, id = %frame.id, state = ?session.state, "rejected packet");
                         return violation(session, &mut self.stats);
                     }
                 }
@@ -286,13 +293,16 @@ impl ServerEngine {
     }
 
     fn dispatch(&mut self, peer: PeerId, envelope: WireEnvelope) -> Option<Vec<ServerCommand>> {
-        let result = self.protocol.dispatch(&mut self.sessions, peer, envelope);
-        let session = self.sessions.get_mut(peer)?;
+        let result = self
+            .protocol
+            .dispatch(&mut self.sessions, &mut self.world, peer, envelope);
         match result {
             Ok(commands) => {
                 self.stats.accepted_packets += 1;
                 for command in &commands {
-                    if let ServerCommand::Send(packet) = command {
+                    if let ServerCommand::Send(packet) = command
+                        && let Some(session) = self.sessions.get_mut(packet.peer)
+                    {
                         session.metrics.tx_packets += 1;
                         session.metrics.tx_bytes = session
                             .metrics
@@ -303,13 +313,16 @@ impl ServerEngine {
                 (!commands.is_empty()).then_some(commands)
             }
             Err(DispatchError::Invalid(error)) => {
-                debug!(peer_id = peer.0, %error, "invalid login packet");
-                violation(session, &mut self.stats)
+                debug!(peer_id = peer.0, %error, "invalid packet");
+                violation(self.sessions.get_mut(peer)?, &mut self.stats)
             }
             Err(DispatchError::Denied(reason)) => {
                 self.stats.rejected_peers += 1;
                 info!(peer_id = peer.0, reason, "login rejected");
-                Some(vec![disconnect(session, DisconnectReason::Kicked)])
+                Some(vec![disconnect(
+                    self.sessions.get_mut(peer)?,
+                    DisconnectReason::Kicked,
+                )])
             }
         }
     }

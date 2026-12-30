@@ -87,7 +87,7 @@ fn rejects_bad_header_lengths_checksum_and_trailing_data() {
     store.save(&WorldState::default(), "test").unwrap();
     let path = store.snapshot_path();
     let bytes = fs::read(&path).unwrap();
-    assert_eq!(&bytes[..16], b"KNOXDB01\0\x01\0\x2a\0\x17\0\0");
+    assert_eq!(&bytes[..16], b"KNOXDB01\0\x02\0\x2a\0\x17\0\0");
     let reject = |data: &[u8]| {
         fs::write(&path, data).unwrap();
         store.load().unwrap_err()
@@ -109,6 +109,30 @@ fn rejects_bad_header_lengths_checksum_and_trailing_data() {
         reject(&[bytes, vec![1]].concat()),
         StorageError::InvalidLength
     ));
+}
+
+#[test]
+fn pre_wire_snapshot_restores_door_without_an_object_index() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    let key = DoorKey {
+        square: SQUARE,
+        north: true,
+    };
+    world.register_door(key, true, false);
+    store.save(&world, "w").unwrap();
+    let mut bytes = fs::read(store.snapshot_path()).unwrap();
+    bytes[9] = 1;
+    bytes.remove(HEADER_SIZE + 3 + 24 + 4 + 20);
+    let len = (bytes.len() - HEADER_SIZE) as u32;
+    let crc = crc32(&bytes[HEADER_SIZE..]);
+    bytes[16..20].copy_from_slice(&len.to_be_bytes());
+    bytes[20..24].copy_from_slice(&crc.to_be_bytes());
+    fs::write(store.snapshot_path(), bytes).unwrap();
+    let loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(loaded.door_for_object(SQUARE, 1), Some(key));
+    assert!(loaded.door_state(key).unwrap().is_open);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::net::SocketAddr;
 
-use knox_core::{OnlineId, PeerId, ServerTick};
+use knox_core::{OnlineId, PeerId, ServerTick, WorldPos};
+use knox_protocol::packets::CreatePlayerResponse;
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
@@ -43,11 +44,28 @@ pub struct PeerSession {
     pub mtu: u16,
     pub state: SessionState,
     pub(crate) loading: LoadingStage,
+    pub(crate) appearance: Option<CreatePlayerResponse>,
     pub username: Option<String>,
     pub connected_at_tick: ServerTick,
     pub last_activity_tick: ServerTick,
     pub rate_limiter: PeerRateLimiter,
     pub metrics: PeerMetrics,
+}
+
+impl PeerSession {
+    pub(crate) fn spawn_pos(&self, world: &crate::world::WorldState) -> WorldPos {
+        self.username
+            .as_deref()
+            .and_then(|name| world.profile(name))
+            .map_or(
+                WorldPos {
+                    x: 10695.5,
+                    y: 9383.5,
+                    z: 0,
+                },
+                |profile| profile.last_pos,
+            )
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +104,7 @@ impl SessionManager {
             mtu,
             state: SessionState::Handshaking,
             loading: LoadingStage::Profile,
+            appearance: None,
             username: None,
             connected_at_tick: tick,
             last_activity_tick: tick,
@@ -123,5 +142,9 @@ impl SessionManager {
 
     pub fn iter(&self) -> impl Iterator<Item = &PeerSession> {
         self.sessions.values()
+    }
+
+    pub(crate) fn in_world(&self) -> impl Iterator<Item = &PeerSession> {
+        self.iter().filter(|s| s.state == SessionState::InWorld)
     }
 }

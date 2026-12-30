@@ -53,9 +53,9 @@ impl Default for ServerConfig {
             game_dir: None,
             autosave_interval_secs: 60,
             server_name: "Knoxframe".into(),
-            max_packets_per_sec: transport.max_packets_per_sec_per_peer,
+            max_packets_per_sec: 512,
             strict_unknown_packets: false,
-            rate_limit_burst: 100,
+            rate_limit_burst: 512,
             rate_limit_disconnect_strikes: 20,
         }
     }

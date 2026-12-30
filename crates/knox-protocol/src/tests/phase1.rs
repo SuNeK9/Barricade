@@ -283,8 +283,78 @@ fn build_registry_applies_pre_auth_and_client_size_limits() {
         reg.validate_incoming(PacketId(43), 3, true, false),
         Rejected(ProtocolError::PayloadTooLarge { .. })
     ));
+    assert!(matches!(
+        reg.validate_incoming(PacketId(41), 3384, true, false),
+        Allowed(_)
+    ));
+    assert!(matches!(
+        reg.validate_incoming(PacketId(41), 3385, true, false),
+        Rejected(ProtocolError::PayloadTooLarge { .. })
+    ));
     assert_eq!(
-        reg.validate_incoming(PacketId(41), 804, true, false),
+        reg.validate_incoming(PacketId(0xffff), 0, true, false),
         UnknownObserved
     );
+}
+
+#[test]
+fn milestone_packets_require_the_right_phase_and_direction() {
+    use IncomingPacketPolicy::*;
+    let reg = PacketRegistry::build_42_23_default(false);
+    for (id, len) in [
+        (5, 813),
+        (6, 2),
+        (41, 804),
+        (187, 0),
+        (209, 13),
+        (210, 5),
+        (216, 680),
+    ] {
+        assert!(matches!(
+            reg.validate_incoming(PacketId(id), len, false, false),
+            Rejected(ProtocolError::UnauthenticatedPacket { .. })
+        ));
+        assert!(matches!(
+            reg.validate_incoming(PacketId(id), len, true, false),
+            Allowed(_)
+        ));
+    }
+    for id in [7, 39, 40, 110, 125, 126, 191, 193, 269, 270, 275, 277, 304] {
+        assert!(matches!(
+            reg.validate_incoming(PacketId(id), 0, true, true),
+            Rejected(ProtocolError::InvalidDirection { .. })
+        ));
+    }
+    for (id, len) in [
+        (13, 44),
+        (17, 502),
+        (18, 1852),
+        (19, 10),
+        (51, 52),
+        (87, 349),
+        (120, 30),
+        (121, 4),
+        (122, 126),
+        (134, 16),
+        (177, 24),
+        (197, 77),
+        (198, 537),
+        (208, 0),
+        (297, 21),
+    ] {
+        assert!(
+            matches!(
+                reg.validate_incoming(PacketId(id), len, true, false),
+                Rejected(ProtocolError::UnauthenticatedPacket { .. })
+            ),
+            "{id}"
+        );
+        assert!(
+            matches!(
+                reg.validate_incoming(PacketId(id), len, true, true),
+                Allowed(_)
+            ),
+            "{id}"
+        );
+    }
 }

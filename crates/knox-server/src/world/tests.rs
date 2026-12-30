@@ -22,6 +22,61 @@ const GROUND: ContainerKey = ContainerKey::GroundSquare(DOOR.square);
 const A: ContainerKey = ContainerKey::PlayerInventory(ALICE);
 const B: ContainerKey = ContainerKey::PlayerInventory(BOB);
 
+#[test]
+fn implicit_door_cannot_reuse_a_registered_index() {
+    let mut world = two_players();
+    let west = DoorKey {
+        north: false,
+        ..DOOR
+    };
+    assert!(world.register_door_object(west, 1, false, false));
+    let before = world.world_revision();
+    assert!(world.toggle_door(DOOR, ALICE).is_err());
+    assert_eq!(world.world_revision(), before);
+    assert!(world.door_state(DOOR).is_none());
+}
+
+#[test]
+fn door_object_index_survives_restart_and_does_not_alias_another_edge() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    let west = DoorKey {
+        north: false,
+        ..DOOR
+    };
+    assert!(world.register_door_object(DOOR, 3, true, false));
+    assert!(!world.register_door_object(west, 3, false, false));
+    assert!(world.register_door_object(west, 4, false, true));
+    store.save(&world, "test").unwrap();
+    let world = store.load().unwrap().unwrap().world;
+    assert_eq!(world.door_for_object(DOOR.square, 3), Some(DOOR));
+    assert_eq!(world.door_for_object(DOOR.square, 4), Some(west));
+    assert!(world.door_for_object(DOOR.square, 1).is_none());
+}
+
+#[test]
+fn streaming_grid_tracks_negative_coordinates_and_removes_old_subscriptions() {
+    let mut world = WorldState::default();
+    assert!(world.spawn_player(ALICE, PeerId(1), "alice".into(), POS));
+    world.refresh_chunk_interest(ALICE);
+    let west = ChunkCoord { x: -8, y: 8 };
+    assert_eq!(world.player(ALICE).unwrap().loaded_chunks.len(), 169);
+    assert!(world.subscribers_for_chunk(west).unwrap().contains(&ALICE));
+    assert!(world.update_player_pos(ALICE, WorldPos { x: -8.0, ..POS }));
+    world.refresh_chunk_interest(ALICE);
+    assert!(world.subscribers_for_chunk(west).is_none());
+    assert_eq!(world.player(ALICE).unwrap().loaded_chunks.len(), 169);
+    assert!(
+        world
+            .subscribers_for_chunk(ChunkCoord { x: 5, y: -4 })
+            .unwrap()
+            .contains(&ALICE)
+    );
+    world.despawn_player(ALICE);
+    assert!(world.chunk_subscribers.is_empty());
+}
+
 fn two_players() -> WorldState {
     let mut world = WorldState::default();
     for (id, peer, name) in [(ALICE, 1, "alice"), (BOB, 2, "bob")] {

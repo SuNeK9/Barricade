@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use knox_raknet::{RakNetConfig, RakNetError, RakNetServer};
 use thiserror::Error;
@@ -6,6 +7,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::chunks::ChunkProvider;
 use crate::config::{ConfigError, ServerConfig};
 use crate::engine::{EngineSummary, SHUTDOWN_GRACE, ServerCommand, ServerEngine};
 use crate::storage::StorageError;
@@ -54,14 +56,44 @@ impl BoundServer {
         self.transport.local_addr()
     }
 
+    pub fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
+        self.engine.set_chunk_provider(provider);
+    }
+
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> EngineSummary {
         let (handle, events) = self.transport.spawn();
-        let (tx, mut commands) = mpsc::channel(256);
+        let (tx, mut commands) = mpsc::channel(4096);
         let sender = handle.clone();
         let mut forwarder = tokio::spawn(async move {
             while let Some(command) = commands.recv().await {
                 let (peer, result) = match command {
-                    ServerCommand::Send(packet) => (packet.peer, sender.send(packet).await),
+                    ServerCommand::Send(packet) => {
+                        // The reliable TX window has 512 slots. An ACK frees a slot; a
+                        // peer that never ACKs must not stall the other connections.
+                        let result = timeout(SHUTDOWN_GRACE, async {
+                            loop {
+                                match sender.send(packet.clone()).await {
+                                    Err(RakNetError::RateLimited) => {
+                                        tokio::time::sleep(Duration::from_millis(2)).await
+                                    }
+                                    result => break result,
+                                }
+                            }
+                        })
+                        .await;
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(_) => {
+                                sender
+                                    .disconnect(
+                                        packet.peer,
+                                        knox_raknet::DisconnectReason::TimedOut,
+                                    )
+                                    .await
+                            }
+                        };
+                        (packet.peer, result)
+                    }
                     ServerCommand::Disconnect { peer, reason } => {
                         (peer, sender.disconnect(peer, reason).await)
                     }

@@ -64,7 +64,7 @@ impl PacketRegistry {
     pub fn build_42_23_default(allow_unknown: bool) -> Self {
         use crate::packet_id::*;
         use crate::packets::{LoginRequest, MAX_REGION_BYTES};
-        use AuthPolicy::{AuthenticatedOnly, PreAuthAllowed};
+        use AuthPolicy::{AuthenticatedOnly, InWorldOnly, PreAuthAllowed};
         use DirectionPolicy::{Bidirectional, ClientToServerOnly, ServerToClientOnly};
         let mut registry = Self::new(allow_unknown);
         for (id, name, direction, max_payload_bytes, rate_cost) in [
@@ -109,11 +109,155 @@ impl PacketRegistry {
             ),
             (FISHING_DATA, "FishingData", Bidirectional, 0, 1),
             (RADIO_SERVER_DATA, "RadioServerData", Bidirectional, 0, 1),
+            (
+                REQUEST_ZIP_LIST,
+                "RequestZipList",
+                ClientToServerOnly,
+                4 + 169 * 20,
+                16,
+            ),
+            (SENT_CHUNK, "SentChunk", ServerToClientOnly, 1024, 1),
+            (
+                ISO_REGION_SERVER,
+                "IsoRegionServerPacket",
+                ServerToClientOnly,
+                65536,
+                1,
+            ),
+            (GLOBAL_OBJECTS, "GlobalObjects", Bidirectional, 8192, 2),
+            (CREATE_PLAYER, "CreatePlayer", Bidirectional, 32768, 8),
+            (PLAYER_CONNECT, "PlayerConnect", ClientToServerOnly, 2, 4),
+            (
+                CONNECTED_PLAYER,
+                "ConnectedPlayer",
+                ServerToClientOnly,
+                65536,
+                1,
+            ),
+            (PLAYER_ROLE, "PlayerRole", ServerToClientOnly, 54, 1),
+            (
+                INIT_PLAYER_CHAT,
+                "InitPlayerChat",
+                ServerToClientOnly,
+                61,
+                1,
+            ),
+            (
+                PLAYER_JOIN_CHAT,
+                "PlayerJoinChat",
+                ServerToClientOnly,
+                57,
+                1,
+            ),
+            (ADD_CHAT_TAB, "AddChatTab", ServerToClientOnly, 2, 1),
+            (
+                PLAYER_CONNECTED_TO_CHAT,
+                "PlayerConnectedToChat",
+                ServerToClientOnly,
+                0,
+                1,
+            ),
+            (SERVER_MAP, "ServerMap", ServerToClientOnly, 23, 1),
+            (META_DATA, "MetaData", ServerToClientOnly, 16, 1),
+            (
+                CLIMATE_MANAGER,
+                "ClimateManagerPacket",
+                ServerToClientOnly,
+                149,
+                1,
+            ),
+            (
+                CHUNK_OBJECT_STATE_REQUEST,
+                "ChunkObjectStateRequest",
+                ClientToServerOnly,
+                4 + 169 * 4,
+                4,
+            ),
+            (SCOREBOARD_UPDATE, "ScoreboardUpdate", Bidirectional, 0, 1),
+            (
+                PLAYER_DATA_REQUEST,
+                "PlayerDataRequest",
+                ClientToServerOnly,
+                2,
+                4,
+            ),
+            (
+                PLAYER_UPDATE_RELIABLE,
+                "PlayerUpdateReliable",
+                Bidirectional,
+                52,
+                1,
+            ),
+            (NET_TIMED_ACTION, "NetTimedAction", Bidirectional, 4096, 4),
+            (SYNC_ISO_OBJECT, "SyncIsoObject", Bidirectional, 1024, 2),
+            (ITEM_TRANSACTION, "ItemTransaction", Bidirectional, 41, 4),
+            (
+                ADD_INVENTORY_ITEM_TO_CONTAINER,
+                "AddInventoryItemToContainer",
+                ServerToClientOnly,
+                65536,
+                1,
+            ),
+            (
+                REMOVE_INVENTORY_ITEM_FROM_CONTAINER,
+                "RemoveInventoryItemFromContainer",
+                ServerToClientOnly,
+                4096,
+                1,
+            ),
+            (
+                REQUEST_ITEMS_FOR_CONTAINER,
+                "RequestItemsForContainer",
+                ClientToServerOnly,
+                16,
+                4,
+            ),
+            (SYNC_PERKS, "SyncPerks", Bidirectional, 13, 1),
+            (
+                SYNC_EQUIPPED_RADIO_FREQ,
+                "SyncEquippedRadioFreq",
+                Bidirectional,
+                1024,
+                1,
+            ),
+            (SYNC_RADIO_DATA, "SyncRadioData", Bidirectional, 21, 1),
+            (GET_MOD_DATA, "GetModData", ClientToServerOnly, 0, 1),
+            (STATE, "State", Bidirectional, 4096, 1),
+            (PLAY_SOUND, "PlaySound", Bidirectional, 512, 1),
+            (STOP_SOUND, "StopSound", Bidirectional, 512, 1),
+            (ZOMBIE_REQUEST, "ZombieRequest", ClientToServerOnly, 4096, 1),
+            (CLIENT_COMMAND, "ClientCommand", ClientToServerOnly, 8192, 2),
+            (GENERAL_ACTION, "GeneralAction", Bidirectional, 4, 1),
+            (EQUIP, "Equip", Bidirectional, 10, 1),
+            (SYNC_CLOTHING, "SyncClothing", Bidirectional, 16384, 2),
+            (SYNC_VISUALS, "SyncVisuals", Bidirectional, 32768, 2),
         ] {
-            let auth = if id == LOGIN {
-                PreAuthAllowed
-            } else {
-                AuthenticatedOnly
+            let auth = match id {
+                LOGIN => PreAuthAllowed,
+                LOGIN_QUEUE_REQUEST
+                | LOGIN_QUEUE_DONE
+                | LOAD_PLAYER_PROFILE
+                | REQUEST_DATA
+                | TIME_SYNC
+                | SYNC_CLOCK
+                | SPAWN_REGION
+                | ISO_REGION_CLIENT_REQUEST_FULL_UPDATE
+                | FISHING_DATA
+                | RADIO_SERVER_DATA
+                | REQUEST_ZIP_LIST
+                | SENT_CHUNK
+                | ISO_REGION_SERVER
+                | GLOBAL_OBJECTS
+                | CREATE_PLAYER
+                | PLAYER_CONNECT
+                | SCOREBOARD_UPDATE
+                | SYNC_PERKS
+                | SYNC_EQUIPPED_RADIO_FREQ
+                | CHUNK_OBJECT_STATE_REQUEST
+                | SERVER_MAP
+                | META_DATA
+                | CLIMATE_MANAGER => AuthenticatedOnly,
+                _ => InWorldOnly,
             };
             registry.packets.insert(
                 id,

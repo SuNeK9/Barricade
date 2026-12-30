@@ -1,14 +1,24 @@
 //! Stock 42.23.0, non-Steam. Decoders receive the body after the wire header.
 
 mod bootstrap;
+mod chunks;
+mod doors;
 mod ids;
+mod items;
 mod login;
+mod movement;
+mod spawn;
 mod transfer;
 mod znet;
 
 pub use bootstrap::*;
+pub use chunks::*;
+pub use doors::*;
 pub use ids::*;
+pub use items::*;
 pub use login::*;
+pub use movement::*;
+pub use spawn::*;
 pub use transfer::*;
 pub use znet::*;
 

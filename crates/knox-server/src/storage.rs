@@ -16,7 +16,7 @@ use crate::world::{
 mod tests;
 
 const MAGIC: &[u8; 8] = b"KNOXDB01";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const HEADER_SIZE: usize = 24;
 const LIMITS: PacketLimits = PacketLimits {
     max_bytes_len: 64 * 1024 * 1024,
@@ -149,7 +149,7 @@ impl WorldStore {
             return Err(StorageError::BadMagic);
         }
         let version = r.read_u16_be()?;
-        if version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         let build = BuildVersion::new(r.read_u16_be()?, r.read_u16_be()?, r.read_u16_be()?);
@@ -166,11 +166,11 @@ impl WorldStore {
         if crc32(&payload) != checksum {
             return Err(StorageError::ChecksumMismatch);
         }
-        Ok(Some(decode(&payload)?))
+        Ok(Some(decode(&payload, version)?))
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut i = 0;
@@ -222,6 +222,7 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         w.write_bool(door.is_open);
         w.write_bool(door.is_locked);
         w.write_u64_be(door.revision);
+        w.write_u8(door.object_index);
     }
     w.write_u32_be(world.profiles.len() as u32);
     for profile in world.profiles.values() {
@@ -287,7 +288,7 @@ fn count(r: &mut PacketReader<'_>, min_size: usize) -> Result<usize, StorageErro
     Ok(len)
 }
 
-fn decode(payload: &[u8]) -> Result<LoadedWorld, StorageError> {
+fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, StorageError> {
     let mut r = PacketReader::with_limits(payload, LIMITS);
     let world_name = r.read_pz_string()?;
     if world_name.trim().is_empty() {
@@ -309,9 +310,19 @@ fn decode(payload: &[u8]) -> Result<LoadedWorld, StorageError> {
             is_open: r.read_bool()?,
             is_locked: r.read_bool()?,
             revision: r.read_u64_be()?,
+            object_index: if version == 1 {
+                key.default_index()
+            } else {
+                r.read_u8()?
+            },
             last_actor: None,
         };
-        if world.doors.insert(key, door).is_some() {
+        if door.object_index > i8::MAX as u8
+            || world
+                .door_for_object(key.square, door.object_index)
+                .is_some()
+            || world.doors.insert(key, door).is_some()
+        {
             return Err(StorageError::InvalidData("duplicate door"));
         }
     }

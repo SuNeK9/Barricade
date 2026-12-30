@@ -14,8 +14,8 @@ fn default_config_round_trips_through_toml() {
     assert_eq!(config.bind_addr.to_string(), "127.0.0.1:16261");
     assert_eq!(config.max_players, 32);
     assert_eq!(config.autosave_interval_secs, 60);
-    assert_eq!(config.max_packets_per_sec, 300);
-    assert_eq!(config.rate_limit_burst, 100);
+    assert_eq!(config.max_packets_per_sec, 512);
+    assert_eq!(config.rate_limit_burst, 512);
     assert_eq!(config.rate_limit_disconnect_strikes, 20);
     assert!(!config.strict_unknown_packets);
     let encoded = toml::to_string(&config).unwrap();

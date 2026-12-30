@@ -8,6 +8,37 @@ pub const MAX_REGION_BYTES: usize = 64 * 1024;
 const MAP: &str = "Muldraugh, KY";
 const AXES: [&str; 3] = ["posX", "posY", "posZ"];
 
+/// ConnectedPlayer displays a welcome message through the server chat channel.
+pub fn initial_chat() -> Result<Vec<GamePacketFrame>, ProtocolError> {
+    let mut tabs = PacketWriter::new();
+    tabs.write_i16_be(2);
+    for (id, key) in [
+        (1, "UI_chat_admin_tab_title_id"),
+        (0, "UI_chat_main_tab_title_id"),
+    ] {
+        tabs.write_i16_be(id);
+        tabs.write_pz_string_i16(key)?;
+    }
+    let mut packets = vec![frame(packet_id::INIT_PLAYER_CHAT, tabs)];
+    // General, say, radio, shout, server. Use the client's channel defaults.
+    for (kind, id) in [(0, 0), (2, 1), (6, 3), (3, 2), (8, 5)] {
+        let mut join = PacketWriter::new();
+        join.write_i32_be(kind);
+        join.write_i16_be(0);
+        join.write_i32_be(id);
+        join.write_bool(false);
+        packets.push(frame(packet_id::PLAYER_JOIN_CHAT, join));
+        let mut tab = PacketWriter::new();
+        tab.write_i16_be(0);
+        packets.push(frame(packet_id::ADD_CHAT_TAB, tab));
+    }
+    packets.push(frame(
+        packet_id::PLAYER_CONNECTED_TO_CHAT,
+        PacketWriter::new(),
+    ));
+    Ok(packets)
+}
+
 /// SpawnRegion is an index and a Kahlua table, one packet per region.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerBootstrapChunk {

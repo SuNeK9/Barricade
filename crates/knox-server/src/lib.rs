@@ -1,5 +1,6 @@
 //! Multiplayer runtime driven by transport events.
 
+pub mod chunks;
 pub mod config;
 pub mod engine;
 mod protocol_handler;
