@@ -1,0 +1,361 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use knox_core::{OnlineId, PeerId, ServerTick};
+use knox_protocol::{
+    GamePacketFrame, IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError,
+};
+use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
+use tokio::sync::{mpsc, watch};
+use tokio::time;
+use tracing::debug;
+
+use crate::config::{ConfigError, ServerConfig};
+use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
+use crate::session::{PeerSession, SessionManager, SessionState};
+use crate::world::{ServerClock, WorldState};
+
+const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub enum ServerCommand {
+    Send(OutboundPacket),
+    Disconnect {
+        peer: PeerId,
+        reason: DisconnectReason,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct EngineStats {
+    pub ticks_executed: u64,
+    pub admitted_peers: u64,
+    pub rejected_peers: u64,
+    pub accepted_packets: u64,
+    pub malformed_packets: u64,
+    pub rate_limited_drops: u64,
+    pub unknown_packet_ids: HashMap<PacketId, u64>,
+}
+
+#[derive(Debug)]
+pub struct EngineSummary {
+    pub stats: EngineStats,
+    pub final_tick: ServerTick,
+    pub peers_at_shutdown: HashMap<PeerId, OnlineId>,
+    pub unsent_commands: usize,
+}
+
+pub struct ServerEngine {
+    config: ServerConfig,
+    registry: PacketRegistry,
+    sessions: SessionManager,
+    world: WorldState,
+    stats: EngineStats,
+}
+
+impl ServerEngine {
+    pub fn new(config: ServerConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self {
+            registry: PacketRegistry::new(!config.strict_unknown_packets),
+            sessions: SessionManager::new(config.max_players)?,
+            config,
+            world: WorldState::default(),
+            stats: EngineStats::default(),
+        })
+    }
+
+    pub fn registry_mut(&mut self) -> &mut PacketRegistry {
+        &mut self.registry
+    }
+
+    pub async fn run(
+        mut self,
+        mut rx_events: mpsc::Receiver<PeerEvent>,
+        tx_commands: mpsc::Sender<ServerCommand>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> EngineSummary {
+        let mut clock = ServerClock::new(self.config.tick_rate_hz);
+        // Keep at most one pending command so backpressure cannot block ticks or shutdown.
+        let mut pending = None;
+        while !*shutdown.borrow_and_update() {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() { break; }
+                }
+                _ = tx_commands.closed() => break,
+                _ = clock.tick() => {
+                    self.stats.ticks_executed = self.world.advance_tick().0;
+                }
+                permit = tx_commands.reserve(), if pending.is_some() => {
+                    let Ok(permit) = permit else { break };
+                    if let Some(command) = pending.take() {
+                        permit.send(command);
+                    }
+                }
+                event = rx_events.recv(), if pending.is_none() => {
+                    let Some(event) = event else { break };
+                    pending = self.handle_event(event, Instant::now());
+                }
+            }
+        }
+        drop(rx_events);
+        self.drain(tx_commands, pending).await
+    }
+
+    fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<ServerCommand> {
+        match event {
+            PeerEvent::Connected {
+                peer,
+                addr,
+                client_guid,
+                mtu,
+            } => {
+                if self.sessions.get(peer).is_some() {
+                    return None;
+                }
+                if self.sessions.is_full() {
+                    self.stats.rejected_peers += 1;
+                    return Some(ServerCommand::Disconnect {
+                        peer,
+                        reason: DisconnectReason::Kicked,
+                    });
+                }
+                let limiter = PeerRateLimiter::new(
+                    self.config.max_packets_per_sec,
+                    self.config.rate_limit_burst,
+                    self.config.rate_limit_disconnect_strikes,
+                    now,
+                );
+                self.sessions.admit_peer(
+                    peer,
+                    addr,
+                    client_guid,
+                    mtu,
+                    self.world.tick(),
+                    limiter,
+                )?;
+                self.stats.admitted_peers += 1;
+                None
+            }
+            PeerEvent::Disconnected { peer, .. } => {
+                self.remove_peer(peer);
+                None
+            }
+            PeerEvent::Payload {
+                peer,
+                channel,
+                payload,
+                ..
+            } => {
+                let session = self.sessions.get_mut(peer)?;
+                if session.state == SessionState::Disconnecting {
+                    return None;
+                }
+                session.last_activity_tick = self.world.tick();
+                session.metrics.rx_packets += 1;
+                session.metrics.rx_bytes = session
+                    .metrics
+                    .rx_bytes
+                    .saturating_add(payload.len() as u64);
+                // Every attempt costs one token, including invalid envelopes and unknown IDs.
+                let verdict = session.rate_limiter.check(now, 1);
+                if verdict != RateLimitVerdict::Allow {
+                    return rate_limited(session, &mut self.stats, verdict);
+                }
+                if !channel.is_valid() {
+                    return violation(session, &mut self.stats);
+                }
+                let Ok(frame) = GamePacketFrame::decode(payload) else {
+                    return violation(session, &mut self.stats);
+                };
+                let in_world = session.state == SessionState::InWorld;
+                let authenticated = in_world || session.state == SessionState::LoadingWorld;
+                let policy = self.registry.validate_incoming(
+                    frame.id,
+                    frame.payload.len(),
+                    authenticated,
+                    in_world,
+                );
+                match policy {
+                    IncomingPacketPolicy::Allowed(desc) => {
+                        if desc.rate_cost > 1 {
+                            let verdict = session.rate_limiter.check(now, desc.rate_cost - 1);
+                            if verdict != RateLimitVerdict::Allow {
+                                return rate_limited(session, &mut self.stats, verdict);
+                            }
+                        }
+                        self.stats.accepted_packets += 1;
+                    }
+                    IncomingPacketPolicy::UnknownObserved
+                    | IncomingPacketPolicy::Rejected(ProtocolError::UnknownPacketId(_)) => {
+                        session.metrics.unknown_packets += 1;
+                        *self.stats.unknown_packet_ids.entry(frame.id).or_default() += 1;
+                        debug!(?peer, id = %frame.id, len = frame.payload.len(), "unknown packet");
+                        if matches!(policy, IncomingPacketPolicy::Rejected(_)) {
+                            return violation(session, &mut self.stats);
+                        }
+                    }
+                    IncomingPacketPolicy::Rejected(_) => {
+                        return violation(session, &mut self.stats);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
+        let session = self.sessions.remove_peer(peer)?;
+        self.world.despawn_player(session.online_id);
+        Some(session)
+    }
+
+    async fn drain(
+        mut self,
+        tx: mpsc::Sender<ServerCommand>,
+        pending: Option<ServerCommand>,
+    ) -> EngineSummary {
+        let peers_at_shutdown: HashMap<_, _> = self
+            .sessions
+            .iter()
+            .map(|s| (s.peer_id, s.online_id))
+            .collect();
+        let mut commands: Vec<_> = pending.into_iter().collect();
+        for &peer in peers_at_shutdown.keys() {
+            if let Some(session) = self.remove_peer(peer)
+                && session.state != SessionState::Disconnecting
+            {
+                commands.push(ServerCommand::Disconnect {
+                    peer,
+                    reason: DisconnectReason::Kicked,
+                });
+            }
+        }
+        let deadline = time::Instant::now() + SHUTDOWN_GRACE;
+        let mut unsent_commands = commands.len();
+        for command in commands {
+            if !matches!(
+                time::timeout_at(deadline, tx.send(command)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+            unsent_commands -= 1;
+        }
+        EngineSummary {
+            stats: self.stats,
+            final_tick: self.world.tick(),
+            peers_at_shutdown,
+            unsent_commands,
+        }
+    }
+}
+
+fn rate_limited(
+    session: &mut PeerSession,
+    stats: &mut EngineStats,
+    verdict: RateLimitVerdict,
+) -> Option<ServerCommand> {
+    session.metrics.rate_limited_drops += 1;
+    stats.rate_limited_drops += 1;
+    if matches!(verdict, RateLimitVerdict::Disconnect { .. }) {
+        return Some(disconnect(session, DisconnectReason::RateLimited));
+    }
+    None
+}
+
+fn violation(session: &mut PeerSession, stats: &mut EngineStats) -> Option<ServerCommand> {
+    session.metrics.malformed_packets += 1;
+    stats.malformed_packets += 1;
+    if session.metrics.malformed_packets >= MAX_PROTOCOL_VIOLATIONS {
+        return Some(disconnect(session, DisconnectReason::ProtocolViolation));
+    }
+    None
+}
+
+fn disconnect(session: &mut PeerSession, reason: DisconnectReason) -> ServerCommand {
+    session.state = SessionState::Disconnecting;
+    ServerCommand::Disconnect {
+        peer: session.peer_id,
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knox_core::{ChannelId, ChunkCoord, Reliability, WorldPos};
+    use knox_protocol::{AuthPolicy, DirectionPolicy, PacketDescriptor};
+
+    #[test]
+    fn session_phase_gates_packets_and_disconnect_removes_world_membership() {
+        let mut engine = ServerEngine::new(ServerConfig::default()).unwrap();
+        engine
+            .registry_mut()
+            .register(PacketDescriptor::new(
+                PacketId(0xfedc),
+                "synthetic",
+                DirectionPolicy::Bidirectional,
+                AuthPolicy::InWorldOnly,
+                0,
+            ))
+            .unwrap();
+        let peer = PeerId(1);
+        let now = Instant::now();
+        engine.handle_event(
+            PeerEvent::Connected {
+                peer,
+                addr: ([127, 0, 0, 1], 1234).into(),
+                client_guid: 5,
+                mtu: 1400,
+            },
+            now,
+        );
+        let id = engine.sessions.get(peer).unwrap().online_id;
+        let chunk = ChunkCoord { x: 0, y: 0 };
+        let pos = WorldPos {
+            x: 1.0,
+            y: 2.0,
+            z: 0,
+        };
+        assert!(engine.world.spawn_player(id, peer, "test".into(), pos));
+        assert!(engine.world.set_chunk_interest(id, chunk, true));
+        for state in [
+            SessionState::Authenticating,
+            SessionState::LoadingWorld,
+            SessionState::InWorld,
+        ] {
+            engine.sessions.get_mut(peer).unwrap().state = state;
+            engine.world.advance_tick();
+            let event = PeerEvent::Payload {
+                peer,
+                channel: ChannelId(1),
+                reliability: Reliability::Reliable,
+                payload: vec![0x86, 0xfe, 0xdc].into(),
+            };
+            assert!(engine.handle_event(event, now).is_none());
+            assert_eq!(
+                engine.stats.accepted_packets,
+                u64::from(state == SessionState::InWorld)
+            );
+        }
+        let session = engine.sessions.get(peer).unwrap();
+        assert_eq!(session.last_activity_tick, ServerTick(3));
+        assert_eq!(session.metrics.rx_packets, 3);
+        assert_eq!(session.metrics.rx_bytes, 9);
+        assert_eq!(session.metrics.malformed_packets, 2);
+        engine.handle_event(
+            PeerEvent::Disconnected {
+                peer,
+                reason: DisconnectReason::TimedOut,
+            },
+            now,
+        );
+        assert!(engine.sessions.is_empty());
+        assert!(engine.world.player(id).is_none());
+        assert!(engine.world.subscribers_for_chunk(chunk).is_none());
+    }
+}

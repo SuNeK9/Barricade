@@ -1,0 +1,105 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use knox_raknet::RakNetConfig;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("{}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind_addr: SocketAddr,
+    pub max_players: usize,
+    pub tick_rate_hz: u32,
+    pub world_name: String,
+    pub save_dir: PathBuf,
+    pub server_name: String,
+    pub max_packets_per_sec: u32,
+    pub strict_unknown_packets: bool,
+    pub rate_limit_burst: u32,
+    pub rate_limit_disconnect_strikes: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        let transport = RakNetConfig::default();
+        Self {
+            bind_addr: transport.bind_addr,
+            max_players: transport.max_connections,
+            tick_rate_hz: 20,
+            world_name: "knoxframe".into(),
+            save_dir: "data/world".into(),
+            server_name: "Knoxframe".into(),
+            max_packets_per_sec: transport.max_packets_per_sec_per_peer,
+            strict_unknown_packets: false,
+            rate_limit_burst: 100,
+            rate_limit_disconnect_strikes: 20,
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn load(path: Option<&Path>, bind: Option<SocketAddr>) -> Result<Self, ConfigError> {
+        let mut config = match path {
+            Some(path) => {
+                let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: path.into(),
+                    source,
+                })?;
+                toml::from_str(&text).map_err(|source| ConfigError::Parse {
+                    path: path.into(),
+                    source,
+                })?
+            }
+            None => Self::default(),
+        };
+        if let Some(addr) = bind {
+            config.bind_addr = addr;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_max_players(self.max_players)?;
+        if !(1..=120).contains(&self.tick_rate_hz) {
+            return Err(ConfigError::Invalid("tick_rate_hz must be in 1..=120"));
+        }
+        if self.max_packets_per_sec == 0 {
+            return Err(ConfigError::Invalid("max_packets_per_sec must be positive"));
+        }
+        if self.rate_limit_burst == 0 || self.rate_limit_disconnect_strikes == 0 {
+            return Err(ConfigError::Invalid(
+                "rate_limit_burst and rate_limit_disconnect_strikes must be positive",
+            ));
+        }
+        if self.world_name.trim().is_empty() {
+            return Err(ConfigError::Invalid("world_name must not be empty"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_max_players(max_players: usize) -> Result<(), ConfigError> {
+    if !(1..=1024).contains(&max_players) {
+        return Err(ConfigError::Invalid("max_players must be in 1..=1024"));
+    }
+    Ok(())
+}

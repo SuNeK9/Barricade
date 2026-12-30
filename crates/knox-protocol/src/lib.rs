@@ -1,14 +1,20 @@
 //! Build 42.23 protocol boundary.
 
 use knox_core::BuildVersion;
-use thiserror::Error;
+
+mod codec;
+mod error;
+mod frame;
+mod registry;
+
+pub use codec::{PacketReader, PacketWriter};
+pub use error::{PacketLimits, ProtocolError};
+pub use frame::{GamePacketFrame, PZ_USER_PACKET_ID, PacketId};
+pub use registry::{
+    AuthPolicy, DirectionPolicy, IncomingPacketPolicy, PacketDescriptor, PacketRegistry,
+};
 
 pub const TARGET_BUILD: BuildVersion = BuildVersion::PZ_42_23;
 
-#[derive(Debug, Error)]
-pub enum ProtocolError {
-    #[error("unsupported build: {0}")]
-    UnsupportedBuild(BuildVersion),
-    #[error("truncated packet: {0}")]
-    Truncated(#[from] bytes::TryGetError),
-}
+#[cfg(test)]
+mod tests;
