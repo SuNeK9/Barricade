@@ -192,9 +192,11 @@ dependencies = [
 name = "knox-proxy"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "knox-core",
  "knox-raknet",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

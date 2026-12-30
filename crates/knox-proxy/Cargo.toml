@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 knox-core.workspace = true
 knox-raknet.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 clap.workspace = true
 tracing.workspace = true

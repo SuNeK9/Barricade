@@ -1,4 +1,11 @@
-//! Transport contracts shared by the server and proxy.
+//! Clean-room RakNet 4.x UDP transport, passive decoder, and shared server contracts.
+
+pub mod ack;
+pub mod datagram;
+pub mod passive;
+pub mod server;
+pub mod split;
+pub mod wire;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -7,8 +14,36 @@ use std::time::Duration;
 use bytes::Bytes;
 use knox_core::{ChannelId, PeerId, Reliability};
 use thiserror::Error;
-// TZ-02 supplies the async transport and its diagnostics.
-use {tokio as _, tracing as _};
+
+pub use ack::{
+    AckRange, MAX_ACK_EXPANDED_SEQUENCES, MAX_ACK_RECORDS, coalesce_sequences, decode_ack_ranges,
+    encode_ack, encode_ack_ranges, encode_nack,
+};
+pub use datagram::{
+    DATAGRAM_FLAG_ACK, DATAGRAM_FLAG_DATA_DEFAULT, DATAGRAM_FLAG_NACK, DATAGRAM_FLAG_VALID,
+    DataDatagram, DatagramHeaderKind, EncapsulatedFrame, FRAME_FLAG_SPLIT, SplitHeader, U24,
+    WireReliability, classify_datagram_header, seq_diff, seq_lt,
+};
+pub use passive::{
+    DecodedDatagram, DecodedFrame, DecodedMessage, PassiveDecoderStats, PassiveRakNetDecoder,
+};
+pub use server::{RakNetHandle, RakNetServer};
+pub use split::{
+    DEFAULT_MAX_INFLIGHT_SPLITS, DEFAULT_SPLIT_TIMEOUT, MAX_SPLIT_FRAGMENTS, SplitReassembler,
+    SplitStats,
+};
+pub use wire::{
+    ConnectedControlPacket, DEFAULT_INTERNAL_ADDRESS_COUNT, DEFAULT_PROTOCOL_VERSION,
+    ID_CONNECTED_PING, ID_CONNECTED_PONG, ID_CONNECTION_REQUEST, ID_CONNECTION_REQUEST_ACCEPTED,
+    ID_DETECT_LOST_CONNECTIONS, ID_DISCONNECTION_NOTIFICATION, ID_INCOMPATIBLE_PROTOCOL_VERSION,
+    ID_NEW_INCOMING_CONNECTION, ID_NO_FREE_INCOMING_CONNECTIONS, ID_OPEN_CONNECTION_REPLY_1,
+    ID_OPEN_CONNECTION_REPLY_2, ID_OPEN_CONNECTION_REQUEST_1, ID_OPEN_CONNECTION_REQUEST_2,
+    ID_UNCONNECTED_PING, ID_UNCONNECTED_PING_OPEN, ID_UNCONNECTED_PONG, ID_USER_PACKET_ENUM,
+    IncompatibleProtocolVersion, MAX_MTU, MIN_MTU, OFFLINE_MAGIC, OfflinePacket,
+    OpenConnectionReply1, OpenConnectionReply2, OpenConnectionRequest1, OpenConnectionRequest2,
+    UnconnectedPing, UnconnectedPong, decode_system_address, default_internal_addresses,
+    encode_system_address,
+};
 
 #[derive(Debug, Clone)]
 pub struct RakNetConfig {
