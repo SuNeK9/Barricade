@@ -1208,7 +1208,7 @@ fn format_raw_udp(out: &mut String, report: &InspectionReport, options: &Inspect
     }
 }
 
-fn format_offline(pkt: &OfflinePacket) -> String {
+pub(crate) fn format_offline(pkt: &OfflinePacket) -> String {
     match pkt {
         OfflinePacket::UnconnectedPing(p) => {
             format!(
@@ -1257,7 +1257,7 @@ fn format_offline(pkt: &OfflinePacket) -> String {
     }
 }
 
-fn format_control(ctrl: &ConnectedControlPacket) -> String {
+pub(crate) fn format_control(ctrl: &ConnectedControlPacket) -> String {
     match ctrl {
         ConnectedControlPacket::ConnectedPing { ping_time } => {
             format!("ConnectedPing time={ping_time}")
@@ -1382,7 +1382,7 @@ fn compute_redact_mask_vec(payload: &[u8], shown_len: usize, start_offset: usize
     mask
 }
 
-fn compute_preview_redact_mask(payload: &[u8], start_offset: usize) -> u32 {
+pub(crate) fn compute_preview_redact_mask(payload: &[u8], start_offset: usize) -> u32 {
     let mask = compute_redact_mask_vec(payload, REPORT_PREVIEW_BYTES, start_offset);
     let mut bits = 0u32;
     for (idx, &redacted) in mask.iter().enumerate() {
@@ -1393,7 +1393,12 @@ fn compute_preview_redact_mask(payload: &[u8], start_offset: usize) -> u32 {
     bits
 }
 
-fn format_hex_preview(sample: &[u8], full_len: usize, redact: bool, redact_mask: u32) -> String {
+pub(crate) fn format_hex_preview(
+    sample: &[u8],
+    full_len: usize,
+    redact: bool,
+    redact_mask: u32,
+) -> String {
     let mut out = String::with_capacity(sample.len().saturating_mul(3) + 4);
     for (idx, &b) in sample.iter().enumerate() {
         if idx > 0 {
@@ -1537,7 +1542,7 @@ fn format_delta(delta_us: u64) -> String {
     format!("[+{secs:02}.{rem_us:06}s]")
 }
 
-const fn dir_label(dir: PacketDirection) -> &'static str {
+pub(crate) const fn dir_label(dir: PacketDirection) -> &'static str {
     match dir {
         PacketDirection::ClientToServer => "C->S",
         PacketDirection::ServerToClient => "S->C",

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use knox_proxy::diff::{DEFAULT_DIFF_LIMIT, DiffOptions, diff_captures, format_diff_report};
 use knox_proxy::inspect::{
     DEFAULT_MAX_HEX_BYTES, DirectionFilter, InspectOptions, MAX_FULL_HEX_BYTES, format_report,
     inspect_capture, parse_event_index, parse_packet_id,
@@ -88,6 +89,22 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
         /// Mask printable ASCII runs of length >= 4 in hex/ASCII previews.
+        #[arg(long)]
+        redact: bool,
+    },
+    /// Compare a Reference `.knoxcap` (e.g. vanilla Java) against a Candidate `.knoxcap` (e.g. Rust).
+    Diff {
+        /// Path to the reference `.knoxcap` file.
+        reference: PathBuf,
+        /// Path to the candidate `.knoxcap` file.
+        candidate: PathBuf,
+        /// Filter comparison by traffic direction.
+        #[arg(long, value_enum, default_value_t = DirectionFilter::Both)]
+        direction: DirectionFilter,
+        /// Maximum number of chronological events compared when searching for first divergence.
+        #[arg(long, default_value_t = DEFAULT_DIFF_LIMIT)]
+        limit: usize,
+        /// Mask printable ASCII runs of length >= 4 in divergence previews.
         #[arg(long)]
         redact: bool,
     },
@@ -174,6 +191,24 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             };
             let report = inspect_capture(&capture_file, &options)?;
             let rendered = format_report(&report, &options);
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(rendered.as_bytes())?;
+            stdout.flush()?;
+        }
+        Command::Diff {
+            reference,
+            candidate,
+            direction,
+            limit,
+            redact,
+        } => {
+            let options = DiffOptions {
+                direction,
+                limit,
+                redact,
+            };
+            let report = diff_captures(&reference, &candidate, &options)?;
+            let rendered = format_diff_report(&report, &options);
             let mut stdout = io::stdout().lock();
             stdout.write_all(rendered.as_bytes())?;
             stdout.flush()?;

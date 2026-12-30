@@ -211,7 +211,25 @@ Chunked bootstrap blob transfer (`REQUEST_DATA_CHUNK_SIZE = 1024`, window ACK th
 
 - **`0x00c2` (`194`) `IsoRegionClientRequestFullUpdate`:**
   - `C->S` (`3` bytes): `86 00 c2` (empty body trigger).
-  - Server responds asynchronously with `0x00c1` (`193` `IsoRegionServerPacket`, `111..6443` bytes, starts with `timestamp: i64 BE`, payload len, packet type, inner len, `world_version: i32 BE (253)`).
+  - Server responds asynchronously with **`0x00c1` (`193`) `IsoRegionServerPacket`** (`122` packets, `111..6,443` bytes).
+
+#### `0x00c1` (`193`) `S->C` — `IsoRegionServerPacket` (`111..6,443` bytes, `122` packets)
+
+| Offset | Width | Type | Field | Observed Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 c1` | Envelope + `IsoRegionServerPacket` |
+| `3..11` | `8` | `i64 BE` | `timestamp` | Monotonic server timestamp (ms/ns) |
+| `11..15` | `4` | `i32 BE` | `outer_payload_len` | `total_packet_len - 15` (e.g. `164` for 1-chunk `175B` pkt, `6,432` for 42-chunk `6,443B` pkt) |
+| `15..19` | `4` | `i32 BE` | `chunk_count` | Number of serialized region chunks (`1`, `6`, `7`, or `42` observed) |
+| `19..` | var | records | `chunk_count` region records | Each record: `rec_len: i32 BE`, `world_version: i32 BE (253)`, `wx: i32 BE`, `wy: i32 BE`, `data_len: i32 BE`, `z_layer_count: i32 BE`, `grid_bytes_len: i32 BE`, followed by per-square region flag bytes (`0x10..0x13`) |
+
+#### `0x0090` (`144`) `C->S` & `S->C` — `GlobalObjects` (`1` `C->S`, `126` `S->C`)
+
+| Variant | Dir & Len | Offset | Type | Field |
+| --- | --- | ---: | --- | --- |
+| `subtype=0` (`ClientCommand`) | `C->S` (`67B`) | `0..3` / `3` / `4` / `5..` | `hdr` / `u8(0)` / `u8(2)` / var | `system: StringUTF ("farming")`, `command: StringUTF ("destroy")`, `has_args: u8 (1)`, `args: KahluaTable` (`x`, `y`, `z`) |
+| `subtype=1` (`ServerCommand`) | `S->C` (`56B`) | `0..3` / `3` / `4..` | `hdr` / `u8(1)` / var | `system: StringUTF ("farming")`, `command: StringUTF ("hoursElapsed")`, `has_args: u8 (1)`, `args: KahluaTable` |
+| `subtype=3` (`UpdateObject`) | `S->C` (`26..144B`, `125` pkts) | `0..3` / `3` / `4..` | `hdr` / `u8(3)` / var | `system: StringUTF ("feedingTrough")`, `x: i32 BE`, `y: i32 BE`, `z: u8`, `mod_data: KahluaTable` (`linkedX`, `linkedY`, `feedAmount`, `maxFeed`, `maxWater`, `water`) |
 - **`0x0126` (`294`) `RadioServerData`:**
   - `C->S` (`3` bytes): `86 01 26` (empty body trigger).
   - `S->C` (`439` bytes):
@@ -230,7 +248,9 @@ Chunked bootstrap blob transfer (`REQUEST_DATA_CHUNK_SIZE = 1024`, window ACK th
 | --- | ---: | --- | --- |
 | `0..3` | `3` | hdr | `86 00 29` |
 | `3..7` | `4` | `i32 BE` | `count` (observed `9..40` chunks per batch; `7 + count * 20` bytes total) |
-| `7..` | `20 * count` | entries | Repeated `{ req_id: i32 BE, wx: i32 BE, wy: i32 BE, client_crc: i64 BE (0 if uncached) }` |
+| `7..` | `20 * count` | entries | Repeated `{ req_id: i32 BE, wx: i32 BE, wy: i32 BE, client_crc: i64 BE }` |
+
+`client_crc` is `0` when the chunk is not cached locally on the client, or the unsigned IEEE 802.3 CRC-32 (`java.util.zip.CRC32`) zero-extended to `i64 BE` matching bytes `9..17` of the chunk's `IsoChunk` payload (`CRC32(raw_iso_chunk[17..])`). Verified across **830/830** streamed chunks in the reference capture.
 
 #### `0x0028` (`40`) `S->C` — `SentChunk` (`36..1027` bytes, `1,177` packets)
 
@@ -240,10 +260,57 @@ Chunked bootstrap blob transfer (`REQUEST_DATA_CHUNK_SIZE = 1024`, window ACK th
 | `3..7` | `4` | `i32 BE` | `req_id` (matches `0x0029` entry) |
 | `7..11` | `4` | `i32 BE` | `total_parts` (`>= 1`) |
 | `11..15` | `4` | `i32 BE` | `part_index` (`0..total_parts`) |
-| `15..19` | `4` | `i32 BE` | `total_bytes` (full compressed zlib payload size) |
+| `15..19` | `4` | `i32 BE` | `total_bytes` (full compressed RFC 1950 zlib payload size) |
 | `19..23` | `4` | `i32 BE` | `part_offset` (byte offset, steps by `1000`) |
 | `23..27` | `4` | `i32 BE` | `part_len` (`1..=1000`) |
-| `27..27+part_len` | `part_len` | bytes | Zlib stream slice (`78 9c ...` at `part_index == 0`); decompresses to WorldVersion `253` chunk record |
+| `27..27+part_len` | `part_len` | bytes | RFC 1950 zlib stream slice (`78 9c ...` from vanilla `Deflater`, or `78 01 ...` stored blocks accepted identically by `Inflater`); decompresses bit-for-bit to a `WorldVersion 253` `IsoChunk` record (`599/830` unchanged chunks match `Saves/.../map/<x>/<y>.bin` byte-for-byte) |
+
+#### Verified `WorldVersion 253` `IsoChunk` Binary Layout (`raw_iso_chunk` / `map/<x>/<y>.bin`)
+
+Verified across **830/830** decompressed `0x0028` wire chunks (`crc_and_len_ok = 830/830`, `world_version = 253`) and **1,344** saved `.bin` files:
+
+1. **Outer 17-Byte Frame (`0..17`):**
+   - `[0]` `flags: u8` (`0x00`)
+   - `[1..5]` `world_version: i32 BE` = **`253`** (`0x000000FD`)
+   - `[5..9]` `total_len: i32 BE` (full byte length of `raw_iso_chunk`, including bytes `0..17`)
+   - `[9..17]` `checksum: i64 BE` = `CRC32_IEEE(raw_iso_chunk[17..]) as u32 as i64`
+2. **19-Byte `IsoChunk` Header (`17..36` for standard `extra_count = 0` chunks):**
+   - `[17]` `chunk_flags: u8` (`0x00`)
+   - `[18]` `neighbor_blend_mask: u8` (4-bit N/S/W/E neighbor loaded bitmask; `0x0F` for interior chunks)
+   - `[19]` `blending_entry_count: u8` (`0x00` normally; when non-zero, followed by `count × 4B` `(i16, i16)` entries before the remaining header fields)
+   - `[20..24]` `[u8; 4]` (`01 1f 00 00` observed across `1,342/1,344` chunks)
+   - `[24..28]` `max_level: i32 BE` (`>= 0`, e.g. `0..3`)
+   - `[28..32]` `min_level: i32 BE` (`<= 0`, e.g. `0` or `-1` (`0xFFFFFFFF`) for procedural basements)
+   - `[32..36]` `floor_blood_splats_count: i32 BE` (`0` for clean chunks)
+3. **64 Square Columns (`x = 0..8` outer, `y = 0..8` inner — X-major, Y-minor):**
+   - `z_mask: u64 BE` — bit `(z + 32)` set for each populated level `z ∈ -32..=31` (e.g. `z=0` -> `0x0000_0001_0000_0000`, `z=-1,0,1` -> `0x0000_0003_8000_0000`).
+   - For each set bit in `z_mask` (ascending `z`):
+     - `erosion_flag: u8` (`0x00` = uninitialized / 0 extra bytes; `0x03` = 3 bytes erosion data; `0x05` = extended erosion record).
+     - `square_bitheader: u8`:
+       - `(bh & 0x0F) == 0x01` (`0x11`/`0x31`): `1` object (implicit count)
+       - `(bh & 0x0F) == 0x03` (`0x13`/`0x33`): `2` objects (implicit count)
+       - `(bh & 0x0F) == 0x05` (`0x15`/`0x35`): `3` objects (implicit count)
+       - `(bh & 0x0F) == 0x09` (`0x19`/`0x39`): `object_count: u16 BE` (`>= 4`) follows immediately
+     - Repeated `object_count` serialized objects:
+       - `object_flags: u8` (`0x00` regular `IsoObject`, `0x02` `specialObjects` such as `IsoDoor`)
+       - `serialize: u8` (`0x01`)
+       - `class_id: u8` (`0x00` = `IsoObject`, `0x11` = `IsoDoor`, `0x1c` = `IsoTree`)
+       - `sprite_id: i32 BE` (numeric `IsoSprite.ID` = `(tileset_base << 10) | tile_idx`)
+       - `object_bitheader: u8` (`0x00` = static object with zero optional fields; `0x01`/`0x03` = `attachedAnimSprite`; `0x20` = `ItemContainer`; `0x40` = `GameEntity` component)
+     - `square_trailer: u8` (`0x00` when no `staticMovingObjects`/overlays/modData).
+4. **28-Byte `IsoChunk` Trailer (standard `extra_count = 0`):**
+   - `erosion_init: u8 (0x01)`, `eTickStamp: i32 BE (0)`, `eHaveSpawned: i32 BE (0)`, `moisture: f32 BE`, `minerals: f32 BE`, `epoch: u8`, `soil: i32 BE (0)`, `sentinel: i32 BE (-1)`, `extra_count: u16 BE (0)`.
+
+**`WorldVersion 251 -> 253` Structural Deltas:**
+- `world_version` field bumped from `251` (`0x000000FB`, Build `42.22`) to `253` (`0x000000FD`, Build `42.23.0`).
+- Outer 17-byte header (`flags: u8`, `world_version: i32 BE`, `total_len: i32 BE`, `crc32: i64 BE`) and RFC 1950 zlib wire wrapping are unchanged.
+- `IsoObject` `BitHeader` bit `0x40` carries Build 42 `GameEntity`/`EntityScript` component blocks (e.g. `"ES_GravelFloor"`, `"ES_Wood_Crate_Lvl2"`) on craftable/interactive objects; plain static map tiles (`BitHeader = 0x00`) retain the compact 8-byte `IsoObject` record.
+- `IsoChunk` uses 64-bit per-column Z-masks (`bit = z + 32`) supporting negative basement levels (`min_level = -1`, `0x8000_0000` in low `u32`).
+
+#### Build `42.23.0` `.lotheader` (`LOTH`) & `.lotpack` (`LOTP`) Map Cell Layout
+
+- **`<cx>_<cy>.lotheader` (`LOTH`, Little-Endian):** `magic ("LOTH")`, `version: i32 (1)`, `tile_count: i32`, `tile_count` `\n`-terminated UTF-8 tile names, `width: i32 (8)`, `height: i32 (8)`, `min_level: i32`, `max_level: i32`, `room_count: i32`, per-room `(name_line, layer: i32, rect_count + rects[x,y,w,h], meta_count + metas[type,x,y])`, `building_count: i32`, per-building `(room_id_count + room_ids[i32])`, and trailing `1,024`-byte (`32×32`) per-chunk zombie intensity grid.
+- **`world_<cx>_<cy>.lotpack` (`LOTP`, Little-Endian):** `magic ("LOTP")`, `version: i32 (1)`, `chunk_count: i32 (1024)`, `1,024 × u64 LE` monotonically non-decreasing byte offsets (indexed X-major `local_cx * 32 + local_cy`), followed by RLE `i32 LE` square streams per chunk (`-1, skip` skips `skip` empty squares; `count > 1` reads `room_id: i32 LE` + `count - 1` tile table indices into `.lotheader`).
 
 #### `0x00d8` (`216`) `C->S` — `ChunkObjectStateRequest` (`11..683` bytes, `97` packets)
 
@@ -253,7 +320,7 @@ Chunked bootstrap blob transfer (`REQUEST_DATA_CHUNK_SIZE = 1024`, window ACK th
 | `3..7` | `4` | `i32 BE` | `i16_count` (`= 2 * chunk_count`; initial request `338` = `169` = `13×13` chunks) |
 | `7..` | `2 * i16_count` | pairs | Repeated `(wx: i16 BE, wy: i16 BE)` |
 
-Server replies per requested chunk with **`0x00d7` (`215`) `ChunkObjectStateResponse`** (`20..337` bytes: `wx: i16 BE`, `wy: i16 BE`, followed by serialized chunk square/object state updates).
+Server replies per requested chunk with **`0x00d7` (`215`) `ChunkObjectStateResponse`** (`20..337` bytes, `173` packets): `[3..5]` `wx: i16 BE`, `[5..7]` `wy: i16 BE`, followed by per-square `(square_idx: u16 BE, object_index: u16 BE, state_payload...)` entries terminated by `0xFFFF` (`-1i16`).
 
 ### `0x0005` (`5`) — `CreatePlayer` (Character Creation & Spawn Record)
 
@@ -326,6 +393,37 @@ Server replies per requested chunk with **`0x00d7` (`215`) `ChunkObjectStateResp
   - `S->C` (`21` bytes for 1 player): `[3..7]` `player_count: i32 BE (1)`, followed per player by `username: StringUTF`, `display_name: StringUTF`, `ping_ms: i16 BE (0)`.
 - **Chat & World Init Sequence Immediately Following `0x0006`:**
   - `0x0027` (`39` `ServerMap`), `0x010d` (`269` `InitPlayerChat`, 64B), `0x010e` (`270` `PlayerJoinChat` ×5, 56..60B), `0x0113` (`275` `AddChatTab` ×5, 5B), `0x0115` (`277` `PlayerConnectedToChat`, 3B), `0x00bc` (`188` `Weather`, 51B), `0x0007` (`7` `ConnectedPlayer`, 417B), `0x0130` (`304` Role Sync, 57B), `0x00bf` (`191` `ClimateManagerPacket`, 152B), `0x00c0` (`192` `SyncPuddles`, 15B), `0x006e` (`110` `MetaData`, 19B), `0x00bb` (`187` `ScoreboardUpdate`, 21B).
+
+#### `0x0027` (`39`) `S->C` — `ServerMap` (`26` bytes, `15` packets)
+
+| Offset | Width | Type | Field | Observed Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 27` | Envelope + `ServerMap` |
+| `3` | `1` | `u8` | `player_slot` | `0x00` |
+| `4..8` | `4` | `i32 BE` | `center_x` | World tile X of player chunk-grid center (e.g. `10695`) |
+| `8..12` | `4` | `i32 BE` | `center_y` | World tile Y of player chunk-grid center (e.g. `9383`) |
+| `12` | `1` | `u8` | `chunk_grid_width` | `13` (`0x0d`, matching `0x0006`) |
+| `13..26` | `13` | `[u8; 13]` | `grid_row_status` | Per-row/cell readiness bytes updating from `0x00` to `0x01` as chunks load |
+
+#### `0x006e` (`110`) `S->C` — `MetaData` (`19` bytes, `1` packet)
+
+| Offset | Width | Type | Field | Observed Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 6e` | Envelope + `MetaData` |
+| `3..19` | `16` | `[i32 BE; 4]` | `collection_counts` | `0, 0, 0, 0` (four `i32` section counts on fresh world) |
+
+#### `0x00bf` (`191`) `S->C` — `ClimateManagerPacket` (`152` bytes, `8` packets, subtype `0`)
+
+| Offset | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `0..3` | `3` | hdr | `86 00 bf` |
+| `3` | `1` | `u8` | `subtype` (`0x00` = climate variable snapshot) |
+| `4..56` | `52` | `[f32 BE; 13]` | Desaturation, global light intensity, night strength, precipitation intensity, temperature, fog intensity, wind intensity, wind angle intensity, cloud intensity, ambient, view distance, daylight strength, humidity |
+| `56..120` | `64` | `[f32 BE; 16]` | Global light color (interior RGBA + exterior RGBA) and fog color (interior RGBA + exterior RGBA) |
+| `120` | `1` | `u8` | `precipitation_is_snow` (`0`/`1`) |
+| `121..145` | `24` | `[f32 BE; 6]` | Air mass, daily air mass, air mass temperature, current snow fraction, snow strength, wind power |
+| `145..151` | `6` | `u8, f32 BE, u8` | `daily_fog`, `daily_fog_strength`, `winter_sprites_enabled` |
+| `151` | `1` | `u8` | `weather_period_active` (`0x00` ends the `152`-byte packet) |
 
 ---
 
@@ -468,11 +566,20 @@ Observed `ISOpenCloseDoor` (`66B`) argument table entries:
 | `next..+4` | `4` | `i32 BE` | `serialized_item_len` |
 | `next..` | `len` | bytes | Serialized `InventoryItem` blob (registry short ID, `0xff` marker, `item_id: i32 BE`, item class fields) |
 
+#### `0x0086` (`134`) `C->S` — `RequestItemsForContainer` (`17` or `19` bytes, `5` packets)
+
+| Offset | Width | Type | Field | Observed Values |
+| --- | ---: | --- | --- | --- |
+| `0..3` | `3` | hdr | `86 00 86` | Envelope + `RequestItemsForContainer` |
+| `3..5` | `2` | `i16 BE` | `player_online_id` | `0` |
+| `5..` | `12` or `14` | `ContainerID` | `target_container` | `0x04` (`ObjectContainer`, `14B` -> `19B` total, e.g. `04 000029c8 000024d2 00 0002 0001`) or `0x01` (`Floor/IsoObject`, `12B` -> `17B` total) |
+
+Server responds with one or more `0x007d` (`AddInventoryItemToContainer`) packets populating the requested container.
+
 #### Related Inventory, Equip & Visual Sync Packets Verified in Capture
 
 | ID (hex/dec) | Name | Dir & Len | Observed Layout / Purpose |
 | --- | --- | --- | --- |
-| `0x0086` (`134`) | `RequestItemsForContainer` | `C->S` (`17` or `19B`) | `player_id: i16 BE` + `ContainerID` (`0x04` = `14B` -> `19B`; `0x01` = `12B` -> `17B`). Triggers server `0x007d` container fill. |
 | `0x0079` (`121`) | `GeneralAction` | `C->S` (`7B`) | `transaction_id: u8`, `state: u8 (0)`, `player_slot: i16 BE (0)` (cancel/finish general action). |
 | `0x0013` (`19`) | `Equip` | `C->S` (`13B`), `S->C` (`56B`) | `C->S`: `player_id: i16 BE`, `primary_item_id: i32 BE` (`-1` if none), `secondary_item_id: i32 BE` (`-1` if none). `S->C`: `player_id: i16 BE`, `has_item: u8`, serialized equipped item. |
 | `0x0011` (`17`) | `SyncClothing` | `C->S` & `S->C` (`505B`) | `player_id: i16 BE`, `worn_count: u8 (8)`, repeated `(item_id: i32 BE, full_type: StringUTF, location: StringUTF, tex_idx: [i32 BE; 2], tint_rgba: [f32 BE; 4])`. Triggered after `ISWearClothing` (`0x007a`). |

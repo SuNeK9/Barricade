@@ -1,6 +1,6 @@
 //! Async UDP RakNet 4.x server transport with bounded per-peer reliability and DoS protection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,14 +28,17 @@ use crate::wire::{
 use crate::{DisconnectReason, OutboundPacket, PeerEvent, RakNetConfig, RakNetError};
 
 const CHANNEL_COUNT: usize = 32;
-const COMMAND_CHANNEL_CAPACITY: usize = 1024;
-const EVENT_CHANNEL_CAPACITY: usize = 1024;
+const COMMAND_CHANNEL_CAPACITY: usize = 4096;
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
 const BASE_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(2);
 const NACK_RETRY_COOLDOWN: Duration = Duration::from_millis(20);
 const MAX_RETRIES: u8 = 12;
-const MAX_TX_WINDOW: usize = 512;
+const MAX_TX_WINDOW: usize = 2048;
+const MAX_PENDING_TX_PACKETS: usize = 2048;
+const MAX_PENDING_TX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RTO_RETRANSMITS_PER_TICK: usize = 64;
 const MAX_RELIABLE_RX_WINDOW: usize = 4096;
 const MAX_REORDER_PER_CHANNEL: usize = 256;
 const MAX_REORDER_WINDOW: i32 = 256;
@@ -100,6 +103,7 @@ impl RakNetServer {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
 
         let server_guid = if self.config.server_guid == 0 {
             derive_server_guid(self.local_addr)
@@ -117,20 +121,33 @@ impl RakNetServer {
             peers: HashMap::new(),
             addr_to_peer: HashMap::new(),
             rate_limiter: RateLimiter::new(256),
+            ack_rate_limiter: RateLimiter::new(256),
             cmd_rx,
             event_tx,
             shutdown_rx,
         };
 
-        tokio::spawn(runtime.run());
+        tokio::spawn(async move {
+            let _done_guard = ShutdownDoneGuard(done_tx);
+            runtime.run().await;
+        });
 
         (
             RakNetHandle {
                 cmd_tx,
                 shutdown_tx,
+                done_rx,
             },
             event_rx,
         )
+    }
+}
+
+struct ShutdownDoneGuard(watch::Sender<bool>);
+
+impl Drop for ShutdownDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
     }
 }
 
@@ -139,6 +156,7 @@ impl RakNetServer {
 pub struct RakNetHandle {
     cmd_tx: mpsc::Sender<ServerCommand>,
     shutdown_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl RakNetHandle {
@@ -180,6 +198,22 @@ impl RakNetHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
+
+    /// Signals the transport task to stop after draining queued outbound disconnects/packets, and
+    /// waits up to `timeout` for the socket task to exit and release its bound UDP port.
+    ///
+    /// Returns `true` if the transport task exited cleanly within `timeout`, or `false` on timeout.
+    pub async fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.shutdown();
+        let mut done_rx = self.done_rx.clone();
+        if *done_rx.borrow() {
+            return true;
+        }
+        matches!(
+            tokio::time::timeout(timeout, done_rx.wait_for(|&done| done)).await,
+            Ok(Ok(_) | Err(_))
+        )
+    }
 }
 
 enum ServerCommand {
@@ -206,6 +240,13 @@ struct InFlightDatagram {
     sent_at: Instant,
     last_nack_retry: Option<Instant>,
     retries: u8,
+}
+
+#[derive(Debug)]
+struct PendingOutbound {
+    reliability: WireReliability,
+    channel: ChannelId,
+    payload: Bytes,
 }
 
 #[derive(Debug)]
@@ -244,6 +285,8 @@ struct PeerSession {
     next_tx_seq_index: [U24; CHANNEL_COUNT],
     next_tx_split_id: u16,
     in_flight: HashMap<U24, InFlightDatagram>,
+    pending_tx: VecDeque<PendingOutbound>,
+    pending_tx_bytes: usize,
 }
 
 impl PeerSession {
@@ -278,6 +321,8 @@ impl PeerSession {
             next_tx_seq_index: [U24::ZERO; CHANNEL_COUNT],
             next_tx_split_id: 0,
             in_flight: HashMap::new(),
+            pending_tx: VecDeque::new(),
+            pending_tx_bytes: 0,
         }
     }
 
@@ -381,21 +426,11 @@ impl PeerSession {
         vec![(reliability, channel, payload)]
     }
 
-    fn build_outbound_datagrams(
-        &mut self,
+    fn estimate_outbound_plan(
+        &self,
         reliability: WireReliability,
-        channel: ChannelId,
-        payload: Bytes,
-        max_split_packet_bytes: usize,
-        now: Instant,
-    ) -> Result<Vec<Bytes>, RakNetError> {
-        if !channel.is_valid() || payload.is_empty() {
-            return Err(RakNetError::MalformedPacket);
-        }
-        if payload.len() > max_split_packet_bytes {
-            return Err(RakNetError::PacketTooLarge);
-        }
-
+        payload_len: usize,
+    ) -> Result<(WireReliability, usize, usize, bool), RakNetError> {
         let mtu = usize::from(self.mtu.max(MIN_MTU));
         let max_single = mtu.saturating_sub(
             IP_UDP_HEADER_RESERVE + DATAGRAM_HEADER_BYTES + MAX_NON_SPLIT_FRAME_HEADER_BYTES,
@@ -405,7 +440,7 @@ impl PeerSession {
             return Err(RakNetError::PacketTooLarge);
         }
 
-        let needs_split = payload.len() > max_single;
+        let needs_split = payload_len > max_single;
         let effective_reliability = if needs_split {
             match reliability {
                 WireReliability::Unreliable | WireReliability::UnreliableWithAckReceipt => {
@@ -420,9 +455,8 @@ impl PeerSession {
             reliability
         };
 
-        let ch_idx = usize::from(channel.0);
         let chunk_count = if needs_split {
-            payload.len().div_ceil(max_split_chunk)
+            payload_len.div_ceil(max_split_chunk)
         } else {
             1
         };
@@ -430,7 +464,126 @@ impl PeerSession {
         if chunk_count > MAX_SPLIT_FRAGMENTS as usize {
             return Err(RakNetError::PacketTooLarge);
         }
-        if effective_reliability.is_reliable()
+
+        Ok((
+            effective_reliability,
+            chunk_count,
+            max_split_chunk,
+            needs_split,
+        ))
+    }
+
+    fn enqueue_or_build_outbound(
+        &mut self,
+        reliability: WireReliability,
+        channel: ChannelId,
+        payload: Bytes,
+        max_split_packet_bytes: usize,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, RakNetError> {
+        if !channel.is_valid() || payload.is_empty() {
+            return Err(RakNetError::MalformedPacket);
+        }
+        if payload.len() > max_split_packet_bytes {
+            return Err(RakNetError::PacketTooLarge);
+        }
+
+        let (effective_reliability, chunk_count, _, _) =
+            self.estimate_outbound_plan(reliability, payload.len())?;
+
+        let fits_window = !effective_reliability.is_reliable()
+            || self.in_flight.len().saturating_add(chunk_count) <= MAX_TX_WINDOW;
+
+        if self.pending_tx.is_empty() && fits_window {
+            return self.build_outbound_datagrams(
+                reliability,
+                channel,
+                payload,
+                max_split_packet_bytes,
+                now,
+                false,
+            );
+        }
+
+        let next_bytes = self.pending_tx_bytes.saturating_add(payload.len());
+        if self.pending_tx.len() >= MAX_PENDING_TX_PACKETS || next_bytes > MAX_PENDING_TX_BYTES {
+            return Err(RakNetError::RateLimited);
+        }
+        self.pending_tx_bytes = next_bytes;
+        self.pending_tx.push_back(PendingOutbound {
+            reliability,
+            channel,
+            payload,
+        });
+        Ok(Vec::new())
+    }
+
+    fn drain_pending_tx(
+        &mut self,
+        max_split_packet_bytes: usize,
+        now: Instant,
+        bypass_window: bool,
+    ) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        while let Some(front) = self.pending_tx.front() {
+            let Ok((effective_rel, chunk_count, _, _)) =
+                self.estimate_outbound_plan(front.reliability, front.payload.len())
+            else {
+                if let Some(dropped) = self.pending_tx.pop_front() {
+                    self.pending_tx_bytes =
+                        self.pending_tx_bytes.saturating_sub(dropped.payload.len());
+                }
+                continue;
+            };
+
+            if !bypass_window
+                && effective_rel.is_reliable()
+                && self.in_flight.len().saturating_add(chunk_count) > MAX_TX_WINDOW
+                && !self.in_flight.is_empty()
+            {
+                break;
+            }
+
+            let Some(item) = self.pending_tx.pop_front() else {
+                break;
+            };
+            self.pending_tx_bytes = self.pending_tx_bytes.saturating_sub(item.payload.len());
+            if let Ok(dgs) = self.build_outbound_datagrams(
+                item.reliability,
+                item.channel,
+                item.payload,
+                max_split_packet_bytes,
+                now,
+                bypass_window || self.in_flight.is_empty(),
+            ) {
+                out.extend(dgs);
+            }
+        }
+        out
+    }
+
+    fn build_outbound_datagrams(
+        &mut self,
+        reliability: WireReliability,
+        channel: ChannelId,
+        payload: Bytes,
+        max_split_packet_bytes: usize,
+        now: Instant,
+        bypass_window: bool,
+    ) -> Result<Vec<Bytes>, RakNetError> {
+        if !channel.is_valid() || payload.is_empty() {
+            return Err(RakNetError::MalformedPacket);
+        }
+        if payload.len() > max_split_packet_bytes {
+            return Err(RakNetError::PacketTooLarge);
+        }
+
+        let (effective_reliability, chunk_count, max_split_chunk, needs_split) =
+            self.estimate_outbound_plan(reliability, payload.len())?;
+
+        let ch_idx = usize::from(channel.0);
+        if !bypass_window
+            && effective_reliability.is_reliable()
             && self.in_flight.len().saturating_add(chunk_count) > MAX_TX_WINDOW
         {
             return Err(RakNetError::RateLimited);
@@ -537,8 +690,18 @@ impl PeerSession {
     }
 
     fn apply_ack(&mut self, ranges: &[AckRange]) {
-        self.in_flight
-            .retain(|seq, _| !ranges.iter().any(|r| r.contains(*seq)));
+        for range in ranges {
+            let span = range.end.seq_diff(range.start);
+            if (0..=4096).contains(&span) {
+                let mut cur = range.start;
+                for _ in 0..=span {
+                    self.in_flight.remove(&cur);
+                    cur = cur.next();
+                }
+            } else {
+                self.in_flight.retain(|seq, _| !range.contains(*seq));
+            }
+        }
     }
 
     fn collect_nack_retransmits(&mut self, ranges: &[AckRange], now: Instant) -> Vec<Bytes> {
@@ -565,6 +728,9 @@ impl PeerSession {
     fn collect_rto_retransmits(&mut self, now: Instant) -> Vec<Bytes> {
         let mut to_send = Vec::new();
         for entry in self.in_flight.values_mut() {
+            if to_send.len() >= MAX_RTO_RETRANSMITS_PER_TICK {
+                break;
+            }
             if entry.retries >= MAX_RETRIES {
                 continue;
             }
@@ -703,6 +869,7 @@ struct ServerRuntime {
     peers: HashMap<PeerId, PeerSession>,
     addr_to_peer: HashMap<SocketAddr, PeerId>,
     rate_limiter: RateLimiter,
+    ack_rate_limiter: RateLimiter,
     cmd_rx: mpsc::Receiver<ServerCommand>,
     event_tx: mpsc::Sender<PeerEvent>,
     shutdown_rx: watch::Receiver<bool>,
@@ -710,7 +877,9 @@ struct ServerRuntime {
 
 impl ServerRuntime {
     async fn run(mut self) {
-        self.rate_limiter = RateLimiter::new(self.config.max_connections.saturating_mul(8));
+        let rate_cap = self.config.max_connections.saturating_mul(8);
+        self.rate_limiter = RateLimiter::new(rate_cap);
+        self.ack_rate_limiter = RateLimiter::new(rate_cap);
         let mut recv_buf = vec![0u8; UDP_RECV_BUFFER_BYTES];
         let mut tick = tokio::time::interval(TICK_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -750,6 +919,25 @@ impl ServerRuntime {
                 }
             }
         }
+
+        // Drain already-queued outbound commands (including Disconnect / DisconnectionNotification)
+        // and flush pending ACKs / paced outbound frames before closing the UDP socket.
+        let now = Instant::now();
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.handle_command(cmd, now).await;
+        }
+        let mut flush_outbound: Vec<(SocketAddr, Bytes)> = Vec::new();
+        for peer in self.peers.values_mut() {
+            for ack in peer.take_ack_datagrams() {
+                flush_outbound.push((peer.addr, ack));
+            }
+            for dg in peer.drain_pending_tx(self.config.max_split_packet_bytes, now, true) {
+                flush_outbound.push((peer.addr, dg));
+            }
+        }
+        for (addr, wire) in flush_outbound {
+            self.send_raw(addr, &wire).await;
+        }
     }
 
     async fn handle_command(&mut self, cmd: ServerCommand, now: Instant) {
@@ -781,7 +969,7 @@ impl ServerRuntime {
             return Err(RakNetError::UnknownPeer(packet.peer));
         }
         let addr = peer.addr;
-        let datagrams = peer.build_outbound_datagrams(
+        let datagrams = peer.enqueue_or_build_outbound(
             WireReliability::from_core(packet.reliability),
             packet.channel,
             packet.payload,
@@ -819,6 +1007,7 @@ impl ServerRuntime {
                 encoded_ctrl,
                 self.config.max_split_packet_bytes,
                 now,
+                true,
             )
         {
             for dg in datagrams {
@@ -837,14 +1026,36 @@ impl ServerRuntime {
     }
 
     async fn handle_datagram(&mut self, src: SocketAddr, data: &[u8], now: Instant) {
-        if data.is_empty() {
+        let Some(&header) = data.first() else {
             return;
-        }
+        };
 
-        match self
-            .rate_limiter
-            .check(src, self.config.max_packets_per_sec_per_peer, now)
-        {
+        let header_kind = classify_datagram_header(header);
+        let is_expected_ack = matches!(header_kind, DatagramHeaderKind::Ack(_))
+            && self.addr_to_peer.get(&src).is_some_and(|id| {
+                self.peers
+                    .get(id)
+                    .is_some_and(|p| !p.in_flight.is_empty() || !p.pending_tx.is_empty())
+            });
+
+        let decision = if is_expected_ack {
+            // Allow connected peers to ACK large outbound chunk bursts without hitting the
+            // regular inbound packet rate limit, while still enforcing a strict upper bound.
+            let ack_cap = if self.config.max_packets_per_sec_per_peer == 0 {
+                0
+            } else {
+                self.config
+                    .max_packets_per_sec_per_peer
+                    .saturating_mul(16)
+                    .max(MAX_TX_WINDOW as u32 * 2)
+            };
+            self.ack_rate_limiter.check(src, ack_cap, now)
+        } else {
+            self.rate_limiter
+                .check(src, self.config.max_packets_per_sec_per_peer, now)
+        };
+
+        match decision {
             RateDecision::Allow => {}
             RateDecision::Drop => {
                 trace!(%src, "rate-limited UDP datagram dropped");
@@ -861,13 +1072,9 @@ impl ServerRuntime {
             }
         }
 
-        let Some(&header) = data.first() else {
-            return;
-        };
-
-        match classify_datagram_header(header) {
+        match header_kind {
             DatagramHeaderKind::Offline(_) => self.handle_offline(src, data, now).await,
-            DatagramHeaderKind::Ack(_) => self.handle_ack(src, data, now),
+            DatagramHeaderKind::Ack(_) => self.handle_ack(src, data, now).await,
             DatagramHeaderKind::Nack(_) => self.handle_nack(src, data, now).await,
             DatagramHeaderKind::Data(_) => self.handle_data(src, data, now).await,
             DatagramHeaderKind::Unknown(_) => {
@@ -978,7 +1185,7 @@ impl ServerRuntime {
         }
     }
 
-    fn handle_ack(&mut self, src: SocketAddr, data: &[u8], now: Instant) {
+    async fn handle_ack(&mut self, src: SocketAddr, data: &[u8], now: Instant) {
         let Some(&peer_id) = self.addr_to_peer.get(&src) else {
             return;
         };
@@ -988,9 +1195,15 @@ impl ServerRuntime {
         let Ok((ranges, _)) = decode_ack_ranges(body) else {
             return;
         };
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
+        let unblocked = if let Some(peer) = self.peers.get_mut(&peer_id) {
             peer.last_seen = now;
             peer.apply_ack(&ranges);
+            peer.drain_pending_tx(self.config.max_split_packet_bytes, now, false)
+        } else {
+            Vec::new()
+        };
+        for dg in unblocked {
+            self.send_raw(src, &dg).await;
         }
     }
 
@@ -1147,6 +1360,7 @@ impl ServerRuntime {
                             encoded,
                             self.config.max_split_packet_bytes,
                             now,
+                            true,
                         )
                     {
                         to_send = dgs;
@@ -1198,6 +1412,7 @@ impl ServerRuntime {
                         encoded,
                         self.config.max_split_packet_bytes,
                         now,
+                        true,
                     )
                 {
                     to_send = dgs;
@@ -1216,6 +1431,7 @@ impl ServerRuntime {
 
     async fn handle_tick(&mut self, now: Instant) {
         self.rate_limiter.prune(now);
+        self.ack_rate_limiter.prune(now);
 
         let mut timed_out = Vec::new();
         let mut outbound: Vec<(SocketAddr, Bytes)> = Vec::new();
@@ -1236,6 +1452,9 @@ impl ServerRuntime {
             }
             for retry in peer.collect_rto_retransmits(now) {
                 outbound.push((peer.addr, retry));
+            }
+            for dg in peer.drain_pending_tx(self.config.max_split_packet_bytes, now, false) {
+                outbound.push((peer.addr, dg));
             }
         }
 

@@ -726,5 +726,185 @@ async fn b4223_33_byte_pong_mtu_1464_and_non_0x86_znet_payloads_loopback() {
     let recv_2d = client.recv_next_frame().await;
     assert_eq!(recv_2d.message, DecodedMessage::Application(znet_2d));
 
-    handle.shutdown();
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
+}
+
+fn make_chunk_burst_payload(client_tag: u8, chunk_seq: u16, total_len: usize) -> Bytes {
+    assert!(total_len >= 8);
+    let mut data = Vec::with_capacity(total_len);
+    data.push(ID_USER_PACKET_ENUM);
+    data.extend_from_slice(&0x0028u16.to_be_bytes());
+    data.push(client_tag);
+    data.extend_from_slice(&chunk_seq.to_be_bytes());
+    data.extend_from_slice(&(total_len as u16).to_be_bytes());
+    for i in 0..(total_len - 8) {
+        let byte = ((i
+            .wrapping_mul(37)
+            .wrapping_add(usize::from(chunk_seq) * 13)
+            .wrapping_add(usize::from(client_tag) * 7))
+            & 0xFF) as u8;
+        data.push(byte);
+    }
+    Bytes::from(data)
+}
+
+#[tokio::test]
+async fn two_clients_concurrent_169_chunk_burst_and_shutdown_and_wait() {
+    const CHUNKS_PER_CLIENT: usize = 169;
+
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x0422_3000_0000_0169,
+        max_connections: 4,
+        max_mtu: 1400,
+        max_packets_per_sec_per_peer: 300,
+        max_split_packet_bytes: 1024 * 1024,
+        idle_timeout: Duration::from_secs(10),
+    };
+    let server = RakNetServer::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let mut client1 = TestClient::new(addr, 0xC11E_0001).await;
+    let mut client2 = TestClient::new(addr, 0xC11E_0002).await;
+
+    let (_, _) = tokio::join!(client1.complete_handshake(), client2.complete_handshake());
+
+    let mut peer_by_guid = std::collections::HashMap::new();
+    for _ in 0..2 {
+        match timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for PeerEvent::Connected")
+            .unwrap()
+        {
+            PeerEvent::Connected {
+                peer, client_guid, ..
+            } => {
+                peer_by_guid.insert(client_guid, peer);
+            }
+            other => panic!("expected PeerEvent::Connected, got {other:?}"),
+        }
+    }
+    let peer1 = peer_by_guid[&0xC11E_0001];
+    let peer2 = peer_by_guid[&0xC11E_0002];
+
+    let expected_c1: Vec<Bytes> = (0..CHUNKS_PER_CLIENT)
+        .map(|idx| {
+            let len = if idx % 2 == 0 { 500 } else { 2500 };
+            make_chunk_burst_payload(1, idx as u16, len)
+        })
+        .collect();
+    let expected_c2: Vec<Bytes> = (0..CHUNKS_PER_CLIENT)
+        .map(|idx| {
+            let len = if idx % 2 == 0 { 2500 } else { 500 };
+            make_chunk_burst_payload(2, idx as u16, len)
+        })
+        .collect();
+
+    // Receive concurrently on both clients while the server blasts 2 x 169 = 338 reliable-ordered
+    // chunk-sized payloads (mix of single-datagram 500B and multi-fragment 2500B frames).
+    let recv_client = |mut client: TestClient, expected: Vec<Bytes>| async move {
+        let mut ordered_buf: std::collections::BTreeMap<u32, Bytes> =
+            std::collections::BTreeMap::new();
+        let mut next_order: Option<u32> = None;
+        let mut delivered = Vec::with_capacity(expected.len());
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        while delivered.len() < expected.len() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out receiving burst: got {}/{}",
+                delivered.len(),
+                expected.len()
+            );
+            let dg = client.recv_decoded().await;
+            if let DecodedDatagram::Data { frames, .. } = dg {
+                for frame in frames {
+                    if let DecodedMessage::Application(payload) = frame.message {
+                        let ord = frame
+                            .ordering_index
+                            .expect("reliable-ordered frame must carry ordering_index")
+                            .value();
+                        let expected_ord = *next_order.get_or_insert(ord);
+                        if ord == expected_ord {
+                            delivered.push(payload);
+                            let mut cur = ord.wrapping_add(1) & 0x00FF_FFFF;
+                            while let Some(queued) = ordered_buf.remove(&cur) {
+                                delivered.push(queued);
+                                cur = cur.wrapping_add(1) & 0x00FF_FFFF;
+                            }
+                            next_order = Some(cur);
+                        } else {
+                            ordered_buf.insert(ord, payload);
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(delivered.len(), expected.len());
+        for (idx, (got, want)) in delivered.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "payload mismatch at chunk index {idx}");
+        }
+        client
+    };
+
+    let h1 = handle.clone();
+    let h2 = handle.clone();
+    let send_c1 = expected_c1.clone();
+    let send_c2 = expected_c2.clone();
+
+    let sender1 = tokio::spawn(async move {
+        for payload in send_c1 {
+            h1.send(OutboundPacket {
+                peer: peer1,
+                reliability: Reliability::ReliableOrdered,
+                channel: ChannelId(0),
+                payload,
+            })
+            .await
+            .unwrap();
+        }
+    });
+    let sender2 = tokio::spawn(async move {
+        for payload in send_c2 {
+            h2.send(OutboundPacket {
+                peer: peer2,
+                reliability: Reliability::ReliableOrdered,
+                channel: ChannelId(0),
+                payload,
+            })
+            .await
+            .unwrap();
+        }
+    });
+
+    let (r1, r2, s1, s2) = tokio::join!(
+        recv_client(client1, expected_c1),
+        recv_client(client2, expected_c2),
+        sender1,
+        sender2
+    );
+    s1.unwrap();
+    s2.unwrap();
+    let mut client1 = r1;
+    let _client2 = r2;
+
+    // Queue a disconnect right before shutdown_and_wait and verify both flush and port release.
+    handle
+        .disconnect(peer1, DisconnectReason::Kicked)
+        .await
+        .unwrap();
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
+
+    assert!(matches!(
+        client1.recv_next_frame().await.message,
+        DecodedMessage::Control(ConnectedControlPacket::DisconnectionNotification)
+    ));
+
+    // Port must be immediately re-bindable once shutdown_and_wait returns true.
+    let rebound = UdpSocket::bind(addr)
+        .await
+        .expect("UDP port must be released after shutdown_and_wait");
+    drop(rebound);
 }
