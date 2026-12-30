@@ -4,6 +4,8 @@ pub mod catalog;
 pub mod chunk;
 pub mod error;
 pub mod ini;
+pub mod item_schema;
+pub mod loot;
 pub mod lotpack;
 pub mod map;
 pub mod script;
@@ -19,13 +21,19 @@ pub use chunk::{
 };
 pub use error::FormatError;
 pub use ini::{MAX_INI_BYTES, PzServerIni};
+pub use item_schema::{ItemClass, ItemTypedStats};
+pub use loot::{
+    DEFAULT_PROC_WEIGHT_CHANCE, LootEntry, LootTables, MAX_LOOT_ENTRIES_PER_TABLE,
+    MAX_LOOT_LUA_BYTES, MAX_LOOT_TABLES, MAX_LUA_NESTING_DEPTH, ProceduralTable, RoomContainerLoot,
+    parse_distributions, parse_procedural_distributions,
+};
 pub use lotpack::{
-    ExtractedContainer, ExtractedDoor, LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL, LotBuilding,
-    LotChunkTiles, LotHeaderFull, LotMetaObject, LotPackIndex, LotRoom, LotRoomRect,
+    ExtractedContainer, ExtractedDoor, ExtractedRoom, LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL,
+    LotBuilding, LotChunkTiles, LotHeaderFull, LotMetaObject, LotPackIndex, LotRoom, LotRoomRect,
     LotSquareTiles, MAX_LOTHEADER_BUILDING_ROOMS, MAX_LOTHEADER_BUILDINGS,
     MAX_LOTHEADER_ROOM_METAS, MAX_LOTHEADER_ROOM_RECTS, MAX_TILES_PER_SQUARE,
-    classify_container_sprite, classify_door_sprite, extract_chunk_features, parse_lotheader_full,
-    parse_lotpack_chunk, parse_lotpack_chunk_indexed,
+    classify_container_sprite, classify_door_sprite, extract_chunk_features, extract_chunk_rooms,
+    parse_lotheader_full, parse_lotpack_chunk, parse_lotpack_chunk_indexed,
 };
 pub use map::{
     CHUNK_BIN_HEADER_LEN, ChunkBinHeader, LOTHEADER_MAGIC, LOTPACK_MAGIC, LotHeaderSummary,
@@ -39,7 +47,8 @@ pub use script::{
 };
 pub use spawnpoints::{
     MAX_SPAWNPOINT_PROFESSIONS, MAX_SPAWNPOINTS_BYTES, MAX_SPAWNPOINTS_PER_PROFESSION, SpawnPoint,
-    load_spawnpoints_file, parse_spawnpoints_lua,
+    VANILLA_MAP_REGIONS, VanillaRegionInfo, load_spawnpoints_file, load_vanilla_regions,
+    parse_spawnpoints_lua,
 };
 pub use tiles::{
     JUMBO_TREE_SYNTHETIC_ID, JUMBO_TREE_SYNTHETIC_NAME, MAX_PROPS_PER_TILE,

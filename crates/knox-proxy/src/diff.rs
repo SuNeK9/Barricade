@@ -109,6 +109,7 @@ pub fn diff_captures(
         timeline: true,
         raw_udp: false,
         report: false,
+        check_m1: false,
         limit: None,
         offset: 0,
         event: None,

@@ -9,8 +9,8 @@ use knox_core::{CHUNK_SIZE_SQUARES, CHUNKS_PER_CELL, CellCoord, ChunkCoord, Squa
 
 use crate::error::FormatError;
 use crate::lotpack::{
-    ExtractedContainer, ExtractedDoor, LotChunkTiles, LotHeaderFull, LotPackIndex,
-    extract_chunk_features, parse_lotheader_full, parse_lotpack_chunk_indexed,
+    ExtractedContainer, ExtractedDoor, ExtractedRoom, LotChunkTiles, LotHeaderFull, LotPackIndex,
+    extract_chunk_features, extract_chunk_rooms, parse_lotheader_full, parse_lotpack_chunk_indexed,
 };
 use crate::map::{
     MAX_CHUNK_BIN_BYTES, cell_lotheader_path, cell_lotpack_path, parse_chunk_bin_header,
@@ -1383,6 +1383,38 @@ impl NativeMapLoader {
         Ok(Some(synthesized))
     }
 
+    /// Extracts room metadata (`room_id`, name, `z`, `square_count`) intersecting the Build
+    /// `42.23.0` chunk at `coord`, returning `Ok(None)` cleanly if the corresponding
+    /// `.lotheader`/`.lotpack` cell files do not exist.
+    pub fn load_chunk_rooms(
+        &mut self,
+        coord: ChunkCoord,
+    ) -> Result<Option<Vec<ExtractedRoom>>, FormatError> {
+        let cell = coord.cell_coord();
+        self.ensure_cell_cached(cell)?;
+        let Some((_, entry)) = self.cache.back() else {
+            return Err(FormatError::InvalidLayout {
+                context: "cell cache",
+                message: "cache unexpectedly empty after load".to_owned(),
+            });
+        };
+        let CellCacheEntry::Loaded(loaded) = entry else {
+            return Ok(None);
+        };
+
+        let local_cx = coord.x.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let local_cy = coord.y.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let tiles = parse_lotpack_chunk_indexed(
+            &loaded.lotpack_bytes,
+            &loaded.index,
+            &loaded.header,
+            local_cx,
+            local_cy,
+        )?;
+
+        Ok(Some(extract_chunk_rooms(coord, &loaded.header, &tiles)))
+    }
+
     /// Loads a raw Build `42.23.0` saved chunk blob from `save_dir/map/<x>/<y>.bin`, validating
     /// its header and length bounds. Returns `Ok(None)` if the file does not exist.
     pub fn load_save_chunk_blob(
@@ -1937,6 +1969,15 @@ mod tests {
         lh.extend_from_slice(&8i32.to_le_bytes());
         lh.extend_from_slice(&0i32.to_le_bytes());
         lh.extend_from_slice(&0i32.to_le_bytes());
+        // 1 room ("kitchen") spanning 3x2 inside chunk (0, 0)
+        lh.extend_from_slice(&1i32.to_le_bytes());
+        lh.extend_from_slice(b"kitchen\n");
+        lh.extend_from_slice(&0i32.to_le_bytes());
+        lh.extend_from_slice(&1i32.to_le_bytes());
+        lh.extend_from_slice(&0i32.to_le_bytes());
+        lh.extend_from_slice(&0i32.to_le_bytes());
+        lh.extend_from_slice(&3i32.to_le_bytes());
+        lh.extend_from_slice(&2i32.to_le_bytes());
         lh.extend_from_slice(&0i32.to_le_bytes());
         lh.extend_from_slice(&0i32.to_le_bytes());
         fs::write(cell_lotheader_path(&map_dir, CellCoord { x: 0, y: 0 }), lh).unwrap();
@@ -1973,6 +2014,22 @@ mod tests {
         assert_eq!(chunk.containers[0].obj_index, 2);
         assert_eq!(chunk.containers[0].index, 0);
         assert_eq!(chunk.containers[0].container_type, "crate");
+
+        let rooms = loader
+            .load_chunk_rooms(ChunkCoord { x: 0, y: 0 })
+            .unwrap()
+            .unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].room_id, 0);
+        assert_eq!(rooms[0].name, "kitchen");
+        assert_eq!(rooms[0].z, 0);
+        assert_eq!(rooms[0].square_count, 6);
+        assert!(
+            loader
+                .load_chunk_rooms(ChunkCoord { x: 999, y: 999 })
+                .unwrap()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

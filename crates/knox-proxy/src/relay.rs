@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use knox_core::{BuildVersion, PacketDirection};
+use knox_raknet::RakNetConfig;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -19,8 +20,10 @@ use crate::capture::{
     CaptureHeader, CaptureRecord, CaptureWriter, KNOXCAP_VERSION, MAX_CAPTURE_DATAGRAM_BYTES,
     PortTag, ProxyError,
 };
+use crate::live::LiveMonitor;
 
 const RECORD_CHANNEL_CAPACITY: usize = 8192;
+const LIVE_CHANNEL_CAPACITY: usize = 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_CLIENTS_PER_PORT: usize = 256;
@@ -34,6 +37,9 @@ pub struct RelayConfig {
     pub aux_upstream: Option<SocketAddr>,
     pub capture_dir: PathBuf,
     pub name: String,
+    /// When `true`, passively decodes forwarded packets off the UDP hot path and prints concise
+    /// milestone lines to stdout without delaying or mutating relayed datagrams.
+    pub live: bool,
 }
 
 /// Summary reported after the relay stops and the capture file is flushed and synced.
@@ -76,6 +82,7 @@ pub struct RunningRelay {
     stats: Arc<RelayCounters>,
     port_tasks: Vec<JoinHandle<()>>,
     writer_task: JoinHandle<Result<(), ProxyError>>,
+    live_task: Option<JoinHandle<()>>,
 }
 
 impl RunningRelay {
@@ -106,6 +113,9 @@ impl RunningRelay {
                     "capture writer task failed: {join_err}"
                 ))));
             }
+        }
+        if let Some(live_task) = self.live_task {
+            let _ = live_task.await;
         }
 
         let summary = RelaySummary {
@@ -204,6 +214,14 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
 
     let writer_task = tokio::spawn(run_capture_writer(writer, record_rx));
 
+    let (live_tx, live_task) = if config.live {
+        let (tx, rx) = mpsc::channel::<CaptureRecord>(LIVE_CHANNEL_CAPACITY);
+        let task = tokio::spawn(run_live_monitor(rx));
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
+
     let mut port_tasks = Vec::with_capacity(2);
     port_tasks.push(tokio::spawn(run_port_relay(PortRelayParams {
         port_tag: PortTag::Primary,
@@ -211,6 +229,7 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
         upstream_addr: config.upstream,
         started_at,
         record_tx: record_tx.clone(),
+        live_tx: live_tx.clone(),
         stats: Arc::clone(&stats),
         shutdown_rx: shutdown_rx.clone(),
     })));
@@ -222,6 +241,7 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
             upstream_addr: aux_upstream,
             started_at,
             record_tx: record_tx.clone(),
+            live_tx: live_tx.clone(),
             stats: Arc::clone(&stats),
             shutdown_rx,
         })));
@@ -230,13 +250,15 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
         None
     };
 
-    // Drop the coordinator's sender clone so closing all port tasks cleanly closes the writer.
+    // Drop the coordinator's sender clones so closing all port tasks cleanly closes the writer/live monitor.
     drop(record_tx);
+    drop(live_tx);
 
     info!(
         primary_listen = %primary_listen_addr,
         primary_upstream = %config.upstream,
         aux_listen = ?aux_listen_addr,
+        live = config.live,
         capture = %capture_path.display(),
         "knox-proxy transparent UDP relay started"
     );
@@ -250,6 +272,7 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
             stats,
             port_tasks,
             writer_task,
+            live_task,
         },
         RelayShutdown { tx: shutdown_tx },
     ))
@@ -261,6 +284,7 @@ struct PortRelayParams {
     upstream_addr: SocketAddr,
     started_at: Instant,
     record_tx: mpsc::Sender<CaptureRecord>,
+    live_tx: Option<mpsc::Sender<CaptureRecord>>,
     stats: Arc<RelayCounters>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -328,6 +352,7 @@ async fn run_port_relay(mut params: PortRelayParams) {
                         params.stats.record(PacketDirection::ClientToServer, len);
                         enqueue_record(
                             &params.record_tx,
+                            params.live_tx.as_ref(),
                             &params.stats,
                             params.started_at,
                             params.port_tag,
@@ -372,6 +397,7 @@ async fn bind_client_upstream(
     let listen_sock = Arc::clone(&params.listen_sock);
     let rx_sock = Arc::clone(&upstream_sock);
     let record_tx = params.record_tx.clone();
+    let live_tx = params.live_tx.clone();
     let stats = Arc::clone(&params.stats);
     let started_at = params.started_at;
     let port_tag = params.port_tag;
@@ -403,6 +429,7 @@ async fn bind_client_upstream(
                             stats.record(PacketDirection::ServerToClient, len);
                             enqueue_record(
                                 &record_tx,
+                                live_tx.as_ref(),
                                 &stats,
                                 started_at,
                                 port_tag,
@@ -447,6 +474,7 @@ fn prune_idle_clients(clients: &mut HashMap<SocketAddr, ClientBinding>, now: Ins
 
 fn enqueue_record(
     tx: &mpsc::Sender<CaptureRecord>,
+    live_tx: Option<&mpsc::Sender<CaptureRecord>>,
     stats: &RelayCounters,
     started_at: Instant,
     port_tag: PortTag,
@@ -460,8 +488,20 @@ fn enqueue_record(
         direction,
         payload: payload.to_vec(),
     };
+    if let Some(live) = live_tx {
+        let _ = live.try_send(record.clone());
+    }
     if tx.try_send(record).is_err() {
         stats.dropped_records.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn run_live_monitor(mut rx: mpsc::Receiver<CaptureRecord>) {
+    let mut monitor = LiveMonitor::new(RakNetConfig::default().max_split_packet_bytes);
+    while let Some(record) = rx.recv().await {
+        for line in monitor.process_record(&record) {
+            println!("{line}");
+        }
     }
 }
 

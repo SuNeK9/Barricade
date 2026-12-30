@@ -693,3 +693,184 @@ All fields are Big-Endian. Every serialized `IsoGridSquare` object starts with `
 - `FloorOverlay` tiles attach to the square's first `solidfloor` object via `obh |= 0x01/0x03`, and `WallOverlay` tiles attach to the last wall object matching `attachedN`/`attachedW`/`attachedSE` rather than occupying separate `IsoGridSquare.Objects` slots.
 - Replacing duplicate `diamondFloor` tiles in-place and attaching overlays keeps every door's and container's 0-based `obj_index` aligned with stock Build `42.23.0` (`0x007a` `ObjectChange` / `0x0078` `ContainerID`).
 
+---
+
+## 9. Milestone 2 Recon (Chat, Player Disconnect/Despawn & Time/Climate Sync)
+
+Clean-room wire findings verified from `1798593222_b4223_m1_flow.knoxcap` (`355.55 s` single-player Build `42.23.0` session) and cross-checked against `archive/b42.22-proto`. Items not exercised in the single-player capture are explicitly flagged as requiring a 2-player live capture.
+
+### 9.1 Chat Bootstrap & Message Flow
+
+Immediately after `C->S` `0x0006` (`PlayerConnect`), the vanilla Build `42.23.0` server sends the chat bootstrap burst (`+83.292812 s`):
+
+| Order | ID (hex/dec) | Dir | Len | Verified Build `42.23.0` Wire Layout |
+| --- | --- | --- | ---: | --- |
+| 1 | `0x010d` (`269`) `InitPlayerChat` | `S->C` | `64` | `tab_count: i16 BE (2)`, repeated `(tab_id: i16 BE, title_key: StringUTF)`: `(1, "UI_chat_admin_tab_title_id")`, `(0, "UI_chat_main_tab_title_id")` |
+| 2..11 | `0x010e` (`270`) `PlayerJoinChat` (×5) | `S->C` | `56..60` | `chat_type: i32 BE`, `tab_id: i16 BE (0)`, `chat_id: i32 BE`, `has_settings: u8 (0x01)`. When `has_settings == 1`: `unique: u8`, `rgba: [f32 BE; 4]`, `font: StringUTF ("Dialogue")`, `11` boolean display flags, `range: f32 BE`, `has_zombie_attract: u8` (`+4B` `zombie_attract_range: f32 BE` when `1`). Observed channels: `(0, 0)` General (`56B`), `(2, 1)` Say (`60B`, range `30.0`, attract `15.0`), `(6, 3)` Radio (`56B`), `(3, 2)` Shout (`60B`, range `60.0`), `(8, 5)` Server (`56B`). *(Short `14B` form uses `has_settings = 0`.)* |
+| 2..11 | `0x0113` (`275`) `AddChatTab` (×5) | `S->C` | `5` | Interleaved 1:1 immediately after each `0x010e`: `tab_id: i16 BE (0x0000)` |
+| 12 | `0x0115` (`277`) `PlayerConnectedToChat` | `S->C` | `3` | Empty body (`86 01 15`); unlocks the client chat UI |
+
+- **Live Chat Message Packet IDs (`archive/b42.22-proto` cross-check — needs live 2-player chat capture):**
+  Because `InitPlayerChat` (`269`), `PlayerJoinChat` (`270`), `AddChatTab` (`275`), and `PlayerConnectedToChat` (`277`) kept identical ordinals between Build `42.22` and Build `42.23.0`, the chat messaging ordinals from `archive/b42.22-proto` are strong candidates, but **no player chat messages were sent in `1798593222_b4223_m1_flow.knoxcap` — wire payload layouts require a live 2-player chat capture**:
+  - `0x010f` (`271`) — `PlayerLeaveChat` *(unobserved in `42.23.0`; needs live capture)*
+  - `0x0110` (`272`) — `ChatMessageFromPlayer` (`C->S`, candidate ID; **needs live 2-player chat capture**)
+  - `0x0111` (`273`) — `ChatMessageToPlayer` (`S->C`, candidate ID; **needs live 2-player chat capture**)
+  - `0x0112` (`274`) — `PlayerStartPMChat` *(needs live capture)*
+  - `0x0114` (`276`) — `RemoveChatTab` *(needs live capture)*
+  - `0x0070` (`112`) — `WorldMessage` (`S->C` server broadcast; **needs live capture**)
+
+### 9.2 Player Disconnect & Remote Despawn
+
+- **Verified client-initiated disconnect (`1798593222_b4223_m1_flow.knoxcap`, event `#9422` at `+355.532331 s`):**
+  The disconnecting client sends RakNet connected control **`0x15` (`DisconnectionNotification`)** with no preceding PZ `0x86` quit packet.
+- **Server-to-observer remote player removal (`RemovePlayerFromWorld` / `PlayerDisconnect`) — NEEDS 2-PLAYER LIVE CAPTURE:**
+  - Because `1798593222_b4223_m1_flow.knoxcap` is a single-player capture, no second observer remained connected after `#9422` to receive a remote-player removal broadcast.
+  - Cross-check of `archive/b42.22-proto` (`PacketTypes$PacketType`, `303` entries) shows `0x0069` (`105` `PlayerTimeout`), `0x006c` (`108` `ServerQuit`), `0x0073` (`115` `Kicked`), and `0x0016` (`22` `PlayerDeath`), with no entry literally named `RemovePlayerFromWorld` or `PlayerDisconnect` in `42.22`.
+  - **Action required before M2 implementation:** Record a 2-player capture via `knox-proxy` (Slot 1 observing while Slot 2 disconnects cleanly and on timeout) to confirm the exact `S->C` despawn packet ID and payload (including whether `0x0069 PlayerTimeout`, a `ScoreboardUpdate`/`ConnectedPlayer` update, or a new `> 0x012e` ordinal is emitted).
+
+### 9.3 Time & Weather / Climate Sync Cadence
+
+Verified across the `355.55 s` live Build `42.23.0` session (`1798593222_b4223_m1_flow.knoxcap`):
+
+| Packet ID (hex/dec) | Dir | Count | Len | Observed Cadence | Verified Key Fields |
+| --- | --- | ---: | ---: | --- | --- |
+| `0x0064` (`100`) `TimeSync` | `C->S`, `S->C` | `1` + `1` | `19` | One-shot at spawn gate (`+83.265 s` -> `+83.282 s`, `17.6 ms` RTT) | `client_time_ns: i64 BE`, `server_time_ns: i64 BE` (`0` in `C->S`, server monotonic ns in `S->C`) |
+| `0x006a` (`106`) `SyncClock` | `S->C` | `30` | `12` | Periodic every **`10.0..10.1 s`** (mean `10.075 s`, starts pre-spawn at `+57.45 s` through `+349.64 s`) | `fast_forward: u8 (0x00)`, `time_of_day: f32 BE` (advances `+0.0446 h` per `10 s`, e.g. `9.1823` -> `9.2269`), `nights_survived: i32 BE` |
+| `0x00bc` (`188`) `Weather` | `S->C` | `1` | `51` | One-shot at spawn (`+83.293 s`, immediately after `0x0115`) | Initial forecast parameters + `StringUTF` weather tag (observed `"sunny"`) |
+| `0x00bf` (`191`) `ClimateManagerPacket` | `S->C` | `8` | `152` | Spawn snapshot (`+83.30 s`), warmup (`+95.23 s`), then steady every **`37.7..38.0 s`** (mean `37.84 s`, ~10 in-game minutes) | `subtype: u8 (0x00)`, 13 core climate floats, 16 light/fog RGBA floats, `is_snow: u8`, 6 air-mass/snow/wind floats, `daily_fog` + strength + `winter_sprites`, `weather_period_active: u8` (full offset table in Section 5) |
+| `0x00c0` (`192`) `SyncPuddles` | `S->C` | `28` | `15` | Spawn snapshot (`+83.30 s`), `+89.44 s`, then strictly every **`10.0 s`** (mean `10.000 s` across 26 intervals) | `3 × f32 BE` puddle/wetness values (`0.0, 0.0, 0.0` during dry `"sunny"` capture) |
+
+---
+
+## 10. Complete Build `42.23.0` `InventoryItem` Class Wire Matrix, `ContainerID 0x09` & `BodyPart` Muscle Strain
+
+Empirical clean-room findings verified READ-ONLY across:
+- ALL `377` `0x007D` (`AddInventoryItemToContainer`) packets in `1798593222_b4223_m1_flow.knoxcap` (`1,405` item blobs, `0` parse errors; `ContainerID` counts: `0x04`: `364`, `0x07`: `10`, `0x01`: `2`, `0x00`: `1`; `100%` of sampled `ItemVisual` entries matched `WorldDictionaryReadable.lua` registry IDs).
+- `1,040/1,344` fully parsed `WorldVersion 253` chunks under `server-ref/Saves/Multiplayer/knox_ref/map/` (`2,371` item stacks), plus targeted signature scans across all `1,344` chunks (`13` `Moveable` blobs, `12` unique) and `server-ref/vehicles.db` (`2` `MapItem` blobs).
+- `0x0005` `CreatePlayerResponse` (`3,824` bytes) vs `server-ref/Saves/Multiplayer/knox_ref/players.db` (`5,264` bytes).
+
+Zero copyrighted game assets or raw save blobs are embedded below.
+
+### 10.1 Common `InventoryItem.save()` / `load()` Header (`WorldVersion 253`)
+
+Every serialized `InventoryItem` blob starts with an 8-byte common prefix (`registry_id`, `0xFF` sentinel, `item_id`, `bh1`), followed by optional fields selected by `bh1` (`BitHeaderByte`) and, when `bh1 & 0x40 != 0` (always set in Build `42.23.0`), a 32-bit `bh2` (`BitHeaderInt`):
+
+| Offset / Flag | Width | Type | Field | Notes |
+| --- | ---: | --- | --- | --- |
+| `0..2` | `2` | `i16 BE` | `registry_id` | `WorldDictionary` item ID |
+| `2` | `1` | `u8` | `format_marker` | Constant `0xFF` |
+| `3..7` | `4` | `i32 BE` | `item_id` | Unique positive item instance ID |
+| `7` | `1` | `u8` | `bh1` | Observed values in `0x007D`: `0x40` (947), `0x41` (232), `0x48` (202), `0x44` (9), `0x52` (6), `0x4c` (5), `0x53` (4) |
+| `bh1 & 0x01` | `4` | `i32 BE` | `uses` | Remaining uses (`Drainable`, `Food`) |
+| `bh1 & 0x02` | `4` | `[u8; 4]` | `color_rgba` | Packed tint/color (`0x42`, `0x52`, `0x53`) |
+| `bh1 & 0x04` | `1` | `u8` | `condition` | Present when condition differs from `ConditionMax` |
+| `bh1 & 0x08` | var | `ItemVisual` | `visual` | `flags: u8`, `full_type: StringUTF`, `alternate_model: StringUTF`, `clothing_item: StringUTF`, optional `tint: [u8; 3]` (`& 0x01`), `texture_0: u8` (`& 0x02`), `texture_1: u8` (`& 0x04`), `hue: f32 BE` (`& 0x08`), `decal: StringUTF` (`& 0x10`), plus `6` `u8`-length-prefixed overlay byte arrays |
+| `bh1 & 0x10` | `0` | flag | `custom_color` | Flag only (pairs with `0x02` and `bh2 & 0x0000_0800`) |
+| `bh1 & 0x40` | `4` | `u32 BE` | `bh2` | Always set in Build `42.23.0` |
+
+Observed `bh2` bits across all `1,405` `0x007D` blobs:
+
+| `bh2` Mask | Count (`0x007D`) | Payload | Notes |
+| --- | ---: | --- | --- |
+| `0x0000_0001` | `317` | `KahluaTable` | `entry_count: i32 BE`, repeated `(key_type: u8, key, val_type: u8, val)` (`modData`) |
+| `0x0000_0008` | `170` | `StringUTF` | `custom_name` |
+| `0x0000_0080` | `39` | `f32 BE` | `actual_weight` |
+| `0x0000_0800` | `35` | `[u8; 3]` | `color_info_rgb` |
+| `0x0000_2000` | `1,405` | `4` bytes | Always set in `42.23.0` (`00 00 00 00` for fresh items) |
+| `0x0000_8000` | `ref` | `StringUTF` | `extra_string` / `stash_name` (observed on annotated `Base.MuldraughMap` in `vehicles.db`) |
+| `0x0040_0000` | `18` | `i16 BE` | `recorded_media_index` (observed on `Base.VHS_Retail`) |
+| `0x0200_0000` | `1,405` | `0` bytes | Always set in `42.23.0` (flag only) |
+| `0x0400_0000` | `173` | `GameEntity` comps | `count: u8`, repeated `(len: i32 BE, bytes[len])` (e.g. `FluidContainer`, component metadata) |
+| `0x2000_0000` | `48` | `4` bytes | Extended state (observed on `Crowbar`, `Key1`, `Mugl`, `MagazineCrossword`) |
+
+**Canonical minimal fresh `InventoryItem` header (`16` bytes total):**
+`registry_id: i16 BE`, `0xFF`, `item_id: i32 BE`, `bh1 = 0x40`, `bh2 = 0x0200_2000`, `0x0000_0000`.
+
+### 10.2 Full Build `42.23.0` Item Class Wire Matrix (All 15 Vanilla `ItemType`s)
+
+All `5,093` deduplicated vanilla items under `media/scripts/` map cleanly to 15 `base:*` `ItemType`s (`0` items without `ItemType`; Build `42.23.0` `KeyRing*` items use `base:container` with tag `base:keyring`). `13/15` classes are empirically verified below; `WeaponPart` and `Animal` were absent from both the M1 capture and `server-ref` and are marked unobserved.
+
+| `ItemType` | Vanilla Items | `0x007D` Blobs | `server-ref` Blobs | Min Trailer | Status |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `base:clothing` | `1,395` | `202` | `231` | `5`B (+ `ItemVisual`) | Verified |
+| `base:normal` | `1,098` | `482` | `918` | `0`B (`16`B total) | Verified |
+| `base:food` | `722` | `132` | `202` | `17`B | Verified |
+| `base:literature` | `560` | `244` | `482` | `2`B | Verified |
+| `base:weapon` (`HandWeapon`) | `409` | `152` | `229` | `20`B | Verified |
+| `base:moveable` | `383` | `0` | `13` (`map/*.bin` scan) | `3`B+ (`world_sprite` + `is_light`) | Verified |
+| `base:container` (`InventoryContainer`) | `308` | `40` | `71` | `22`B | Verified |
+| `base:drainable` | `150` | `141` | `217` | `0`B (`16`B / `20`B w/ uses) | Verified |
+| `base:radio` | `17` | `2` | `10` | `Moveable` + `DeviceData` | Verified |
+| `base:alarmclockclothing` | `16` | `2` | `1` | `22`B (+ `ItemVisual`) | Verified |
+| `base:map` (`MapItem`) | `15` | `0` | `2` (`vehicles.db`) | `StringUTF` + `u16` + `i32` + `u8` | Verified |
+| `base:weaponpart` | `11` | `0` | `0` | — | **Unobserved** (minimal fallback) |
+| `base:key` | `6` | `5` | `8` | `5`B | Verified |
+| `base:alarmclock` | `2` | `3` | `2` | `17`B | Verified |
+| `base:animal` | `1` | `0` | `0` | — | **Unobserved** (minimal fallback) |
+
+Per-class trailer layouts immediately following the common `InventoryItem` header:
+
+- **`Normal` (`base:normal`):** `0`B trailer (`16`B minimal total).
+- **`Drainable` (`base:drainable`):** `0`B trailer; remaining uses carried in common `bh1 & 0x01` (`uses: i32 BE`, `16`B default / `20`B with explicit uses).
+- **`Food` (`base:food`):** `age: f32 BE`, `last_aged: f32 BE`, `food_bh1: u8` (`0x01`: `calories, proteins, lipids, carbohydrates: [f32 BE; 4]`; `0x02`: `hung_change: f32 BE` = `HungerChange / 100.0`; `0x04`: `base_hunger: f32 BE`; `0x08`: `unhappy_change: f32 BE`; `0x20`: `thirst_change: f32 BE` = `ThirstChange / 100.0`; `0x40`: `food_bh2: u32 BE` bitmask for `off_age: i32`, `off_age_max: i32`, `freezing_time: f32`, `last_aged / last_frozen_update: f32`). Observed trailer lengths: `17..61`B (minimum `17`B on `Base.Antibiotics`).
+- **`Weapon` (`base:weapon` / `HandWeapon`):** `weapon_bh: u32 BE` (`0x0000_0001`: `max_range: f32 BE`; `0x0000_0008`: `min_damage: f32 BE`; `0x0000_0010`: `max_damage: f32 BE`; `0x0000_0200`: `min_angle: f32 BE`; `0x0010_0000`: flag, `0`B; `0x0080_0000`: `i32 BE` (`0`); `0x0100_0000`: `i32 BE` (`0`)). Observed trailers: `20`B (`0x0180_0210`), `24`B (`0x0180_0211`), `28`B (`0x0180_0219` / `0x0190_0219`).
+- **`Clothing` (`base:clothing`):** `bh1 |= 0x08` (`ItemVisual`) + `clothing_bh: u8` (`0x02`: `dirtyness: f32 BE`; `0x04`: `blood/wetness: f32 BE`; `0x08`: `wetness/state: f32 BE`; `0x10`: `last_update_hours: f32 BE`). Observed trailers: `5`B (`0x10`), `9`B (`0x12`, `0x14`, `0x18`), `13`B (`0x16`).
+- **`Literature` (`base:literature`):** `lit_bh: u16 BE`: `0x0000` (`2`B minimal), `0x0010` (`2`B), `0x0003` + `number_of_pages: u16 BE` (`4`B, e.g. `220` = `0x00dc`), `0x0040` + `id_number: StringUTF` (ID cards), `0x0080` + `recipe_count: u16 BE` + `StringUTF[]` (sewing/recipe patterns).
+- **`Container` (`base:container` / `InventoryContainer`, incl. Build 42 `KeyRing`):** optional `bh1 |= 0x08` (`ItemVisual` on wearable bags), then `container_id: i32 BE (-1)`, `weight_reduction: i32 BE`, embedded `ItemContainer` (`type: StringUTF`, `is_explored: u8`, `group_count: u16 BE`, nested item groups, `has_been_looted: u8`, `capacity: i32 BE`).
+- **`Key` (`base:key`):** fixed `5`B trailer: `key_id: i32 BE`, `flags_or_count: u8`.
+- **`AlarmClock` (`base:alarmclock`):** fixed `17`B trailer: `alarm_hour: i32 BE`, `alarm_min: i32 BE`, `alarm_set: u8`, `ring_since: f32 BE (-1.0)`, `force_dont_ring: i32 BE (-1)`.
+- **`AlarmClockClothing` (`base:alarmclockclothing`):** `bh1 |= 0x08` (`ItemVisual`) + `Clothing` trailer (`5`B+: `0x10 + last_update_hours: f32 BE`) + `AlarmClock` trailer (`17`B) = `22`B minimal trailer.
+- **`Radio` (`base:radio`):** `Moveable` prefix (`world_sprite: StringUTF`, `is_light: u8`) + `has_device_data: u8` + `DeviceData` (`device_name: StringUTF`, `two_way: u8`, `transmit_range: i32 BE`, `mic_range: i32 BE`, `mic_muted: u8`, `base_volume_range: f32 BE`, `device_volume: f32 BE`, `[is_portable, is_tv, is_high_tier, is_turned_on]: [u8; 4]`, `[channel, min_freq, max_freq]: [i32 BE; 3]`, `is_battery_powered: u8`, `has_battery: u8`, `power_delta: f32 BE`, `use_delta: f32 BE`, `headphone_type: i32 BE`, `has_presets: u8` + `max_presets: i32 BE` + `preset_count: i32 BE` + `(name: StringUTF, freq: i32 BE)[]`, `media_index: i16 BE`, `is_playing_media: u8`, `[media_type, flags]: [u8; 2]`).
+- **`Moveable` (`base:moveable`):** `world_sprite: StringUTF`, `is_light: u8 (0)`.
+- **`Map` (`base:map` / `MapItem`):** `map_id: StringUTF`, `symbols_version: u16 BE (2)`, `symbol_count: i32 BE`, symbol records when `symbol_count > 0`, trailing `u8`.
+- **`WeaponPart` (`base:weaponpart`) & `Animal` (`base:animal`):** **Unobserved** in M1 capture and `server-ref`; use minimal `16`B `InventoryItem` fallback until verified with a targeted live capture.
+
+### 10.3 `ContainerID` Type `0x09` (`Ground` / Drop Target)
+
+Complete `ContainerID` wire table (extends Section 6.3):
+
+| `type_byte` | Name | Total Width | Layout After `type_byte` |
+| --- | --- | ---: | --- |
+| `0x00` | `Undefined` / Special | `1` byte | *(no extra bytes; world-sync `0x007D` only)* |
+| `0x01` | `Floor` / `IsoObject` | `12` bytes | `x: i32 BE`, `y: i32 BE`, `z: i8`, `object_index: i16 BE` |
+| `0x04` | `ObjectContainer` | `14` bytes | `x: i32 BE`, `y: i32 BE`, `z: i8`, `object_index: i16 BE`, `container_index: i16 BE` |
+| `0x07` | `PlayerInventory` | `3` bytes | `player_online_id: i16 BE` |
+| **`0x09`** | **`Ground` (drop target)** | **`11` bytes** | **`x: i32 BE`, `y: i32 BE`, `z: i8`, `flags: u8 (0x00)`** |
+
+Resulting `0x0078` `ItemTransaction` frame sizes for `PlayerInventory (3B) <-> Ground (11B)`: `30`B `C->S`, `38`B `S->C` (matching `knox-protocol` `ContainerId::Ground` on `main`).
+
+### 10.4 `0x0005` `CreatePlayerResponse` `BodyPart.stiffness` (`Muscle Strain`) Offset
+
+In the reference `3,824`B `0x0005` `S->C` packet (`1798593222_b4223_m1_flow.knoxcap`), `BodyDamage` starts immediately after the root `ItemContainer` at packet offset `0x03d9` (`985`):
+
+- `BodyDamage + 0..106`: `looted: u8 (0)`, `capacity: i32 BE (50)`, `asleep: u8 (0)`, `wake_time: f32 BE (-1.0)`, `stats: [f32 BE; 24]` (`96`B; fresh defaults: `stat[3]=1.0`, `stat[10]=1.0`, `stat[15]=1.0`, `stat[18]=37.0`).
+- `BodyDamage + 106..1687` (packet `0x0443..0x0a70`): `17 × BodyPart` records (`93`B fixed stride when `splint_item` and `bandage_type` are empty strings):
+  `0=Hand_L`, `1=Hand_R`, `2=ForeArm_L`, `3=ForeArm_R`, `4=UpperArm_L`, `5=UpperArm_R`, `6=Torso_Upper`, `7=Torso_Lower`, `8=Head`, `9=Neck`, `10=Groin`, `11=UpperLeg_L`, `12=UpperLeg_R`, `13=LowerLeg_L`, `14=LowerLeg_R`, `15=Foot_L`, `16=Foot_R`.
+
+Exact 93-byte `BodyPart` layout:
+
+| Offset in `BodyPart` | Width | Type | Field |
+| --- | ---: | --- | --- |
+| `+0..8` | `8` | `[u8; 8]` | Injury / bandage flags |
+| `+8..12` | `4` | `f32 BE` | `health` (`100.0` = `42 c8 00 00`) |
+| `+12` | `1` | `u8` | `infected_wound` (`0`) |
+| `+13..41` | `28` | `[f32 BE; 7]` | Injury timers & pain |
+| `+41..44` | `3` | `[u8; 3]` | `[have_glass (0), bandage_xp_eligible (1), stitched (0)]` |
+| `+44..48` | `4` | `f32 BE` | `stitch_time` |
+| `+48..50` | `2` | `[u8; 2]` | `[stitch_xp_eligible (1), splint_xp_eligible (1)]` |
+| `+50..54` | `4` | `f32 BE` | `fracture_time` |
+| `+54..56` | `2` | `[u8; 2]` | `[splint (0), have_bullet (0)]` |
+| `+56..60` | `4` | `f32 BE` | `burn_time` |
+| `+60` | `1` | `u8` | `need_burn_wash` |
+| `+61..65` | `4` | `f32 BE` | `last_time_burn_wash` |
+| `+65..69` | `4` | `2 × StringUTF` | `splint_item` (`00 00`), `bandage_type` (`00 00`) |
+| `+69..73` | `4` | `f32 BE` | `cut_time` |
+| `+73..77` | `4` | `f32 BE` | `wetness` (`0.002816` across all 17 parts in `server-ref/players.db`) |
+| **`+77..81`** | **`4`** | **`f32 BE`** | **`stiffness` (`Muscle Strain`)** — packet offset `0x0490 + part_index * 93` |
+| `+81..93` | `12` | `[f32 BE; 3]` | `comfrey_factor`, `garlic_factor`, `plantain_factor` |
+
+**Empirical proof:**
+- In `server-ref/Saves/Multiplayer/knox_ref/players.db`, `BodyPart + 77..81` holds `0.7083292` on `BP[1] Hand_R`, `BP[3] ForeArm_R`, `BP[5] UpperArm_R`, and `0.1334862` on `BP[12] UpperLeg_R`, `BP[14] LowerLeg_R`, `BP[16] Foot_R`.
+- In the fresh `0x0005` capture, `BodyPart + 77..81` is `0.0` on all 17 parts, and `fresh_health()` in `crates/knox-protocol/src/packets/spawn.rs` matches the capture `2,446/2,446` bytes (`0` mismatches); `player_trailer` Fitness collections (`5 × i32 = 0`) also match identically. Keep `+77..81` and the Fitness trailer zeroed on fresh spawns and sanitize on reconnect/save loads in Sprint 5.
+
+
