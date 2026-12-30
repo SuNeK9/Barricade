@@ -250,7 +250,7 @@ pub struct ItemVisual {
 }
 
 impl ItemVisual {
-    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let flags = r.read_u8()?;
         require(flags & !0x1f == 0, "item visual mask")?;
         Ok(Self {
@@ -271,7 +271,7 @@ impl ItemVisual {
         })
     }
 
-    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         let flags = u8::from(self.tint.is_some())
             | (mask(&self.textures) << 1)
             | (u8::from(self.hue.is_some()) << 3)
@@ -310,7 +310,7 @@ pub struct HumanVisual {
 }
 
 impl HumanVisual {
-    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let mut v = Self::default();
         let flags = r.read_u8()?;
         require(flags & !0x7e == 0, "human visual mask")?;
@@ -342,7 +342,7 @@ impl HumanVisual {
         Ok(v)
     }
 
-    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         w.write_u8((mask(&self.colors) << 1) | (mask(&self.styles) << 4));
         for color in self.colors.iter().flatten() {
             w.write_bytes(color);

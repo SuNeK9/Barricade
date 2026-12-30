@@ -264,6 +264,39 @@ pub struct ExtractedDoor {
     pub obj_index: u16,
     pub north: bool,
     pub sprite_name: String,
+    /// Numeric `DoubleDoor=1..=8` segment index (`1..=4` closed, `5..=8` open), if double door.
+    pub double_door_index: Option<u8>,
+    /// Numeric `GarageDoor=1..=6` segment index (`1..=3` closed, `4..=6` open), if garage door.
+    pub garage_door_index: Option<u8>,
+}
+
+/// Interactive window extracted from map tile stacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedWindow {
+    pub square: SquareCoord,
+    pub obj_index: u16,
+    pub north: bool,
+    pub perma_locked: bool,
+    pub sprite_name: String,
+}
+
+/// Interactive stove/microwave/toaster/coffeemaker (`IsoStove`) extracted from map tile stacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedStove {
+    pub square: SquareCoord,
+    pub obj_index: u16,
+    pub container_type: Option<String>,
+    pub sprite_name: String,
+}
+
+/// Interactive light switch or lamp (`IsoLightSwitch`) extracted from map tile stacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLightSwitch {
+    pub square: SquareCoord,
+    pub obj_index: u16,
+    pub light_room: bool,
+    pub room_id: i64,
+    pub sprite_name: String,
 }
 
 /// Interactive furniture container extracted from map tile stacks.
@@ -727,6 +760,8 @@ pub fn parse_lotpack_chunk_indexed(
                         obj_index: obj_idx as u16,
                         north,
                         sprite_name: sprite_name.clone(),
+                        double_door_index: None,
+                        garage_door_index: classify_garage_door_segment(sprite_name),
                     });
                 }
                 if let Some(container_type) = classify_container_sprite(sprite_name) {
@@ -790,6 +825,8 @@ pub fn extract_chunk_features(
                     obj_index: obj_idx as u16,
                     north,
                     sprite_name: sprite_name.clone(),
+                    double_door_index: None,
+                    garage_door_index: classify_garage_door_segment(sprite_name),
                 });
             }
             if let Some(container_type) = classify_container_sprite(sprite_name) {
@@ -908,19 +945,15 @@ pub fn extract_chunk_rooms(
     extracted
 }
 
-/// Resolves the exact room name for one chunk-local square `(lx, ly, z)` inside `tiles`.
-///
-/// Checks Build `42.23.0` `.lotheader` room rectangles first using `(tiles.local_cx * 8 + lx,
-/// tiles.local_cy * 8 + ly, z)`, then falls back to per-square `.lotpack` `room_id` metadata.
-/// Returns `None` for out-of-bounds coordinates or squares outside any named room.
+/// Resolves the exact 0-based `.lotheader` room index for chunk-local square `(lx, ly, z)`.
 #[must_use]
-pub fn room_name_for_square<'a>(
-    header: &'a LotHeaderFull,
+pub fn room_index_for_square(
+    header: &LotHeaderFull,
     tiles: &LotChunkTiles,
     lx: u8,
     ly: u8,
     z: i8,
-) -> Option<&'a str> {
+) -> Option<i32> {
     if i32::from(lx) >= CHUNK_SIZE_SQUARES
         || i32::from(ly) >= CHUNK_SIZE_SQUARES
         || !SquareCoord::is_valid_z(z)
@@ -935,7 +968,7 @@ pub fn room_name_for_square<'a>(
         .saturating_mul(CHUNK_SIZE_SQUARES)
         .saturating_add(i32::from(ly));
 
-    for room in &header.rooms {
+    for (idx, room) in header.rooms.iter().enumerate() {
         if room.layer != i32::from(z) || room.name.is_empty() {
             continue;
         }
@@ -948,7 +981,7 @@ pub fn room_name_for_square<'a>(
                 && cell_y >= rect.y
                 && cell_y < rect.y.saturating_add(rect.height)
             {
-                return Some(room.name.as_str());
+                return i32::try_from(idx).ok();
             }
         }
     }
@@ -959,13 +992,46 @@ pub fn room_name_for_square<'a>(
             && sq.z == z
             && let Some(room_id) = sq.room_id
             && let Ok(room_idx) = usize::try_from(room_id)
-            && let Some(room) = header.rooms.get(room_idx)
-            && !room.name.is_empty()
+            && header
+                .rooms
+                .get(room_idx)
+                .is_some_and(|room| !room.name.is_empty())
         {
-            return Some(room.name.as_str());
+            return Some(room_id);
         }
     }
 
+    None
+}
+
+/// Resolves the exact room name for one chunk-local square `(lx, ly, z)` inside `tiles`.
+///
+/// Checks Build `42.23.0` `.lotheader` room rectangles first using `(tiles.local_cx * 8 + lx,
+/// tiles.local_cy * 8 + ly, z)`, then falls back to per-square `.lotpack` `room_id` metadata.
+/// Returns `None` for out-of-bounds coordinates or squares outside any named room.
+#[must_use]
+pub fn room_name_for_square<'a>(
+    header: &'a LotHeaderFull,
+    tiles: &LotChunkTiles,
+    lx: u8,
+    ly: u8,
+    z: i8,
+) -> Option<&'a str> {
+    let idx = usize::try_from(room_index_for_square(header, tiles, lx, ly, z)?).ok()?;
+    header.rooms.get(idx).map(|room| room.name.as_str())
+}
+
+fn classify_garage_door_segment(sprite_name: &str) -> Option<u8> {
+    let (prefix, index) = split_sprite_name(sprite_name)?;
+    if prefix.to_ascii_lowercase().starts_with("walls_garage_") {
+        let mod8 = index % 8;
+        if mod8 <= 2 {
+            return Some((mod8 + 1) as u8);
+        }
+        if mod8 <= 5 {
+            return Some((mod8 - 2) as u8);
+        }
+    }
     None
 }
 

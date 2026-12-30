@@ -75,12 +75,14 @@ pub struct TileSpriteDef {
     pub is_door_north: bool,
     pub is_door_west: bool,
     pub is_double_door: bool,
+    pub double_door_index: Option<u8>,
     pub is_window_north: bool,
     pub is_window_west: bool,
     pub container_type: Option<String>,
     pub container_capacity: Option<i32>,
     pub is_solid_floor: bool,
     pub is_garage_door: bool,
+    pub garage_door_index: Option<u8>,
     pub is_door_locked: bool,
     pub door_health: i32,
     pub open_tile_offset: i32,
@@ -89,6 +91,11 @@ pub struct TileSpriteDef {
     pub is_window_locked: bool,
     pub has_freezer: bool,
     pub freezer_capacity: Option<i32>,
+    pub is_stove: bool,
+    pub is_light_switch: bool,
+    pub light_rgb: Option<[u8; 3]>,
+    pub light_radius: Option<i32>,
+    pub is_streetlight: bool,
     pub is_floor_overlay: bool,
     pub is_wall_overlay: bool,
     pub wall_overlay_edge: u8,
@@ -99,11 +106,18 @@ pub struct TileSpriteDef {
 }
 
 impl TileSpriteDef {
+    /// Returns `true` when this tile represents any interactive `IsoDoor`
+    /// (single door, multi-tile double door, or garage door).
+    #[must_use]
+    pub fn is_door(&self) -> bool {
+        self.is_door_north || self.is_door_west
+    }
+
     /// Returns `true` when this tile represents a standard single-tile interactive `IsoDoor`
     /// (excluding multi-tile double doors and garage doors).
     #[must_use]
     pub fn is_single_door(&self) -> bool {
-        (self.is_door_north || self.is_door_west) && !self.is_double_door && !self.is_garage_door
+        self.is_door() && !self.is_double_door && !self.is_garage_door
     }
 
     /// Returns `true` when this tile represents an interactive `IsoWindow`.
@@ -112,10 +126,17 @@ impl TileSpriteDef {
         self.is_window_north || self.is_window_west
     }
 
-    /// Returns the vanilla open-door sprite ID (`closed_sprite_id + 2`) for single-tile doors.
+    /// Returns the vanilla open-door sprite ID (`+2` single, `+4` double, `+8` garage).
     #[must_use]
     pub fn door_open_sprite_id(&self) -> i32 {
-        self.sprite_id.saturating_add(2)
+        let delta = if self.is_garage_door {
+            8
+        } else if self.is_double_door {
+            4
+        } else {
+            2
+        };
+        self.sprite_id.saturating_add(delta)
     }
 
     /// Returns the ordered `(container_type, capacity)` compartments serialized on this tile's
@@ -573,8 +594,14 @@ fn build_sprite_def(
 
     let is_door_north = has("doorN");
     let is_door_west = has("doorW");
-    let is_double_door = has("DoubleDoor");
-    let is_garage_door = has("GarageDoor");
+    let double_door_index = get("DoubleDoor")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|v| (1..=8).contains(v));
+    let is_double_door = double_door_index.is_some() || has("DoubleDoor");
+    let garage_door_index = get("GarageDoor")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|v| (1..=6).contains(v));
+    let is_garage_door = garage_door_index.is_some() || has("GarageDoor");
     let is_door_locked = has("forceLocked");
     let door_health = if name.contains("fences") {
         FENCE_DOOR_HEALTH
@@ -616,6 +643,26 @@ fn build_sprite_def(
     } else {
         None
     };
+
+    let is_stove = get("IsoType").is_some_and(|v| v.eq_ignore_ascii_case("IsoStove"))
+        || matches!(
+            container_type.as_deref(),
+            Some("stove" | "microwave" | "toaster" | "coffeemaker")
+        );
+    let is_light_switch = has("lightswitch");
+    let light_rgb = if has("lightR") || has("lightG") || has("lightB") {
+        let ch = |key: &str| {
+            get(key)
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 255) as u8
+        };
+        Some([ch("lightR"), ch("lightG"), ch("lightB")])
+    } else {
+        None
+    };
+    let light_radius = parse_opt_i32("LightRadius")?;
+    let is_streetlight = has("streetlight");
 
     let is_solid_floor = has("solidfloor");
     let is_diamond_floor = has("diamondFloor");
@@ -670,12 +717,14 @@ fn build_sprite_def(
         is_door_north,
         is_door_west,
         is_double_door,
+        double_door_index,
         is_window_north,
         is_window_west,
         container_type,
         container_capacity,
         is_solid_floor,
         is_garage_door,
+        garage_door_index,
         is_door_locked,
         door_health,
         open_tile_offset,
@@ -684,6 +733,11 @@ fn build_sprite_def(
         is_window_locked,
         has_freezer,
         freezer_capacity,
+        is_stove,
+        is_light_switch,
+        light_rgb,
+        light_radius,
+        is_streetlight,
         is_floor_overlay,
         is_wall_overlay,
         wall_overlay_edge,
@@ -920,7 +974,10 @@ mod tests {
 
         let double_door = defs.get_by_name("fixtures_doors_01_2").unwrap();
         assert!(double_door.is_double_door);
+        assert_eq!(double_door.double_door_index, Some(1));
+        assert!(double_door.is_door());
         assert!(!double_door.is_single_door());
+        assert_eq!(double_door.door_open_sprite_id(), 0x0000_2C06);
 
         let locked_door = defs.get_by_name("fixtures_doors_01_3").unwrap();
         assert!(locked_door.is_door_locked);

@@ -181,6 +181,19 @@ impl ServerEngine {
                     self.world.advance_tick();
                     self.stats.ticks_executed += 1;
                     let now = Instant::now();
+                    let due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
+                    for command in &due {
+                        if let ServerCommand::Send(packet) = command
+                            && let Some(session) = self.sessions.get_mut(packet.peer)
+                        {
+                            session.metrics.tx_packets += 1;
+                            session.metrics.tx_bytes = session
+                                .metrics
+                                .tx_bytes
+                                .saturating_add(packet.payload.len() as u64);
+                        }
+                    }
+                    pending.extend(due);
                     if now.duration_since(last_silent_check) >= SILENT_PLAYER_CHECK_INTERVAL {
                         last_silent_check = now;
                         pending.extend(self.poll_silent_player_heartbeats(now));
@@ -377,6 +390,22 @@ impl ServerEngine {
             )
         };
         let mut commands = Vec::new();
+        // Cancel pending transactions/actions, release item locks, and close PM chats (0x010F).
+        let teardown_cmds = self
+            .protocol
+            .on_peer_disconnected(peer, online_id, &self.sessions);
+        for cmd in teardown_cmds {
+            if let ServerCommand::Send(ref packet) = cmd
+                && let Some(target_session) = self.sessions.get_mut(packet.peer)
+            {
+                target_session.metrics.tx_packets += 1;
+                target_session.metrics.tx_bytes = target_session
+                    .metrics
+                    .tx_bytes
+                    .saturating_add(packet.payload.len() as u64);
+            }
+            commands.push(cmd);
+        }
         // Broadcast 0x0069 PlayerTimeout to all remaining InWorld peers BEFORE recycling OnlineId.
         if was_in_world && let Ok(frame) = (PlayerTimeoutPacket { online_id }).encode() {
             let recipients: Vec<PeerId> = self

@@ -14,6 +14,7 @@ pub mod packet_id {
     pub const CONNECTED_PLAYER: PacketId = PacketId(7);
     pub const PLAYER_UPDATE_RELIABLE: PacketId = PacketId(13);
     pub const PLAYER_DATA_REQUEST: PacketId = PacketId(15);
+    pub const HUMAN_VISUAL: PacketId = PacketId(16);
     pub const SYNC_CLOTHING: PacketId = PacketId(17);
     pub const SYNC_VISUALS: PacketId = PacketId(18);
     pub const EQUIP: PacketId = PacketId(19);
@@ -35,8 +36,14 @@ pub mod packet_id {
     pub const NET_TIMED_ACTION: PacketId = PacketId(122);
     pub const ADD_INVENTORY_ITEM_TO_CONTAINER: PacketId = PacketId(125);
     pub const REMOVE_INVENTORY_ITEM_FROM_CONTAINER: PacketId = PacketId(126);
+    pub const REPLACE_INVENTORY_ITEM_IN_CONTAINER: PacketId = PacketId(127);
+    pub const SYNC_ITEM_DELETE: PacketId = PacketId(128);
+    pub const ADD_ITEM_TO_MAP: PacketId = PacketId(129);
+    pub const REMOVE_ITEM_FROM_SQUARE: PacketId = PacketId(132);
     pub const REQUEST_ITEMS_FOR_CONTAINER: PacketId = PacketId(134);
+    pub const ITEM_STATS: PacketId = PacketId(136);
     pub const GLOBAL_OBJECTS: PacketId = PacketId(144);
+    pub const PLAYER_STATS: PacketId = PacketId(168);
     pub const PLAY_SOUND: PacketId = PacketId(177);
     pub const STOP_SOUND: PacketId = PacketId(184);
     pub const SCOREBOARD_UPDATE: PacketId = PacketId(187);
@@ -53,8 +60,12 @@ pub mod packet_id {
     pub const INIT_PLAYER_CHAT: PacketId = PacketId(269);
     pub const PLAYER_JOIN_CHAT: PacketId = PacketId(270);
     pub const PLAYER_LEAVE_CHAT: PacketId = PacketId(271);
+    pub const CHAT_MESSAGE_FROM_PLAYER: PacketId = PacketId(272);
+    pub const CHAT_MESSAGE_TO_PLAYER: PacketId = PacketId(273);
+    pub const PLAYER_START_PM_CHAT: PacketId = PacketId(274);
     pub const ADD_CHAT_TAB: PacketId = PacketId(275);
     pub const PLAYER_CONNECTED_TO_CHAT: PacketId = PacketId(277);
+    pub const PLAYER_NOT_FOUND: PacketId = PacketId(278);
     pub const RADIO_SERVER_DATA: PacketId = PacketId(294);
     pub const SYNC_RADIO_DATA: PacketId = PacketId(297);
     pub const PLAYER_ROLE: PacketId = PacketId(304);

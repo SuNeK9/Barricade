@@ -32,6 +32,8 @@ fn map_registration_picks_nearest_compartment_once_and_preserves_a_loaded_door()
         north: true,
         obj_index: 3,
         sprite_name: String::new(),
+        double_door_index: None,
+        garage_door_index: None,
     };
     let compartment = knox_formats::ExtractedContainer {
         square,

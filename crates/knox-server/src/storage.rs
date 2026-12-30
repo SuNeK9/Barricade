@@ -361,6 +361,8 @@ fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, StorageError> {
                 r.read_u8()?
             },
             last_actor: None,
+            double_door_index: None,
+            garage_door_index: None,
         };
         if door.object_index > i8::MAX as u8
             || world

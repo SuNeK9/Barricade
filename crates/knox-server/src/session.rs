@@ -1,12 +1,13 @@
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use knox_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use knox_protocol::packets::{CreatePlayerResponse, PlayerUpdateReliable};
+use knox_protocol::packets::{CreatePlayerResponse, PlayerStatsPacket, PlayerUpdateReliable};
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
+use crate::world::ItemId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -52,6 +53,19 @@ pub struct PeerSession {
     pub(crate) awaiting_initial_grid: bool,
     pub(crate) last_movement_tx: Option<Instant>,
     pub(crate) last_movement_packet: Option<PlayerUpdateReliable>,
+    pub(crate) primary_hand: Option<ItemId>,
+    pub(crate) secondary_hand: Option<ItemId>,
+    pub(crate) worn_items: BTreeMap<String, (ItemId, String)>,
+    pub(crate) hunger: f32,
+    pub(crate) thirst: f32,
+    pub(crate) calories: f32,
+    pub(crate) proteins: f32,
+    pub(crate) lipids: f32,
+    pub(crate) carbohydrates: f32,
+    pub(crate) unhappiness: f32,
+    pub(crate) boredom: f32,
+    pub(crate) chat_window_start: Option<Instant>,
+    pub(crate) chat_window_count: u8,
     pub username: Option<String>,
     pub connected_at_tick: ServerTick,
     pub last_activity_tick: ServerTick,
@@ -65,6 +79,22 @@ impl PeerSession {
             .as_deref()
             .and_then(|name| world.profile(name))
             .map_or(spawn, |profile| profile.last_pos)
+    }
+
+    pub(crate) fn player_stats_packet(&self) -> PlayerStatsPacket {
+        let mut pkt = PlayerStatsPacket::healthy_default(self.online_id);
+        pkt.stats[1] = self.boredom.clamp(0.0, 100.0);
+        pkt.stats[7] = self.hunger.clamp(0.0, 1.0);
+        pkt.stats[19] = self.thirst.clamp(0.0, 1.0);
+        pkt.stats[20] = self.unhappiness.clamp(0.0, 100.0);
+        pkt.nutrition = [
+            self.calories,
+            self.proteins,
+            self.lipids,
+            self.carbohydrates,
+            80.0,
+        ];
+        pkt
     }
 }
 
@@ -115,6 +145,19 @@ impl SessionManager {
             awaiting_initial_grid: true,
             last_movement_tx: None,
             last_movement_packet: None,
+            primary_hand: None,
+            secondary_hand: None,
+            worn_items: BTreeMap::new(),
+            hunger: 0.2,
+            thirst: 0.1,
+            calories: 1600.0,
+            proteins: 0.0,
+            lipids: 0.0,
+            carbohydrates: 0.0,
+            unhappiness: 0.0,
+            boredom: 0.0,
+            chat_window_start: None,
+            chat_window_count: 0,
             username: None,
             connected_at_tick: tick,
             last_activity_tick: tick,

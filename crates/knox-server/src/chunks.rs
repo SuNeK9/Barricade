@@ -4,8 +4,9 @@ use std::sync::{LazyLock, Mutex};
 
 use knox_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
 use knox_formats::{
-    ExtractedContainer, ExtractedDoor, ExtractedRoom, FormatError, LootTables, NativeMapLoader,
-    SynthesizedChunk, load_spawnpoints_file,
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, FormatError, LootTables, NativeMapLoader, SynthesizedChunk,
+    load_spawnpoints_file,
 };
 use tracing::{debug, info, warn};
 
@@ -16,6 +17,10 @@ pub struct LoadedChunk {
     pub wire_bytes: Vec<u8>,
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
+    pub windows: Vec<ExtractedWindow>,
+    pub stoves: Vec<ExtractedStove>,
+    pub light_switches: Vec<ExtractedLightSwitch>,
+    pub square_object_counts: HashMap<SquareCoord, u16>,
     pub rooms: Vec<ExtractedRoom>,
     pub square_rooms: HashMap<SquareCoord, String>,
 }
@@ -29,6 +34,10 @@ pub trait ChunkProvider: Send + Sync {
             wire_bytes: self.get_chunk_wire_bytes(coord)?,
             doors: Vec::new(),
             containers: Vec::new(),
+            windows: Vec::new(),
+            stoves: Vec::new(),
+            light_switches: Vec::new(),
+            square_object_counts: HashMap::new(),
             rooms: Vec::new(),
             square_rooms: HashMap::new(),
         })
@@ -228,6 +237,10 @@ impl NativeMapChunkProvider {
             wire_bytes: chunk.wire_compressed,
             doors: chunk.doors,
             containers: chunk.containers,
+            windows: chunk.windows,
+            stoves: chunk.stoves,
+            light_switches: chunk.light_switches,
+            square_object_counts: chunk.square_object_counts,
             rooms,
             square_rooms,
         }))
@@ -436,8 +449,8 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!(totals, [169, 57, 243, 76, 50]); // chunks, doors, containers, windows, trees
-        assert_eq!(world.doors.len(), 57);
+        assert_eq!(totals, [169, 69, 243, 76, 50]); // chunks, doors (incl. 12 double/garage), containers, windows, trees
+        assert_eq!(world.doors.len(), 69);
         assert!(world.door_for_object(door.square, 4).is_some());
         let key = crate::world::ContainerKey::object(table.square, 4, 0);
         assert!(world.known_container(key));
