@@ -404,6 +404,9 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         summary: true,
         timeline: true,
         raw_udp: true,
+        report: false,
+        limit: 40,
+        redact: false,
         packet_id: None,
         direction: DirectionFilter::Both,
         hex: true,
@@ -458,6 +461,9 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         summary: false,
         timeline: true,
         raw_udp: false,
+        report: false,
+        limit: 40,
+        redact: false,
         packet_id: Some(0x0028),
         direction: DirectionFilter::S2c,
         hex: false,
@@ -473,6 +479,228 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
             ..
         }
     ));
+
+    let _ = fs::remove_dir_all(&capture_dir);
+}
+
+#[tokio::test]
+async fn relay_inspect_markdown_report_and_redaction_via_cli() {
+    let server = RakNetServer::bind(RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x2233_4455_6677_8899,
+        max_connections: 4,
+        max_mtu: 1200,
+        max_packets_per_sec_per_peer: 300,
+        max_split_packet_bytes: 1024 * 1024,
+        idle_timeout: Duration::from_secs(5),
+    })
+    .await
+    .unwrap();
+    let server_addr = server.local_addr();
+    let (server_handle, mut server_events) = server.spawn();
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let capture_dir = std::env::temp_dir().join(format!(
+        "knox_proxy_report_test_{}_{}",
+        std::process::id(),
+        unique
+    ));
+
+    let (relay, relay_shutdown) = start_relay(RelayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: server_addr,
+        aux_listen: None,
+        aux_upstream: None,
+        capture_dir: capture_dir.clone(),
+        name: "report_42_23".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let relay_addr = relay.primary_listen_addr();
+    let mut client = SimClient::new(relay_addr, 0xDEAD_BEEF_0000_0042).await;
+
+    // Send one unknown non-RakNet UDP datagram containing printable ASCII before handshake
+    client.socket.send(b"\x5A\x01TestHost").await.unwrap();
+
+    // Handshake: OpenConnectionRequest1/2 -> Reply1/2 -> ConnectionRequest -> Accepted -> NewIncoming
+    client
+        .send_offline(OfflinePacket::OpenConnectionRequest1(
+            OpenConnectionRequest1 {
+                protocol_version: DEFAULT_PROTOCOL_VERSION,
+                mtu_size: 1200,
+            },
+        ))
+        .await;
+    assert!(matches!(
+        client.recv_decoded().await,
+        DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply1(_))
+    ));
+
+    client
+        .send_offline(OfflinePacket::OpenConnectionRequest2(
+            OpenConnectionRequest2 {
+                server_address: relay_addr,
+                mtu_size: 1200,
+                client_guid: client.client_guid,
+            },
+        ))
+        .await;
+    assert!(matches!(
+        client.recv_decoded().await,
+        DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply2(_))
+    ));
+
+    client
+        .send_reliable_ordered(
+            ChannelId(0),
+            ConnectedControlPacket::ConnectionRequest {
+                client_guid: client.client_guid,
+                request_time: 1000,
+                use_security: false,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await;
+    let reply_time = match client.recv_next_frame().await.message {
+        DecodedMessage::Control(ConnectedControlPacket::ConnectionRequestAccepted {
+            reply_time,
+            ..
+        }) => reply_time,
+        other => panic!("expected ConnectionRequestAccepted, got {other:?}"),
+    };
+
+    client
+        .send_reliable_ordered(
+            ChannelId(0),
+            ConnectedControlPacket::NewIncomingConnection {
+                server_address: relay_addr,
+                internal_addresses: default_internal_addresses(),
+                request_time: 1000,
+                reply_time,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await;
+
+    let peer_id = match timeout(Duration::from_secs(3), server_events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        PeerEvent::Connected { peer, .. } => peer,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+
+    // C->S PZ packet 0x0001 containing a sensitive ASCII username (>=4 chars) and short "OK" (<4)
+    let mut login_payload = vec![ID_USER_PACKET_ENUM, 0x00, 0x01, 0x00, 0x0A];
+    login_payload.extend_from_slice(b"SecretUser");
+    login_payload.extend_from_slice(&[0x00, b'O', b'K', 0x00]);
+    let login_bytes = Bytes::from(login_payload);
+    client
+        .send_reliable_ordered(ChannelId(0), login_bytes.clone())
+        .await;
+    match timeout(Duration::from_secs(3), server_events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        PeerEvent::Payload { payload, .. } => assert_eq!(payload, login_bytes),
+        other => panic!("expected C->S login payload, got {other:?}"),
+    }
+
+    // S->C PZ packet 0x002B
+    let s2c_bytes = pz_packet(0x002B, 20);
+    server_handle
+        .send(OutboundPacket {
+            peer: peer_id,
+            reliability: Reliability::ReliableOrdered,
+            channel: ChannelId(0),
+            payload: s2c_bytes.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client.recv_next_frame().await.message,
+        DecodedMessage::Application(s2c_bytes)
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    relay_shutdown.shutdown();
+    let summary = relay.finish().await.unwrap();
+    server_handle.shutdown();
+
+    let bin = env!("CARGO_BIN_EXE_knox-proxy");
+
+    // 1) Invoke `knox-proxy inspect <file> --report --limit 6`
+    let raw_out = std::process::Command::new(bin)
+        .args([
+            "inspect",
+            summary.capture_path.to_str().unwrap(),
+            "--report",
+            "--limit",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        raw_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&raw_out.stderr)
+    );
+    let md = String::from_utf8(raw_out.stdout).unwrap();
+    assert!(md.contains("## 1. Capture Overview"));
+    assert!(md.contains("42.23.0"));
+    assert!(md.contains("## 2. RakNet Handshake Findings"));
+    assert!(md.contains(&format!("`{DEFAULT_PROTOCOL_VERSION}`")));
+    assert!(md.contains("`mtu=1200, use_security=false`"));
+    assert!(md.contains("`mtu=1200, use_encryption=false`"));
+    assert!(md.contains("address count:** `10`"));
+    assert!(md.contains("Unknown / Non-RakNet UDP Packets:** `1`"));
+    assert!(md.contains("## 3. Observed `0x86` Packet Table"));
+    assert!(md.contains("| `C->S` | `0x0001` (1) |"));
+    assert!(md.contains("| `S->C` | `0x002b` (43) |"));
+    // Unredacted preview contains ASCII hex for "SecretUser" ("53 65 63 72")
+    assert!(md.contains("86 00 01 00 0a 53 65 63 72"));
+    assert!(md.contains("## 4. Initial Handshake & Login Sequence"));
+    assert!(md.contains("Showing first 6 of "));
+    assert!(!md.contains("\n7. "));
+
+    // First-seen order: 0x0001 (C->S) appears before 0x002b (S->C) in the table
+    let idx_login = md.find("| `C->S` | `0x0001` (1) |").unwrap();
+    let idx_s2c = md.find("| `S->C` | `0x002b` (43) |").unwrap();
+    assert!(idx_login < idx_s2c);
+
+    // 2) Invoke `knox-proxy inspect <file> --report --redact --limit 40`
+    let red_out = std::process::Command::new(bin)
+        .args([
+            "inspect",
+            summary.capture_path.to_str().unwrap(),
+            "--report",
+            "--redact",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        red_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&red_out.stderr)
+    );
+    let md_redacted = String::from_utf8(red_out.stdout).unwrap();
+    assert!(md_redacted.contains("Redaction:** enabled"));
+    // "SecretUser" (10 chars) is masked as XX while 0x86 header and short "OK" (4f 4b) stay intact
+    assert!(md_redacted.contains("86 00 01 00 0a XX XX XX XX XX XX XX XX XX XX 00 4f 4b 00"));
+    assert!(!md_redacted.contains("53 65 63 72"));
+    // Unknown UDP "TestHost" (8 chars) is also masked
+    assert!(md_redacted.contains("5a 01 XX XX XX XX XX XX XX XX"));
+    assert!(!md_redacted.contains("54 65 73 74"));
 
     let _ = fs::remove_dir_all(&capture_dir);
 }

@@ -15,6 +15,15 @@ use knox_raknet::{
 
 use crate::capture::{CaptureHeader, CaptureReader, PortTag, ProxyError};
 
+/// Maximum payload bytes included in `--report` hex previews.
+pub const REPORT_PREVIEW_BYTES: usize = 24;
+
+/// Default maximum number of chronological events shown in `--report` sequence section.
+pub const DEFAULT_REPORT_LIMIT: usize = 40;
+
+const REDACT_MIN_ASCII_RUN: usize = 4;
+const MAX_UNKNOWN_REPORT_SAMPLES: usize = 32;
+
 /// Direction filter for `knox-proxy inspect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum DirectionFilter {
@@ -41,6 +50,9 @@ pub struct InspectOptions {
     pub summary: bool,
     pub timeline: bool,
     pub raw_udp: bool,
+    pub report: bool,
+    pub limit: usize,
+    pub redact: bool,
     pub packet_id: Option<u16>,
     pub direction: DirectionFilter,
     pub hex: bool,
@@ -53,6 +65,9 @@ impl Default for InspectOptions {
             summary: true,
             timeline: false,
             raw_udp: false,
+            report: false,
+            limit: DEFAULT_REPORT_LIMIT,
+            redact: false,
             packet_id: None,
             direction: DirectionFilter::Both,
             hex: false,
@@ -62,10 +77,10 @@ impl Default for InspectOptions {
 }
 
 impl InspectOptions {
-    /// Summary is shown if explicitly requested or when neither `--timeline` nor `--raw-udp` is set.
+    /// Summary is shown if explicitly requested or when no other output mode is selected.
     #[must_use]
     pub const fn show_summary(&self) -> bool {
-        self.summary || (!self.timeline && !self.raw_udp)
+        self.summary || (!self.timeline && !self.raw_udp && !self.report)
     }
 }
 
@@ -76,6 +91,12 @@ pub struct PzPacketStats {
     pub min_len: usize,
     pub max_len: usize,
     pub total_len: u64,
+    pub first_delta_us: u64,
+    pub first_seen_seq: u64,
+    pub first_sample: [u8; REPORT_PREVIEW_BYTES],
+    pub first_sample_len: u8,
+    pub first_sample_full_len: usize,
+    pub first_sample_redact_mask: u32,
 }
 
 impl PzPacketStats {
@@ -86,13 +107,33 @@ impl PzPacketStats {
         self.total_len = self.total_len.saturating_add(len as u64);
     }
 
-    fn first(len: usize) -> Self {
+    fn first(delta_us: u64, first_seen_seq: u64, payload: &[u8]) -> Self {
+        let mut first_sample = [0u8; REPORT_PREVIEW_BYTES];
+        let copy_len = payload.len().min(REPORT_PREVIEW_BYTES);
+        if let (Some(dst), Some(src)) = (first_sample.get_mut(..copy_len), payload.get(..copy_len))
+        {
+            dst.copy_from_slice(src);
+        }
         Self {
             count: 1,
-            min_len: len,
-            max_len: len,
-            total_len: len as u64,
+            min_len: payload.len(),
+            max_len: payload.len(),
+            total_len: payload.len() as u64,
+            first_delta_us: delta_us,
+            first_seen_seq,
+            first_sample,
+            first_sample_len: copy_len as u8,
+            first_sample_full_len: payload.len(),
+            // Preserve the 3-byte 0x86 header; redact ASCII runs inside the packet body.
+            first_sample_redact_mask: compute_preview_redact_mask(payload, 3),
         }
+    }
+
+    /// Returns the recorded prefix bytes (up to 24 bytes) of the first seen sample.
+    #[must_use]
+    pub fn first_sample_bytes(&self) -> &[u8] {
+        let len = usize::from(self.first_sample_len).min(REPORT_PREVIEW_BYTES);
+        self.first_sample.get(..len).unwrap_or(&[])
     }
 
     #[must_use]
@@ -103,6 +144,43 @@ impl PzPacketStats {
             self.total_len as f64 / self.count as f64
         }
     }
+}
+
+/// Observed `OpenConnectionReply1` negotiation parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply1Finding {
+    pub mtu_size: u16,
+    pub use_security: bool,
+}
+
+/// Observed `OpenConnectionReply2` negotiation parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply2Finding {
+    pub mtu_size: u16,
+    pub use_encryption: bool,
+}
+
+/// Sample of an unknown / non-RakNet UDP datagram captured in the trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownUdpFinding {
+    pub delta_us: u64,
+    pub port_tag: PortTag,
+    pub direction: PacketDirection,
+    pub header: u8,
+    pub raw_len: usize,
+    pub preview: Vec<u8>,
+    pub preview_redact_mask: u32,
+}
+
+/// Summary of RakNet handshake parameters observed during capture inspection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandshakeFindings {
+    pub protocol_versions: Vec<u8>,
+    pub incompatible_protocol_versions: Vec<u8>,
+    pub reply1: Vec<Reply1Finding>,
+    pub reply2: Vec<Reply2Finding>,
+    pub new_incoming_address_counts: Vec<usize>,
+    pub unknown_samples: Vec<UnknownUdpFinding>,
 }
 
 /// Occurrence summary for one RakNet handshake or control milestone.
@@ -180,9 +258,12 @@ pub struct InspectionReport {
     pub split_evicted: u64,
     pub split_in_flight: usize,
     pub milestones: BTreeMap<&'static str, MilestoneStat>,
+    pub handshake: HandshakeFindings,
     pub c2s_pz_packets: BTreeMap<u16, PzPacketStats>,
     pub s2c_pz_packets: BTreeMap<u16, PzPacketStats>,
     pub timeline: Vec<TimelineEntry>,
+    pub report_events: Vec<TimelineEntry>,
+    pub report_total_events: u64,
     pub raw_udp: Vec<RawUdpEntry>,
 }
 
@@ -197,6 +278,7 @@ pub fn inspect_capture(
     let max_split = RakNetConfig::default().max_split_packet_bytes;
     let mut decoders = DirectionDecoders::new(max_split);
     let base_instant = Instant::now();
+    let mut next_pz_seq = 0u64;
 
     let mut report = InspectionReport {
         capture_path: path.to_path_buf(),
@@ -219,9 +301,12 @@ pub fn inspect_capture(
         split_evicted: 0,
         split_in_flight: 0,
         milestones: BTreeMap::new(),
+        handshake: HandshakeFindings::default(),
         c2s_pz_packets: BTreeMap::new(),
         s2c_pz_packets: BTreeMap::new(),
         timeline: Vec::new(),
+        report_events: Vec::new(),
+        report_total_events: 0,
         raw_udp: Vec::new(),
     };
 
@@ -264,30 +349,43 @@ pub fn inspect_capture(
         match decoder.decode_at(&record.payload, logical_now) {
             Ok(DecodedDatagram::Offline(offline)) => {
                 record_milestone(&mut report.milestones, offline.name(), record.delta_us);
-                if options.timeline
-                    && options.packet_id.is_none()
-                    && options.direction.matches(record.direction)
-                {
-                    report.timeline.push(TimelineEntry {
-                        delta_us: record.delta_us,
-                        port_tag: record.port_tag,
-                        direction: record.direction,
-                        kind: TimelineKind::Offline(offline),
-                    });
+                record_offline_finding(&mut report.handshake, &offline);
+                if options.packet_id.is_none() && options.direction.matches(record.direction) {
+                    push_event(
+                        &mut report,
+                        options,
+                        record.delta_us,
+                        record.port_tag,
+                        record.direction,
+                        TimelineKind::Offline(offline),
+                    );
                 }
             }
             Ok(DecodedDatagram::Ack { .. } | DecodedDatagram::Nack { .. }) => {}
             Ok(DecodedDatagram::Unknown { header, raw_len }) => {
-                if options.timeline
-                    && options.packet_id.is_none()
-                    && options.direction.matches(record.direction)
-                {
-                    report.timeline.push(TimelineEntry {
+                if report.handshake.unknown_samples.len() < MAX_UNKNOWN_REPORT_SAMPLES {
+                    let preview_len = record.payload.len().min(REPORT_PREVIEW_BYTES);
+                    let preview = record.payload.get(..preview_len).unwrap_or(&[]).to_vec();
+                    let preview_redact_mask = compute_preview_redact_mask(&record.payload, 0);
+                    report.handshake.unknown_samples.push(UnknownUdpFinding {
                         delta_us: record.delta_us,
                         port_tag: record.port_tag,
                         direction: record.direction,
-                        kind: TimelineKind::Unknown { header, raw_len },
+                        header,
+                        raw_len,
+                        preview,
+                        preview_redact_mask,
                     });
+                }
+                if options.packet_id.is_none() && options.direction.matches(record.direction) {
+                    push_event(
+                        &mut report,
+                        options,
+                        record.delta_us,
+                        record.port_tag,
+                        record.direction,
+                        TimelineKind::Unknown { header, raw_len },
+                    );
                 }
             }
             Ok(DecodedDatagram::Data { frames, .. }) => {
@@ -295,20 +393,24 @@ pub fn inspect_capture(
                     match frame.message {
                         DecodedMessage::Control(ctrl) => {
                             record_milestone(&mut report.milestones, ctrl.name(), record.delta_us);
-                            if options.timeline
-                                && options.packet_id.is_none()
+                            record_control_finding(&mut report.handshake, &ctrl);
+                            if options.packet_id.is_none()
                                 && options.direction.matches(record.direction)
                             {
-                                report.timeline.push(TimelineEntry {
-                                    delta_us: record.delta_us,
-                                    port_tag: record.port_tag,
-                                    direction: record.direction,
-                                    kind: TimelineKind::Control(ctrl),
-                                });
+                                push_event(
+                                    &mut report,
+                                    options,
+                                    record.delta_us,
+                                    record.port_tag,
+                                    record.direction,
+                                    TimelineKind::Control(ctrl),
+                                );
                             }
                         }
                         DecodedMessage::Application(payload) => {
                             if let Some(pz_id) = extract_pz_packet_id(&payload) {
+                                let seq = next_pz_seq;
+                                next_pz_seq = next_pz_seq.saturating_add(1);
                                 let table = match record.direction {
                                     PacketDirection::ClientToServer => &mut report.c2s_pz_packets,
                                     PacketDirection::ServerToClient => &mut report.s2c_pz_packets,
@@ -316,58 +418,59 @@ pub fn inspect_capture(
                                 table
                                     .entry(pz_id)
                                     .and_modify(|s| s.record(payload.len()))
-                                    .or_insert_with(|| PzPacketStats::first(payload.len()));
+                                    .or_insert_with(|| {
+                                        PzPacketStats::first(record.delta_us, seq, &payload)
+                                    });
 
                                 let id_matches = options.packet_id.is_none_or(|want| want == pz_id);
-                                if options.timeline
-                                    && id_matches
-                                    && options.direction.matches(record.direction)
-                                {
-                                    report.timeline.push(TimelineEntry {
-                                        delta_us: record.delta_us,
-                                        port_tag: record.port_tag,
-                                        direction: record.direction,
-                                        kind: TimelineKind::PzPacket {
+                                if id_matches && options.direction.matches(record.direction) {
+                                    push_event(
+                                        &mut report,
+                                        options,
+                                        record.delta_us,
+                                        record.port_tag,
+                                        record.direction,
+                                        TimelineKind::PzPacket {
                                             packet_id: pz_id,
                                             was_split: frame.was_split,
                                             split_parts: frame.split_parts,
                                             payload,
                                         },
-                                    });
+                                    );
                                 }
-                            } else if options.timeline
-                                && options.packet_id.is_none()
+                            } else if options.packet_id.is_none()
                                 && options.direction.matches(record.direction)
                             {
-                                report.timeline.push(TimelineEntry {
-                                    delta_us: record.delta_us,
-                                    port_tag: record.port_tag,
-                                    direction: record.direction,
-                                    kind: TimelineKind::ApplicationOther {
+                                push_event(
+                                    &mut report,
+                                    options,
+                                    record.delta_us,
+                                    record.port_tag,
+                                    record.direction,
+                                    TimelineKind::ApplicationOther {
                                         was_split: frame.was_split,
                                         split_parts: frame.split_parts,
                                         payload,
                                     },
-                                });
+                                );
                             }
                         }
                     }
                 }
             }
             Err(err) => {
-                if options.timeline
-                    && options.packet_id.is_none()
-                    && options.direction.matches(record.direction)
-                {
-                    report.timeline.push(TimelineEntry {
-                        delta_us: record.delta_us,
-                        port_tag: record.port_tag,
-                        direction: record.direction,
-                        kind: TimelineKind::DecodeError {
+                if options.packet_id.is_none() && options.direction.matches(record.direction) {
+                    push_event(
+                        &mut report,
+                        options,
+                        record.delta_us,
+                        record.port_tag,
+                        record.direction,
+                        TimelineKind::DecodeError {
                             message: err.to_string(),
                             raw_len: record.payload.len(),
                         },
-                    });
+                    );
                 }
             }
         }
@@ -404,7 +507,14 @@ pub fn extract_pz_packet_id(payload: &[u8]) -> Option<u16> {
 pub fn format_report(report: &InspectionReport, options: &InspectOptions) -> String {
     let mut out = String::new();
 
+    if options.report {
+        format_markdown_report_into(&mut out, report, options);
+    }
+
     if options.show_summary() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         format_summary(&mut out, report, options);
     }
 
@@ -423,6 +533,325 @@ pub fn format_report(report: &InspectionReport, options: &InspectOptions) -> Str
     }
 
     out
+}
+
+/// Formats an `InspectionReport` as a copy-pasteable Markdown analysis report.
+#[must_use]
+pub fn format_markdown_report(report: &InspectionReport, options: &InspectOptions) -> String {
+    let mut out = String::new();
+    format_markdown_report_into(&mut out, report, options);
+    out
+}
+
+fn format_markdown_report_into(
+    out: &mut String,
+    report: &InspectionReport,
+    options: &InspectOptions,
+) {
+    let h = &report.header;
+    let _ = writeln!(out, "# Knoxframe Capture Report\n");
+
+    let _ = writeln!(out, "## 1. Capture Overview\n");
+    let _ = writeln!(out, "- **File:** `{}`", report.capture_path.display());
+    let _ = writeln!(
+        out,
+        "- **Format / Build Version:** `.knoxcap v{}` / PZ `{}`",
+        h.format_version, h.target_build
+    );
+    let _ = writeln!(
+        out,
+        "- **Ports:** primary `{} -> {}`{}",
+        h.primary_listen_port,
+        h.primary_upstream_port,
+        if h.aux_listen_port != 0 || h.aux_upstream_port != 0 {
+            format!(", aux `{} -> {}`", h.aux_listen_port, h.aux_upstream_port)
+        } else {
+            String::new()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "- **Duration:** `{:.3} ms` (`{:.6} s`)",
+        report.duration_us as f64 / 1_000.0,
+        report.duration_us as f64 / 1_000_000.0
+    );
+    let _ = writeln!(
+        out,
+        "- **UDP Datagrams:** `total={}` (`C->S={}`, `S->C={}`, `pri={}`, `aux={}`, `bytes={}`)",
+        report.total_datagrams,
+        report.c2s_datagrams,
+        report.s2c_datagrams,
+        report.primary_datagrams,
+        report.aux_datagrams,
+        report.total_bytes
+    );
+    let _ = writeln!(
+        out,
+        "- **Split Reassembly:** `fragments={}`, `reassembled={}`, `duplicates={}`, `expired={}`, `evicted={}`, `in_flight={}`",
+        report.split_fragments_received,
+        report.split_packets_reassembled,
+        report.split_duplicates_ignored,
+        report.split_expired,
+        report.split_evicted,
+        report.split_in_flight
+    );
+    let _ = writeln!(
+        out,
+        "- **Reliability / Decode Errors:** `ACK={}`, `NACK={}`, `unknown={}`, `decode_errors={}`",
+        report.ack_datagrams, report.nack_datagrams, report.unknown_datagrams, report.decode_errors
+    );
+    if options.redact {
+        let _ = writeln!(
+            out,
+            "- **Redaction:** enabled (printable ASCII runs of length >= {REDACT_MIN_ASCII_RUN} masked)"
+        );
+    }
+
+    let _ = writeln!(out, "\n## 2. RakNet Handshake Findings\n");
+    let hs = &report.handshake;
+    let proto_str = if hs.protocol_versions.is_empty() {
+        "not observed".to_owned()
+    } else {
+        hs.protocol_versions
+            .iter()
+            .map(|v| format!("`{v}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let _ = writeln!(out, "- **Observed `protocol_version`:** {proto_str}");
+    if !hs.incompatible_protocol_versions.is_empty() {
+        let incompat = hs
+            .incompatible_protocol_versions
+            .iter()
+            .map(|v| format!("`{v}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "- **`IncompatibleProtocolVersion`:** {incompat}");
+    }
+
+    let reply1_str = if hs.reply1.is_empty() {
+        "not observed".to_owned()
+    } else {
+        hs.reply1
+            .iter()
+            .map(|r| format!("`mtu={}, use_security={}`", r.mtu_size, r.use_security))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let _ = writeln!(out, "- **`OpenConnectionReply1`:** {reply1_str}");
+
+    let reply2_str = if hs.reply2.is_empty() {
+        "not observed".to_owned()
+    } else {
+        hs.reply2
+            .iter()
+            .map(|r| format!("`mtu={}, use_encryption={}`", r.mtu_size, r.use_encryption))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let _ = writeln!(out, "- **`OpenConnectionReply2`:** {reply2_str}");
+
+    let nic_str = if hs.new_incoming_address_counts.is_empty() {
+        "not observed".to_owned()
+    } else {
+        hs.new_incoming_address_counts
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let _ = writeln!(
+        out,
+        "- **`NewIncomingConnection` address count:** {nic_str}"
+    );
+
+    if report.unknown_datagrams == 0 {
+        let _ = writeln!(out, "- **Unknown / Non-RakNet UDP Packets:** `0`");
+    } else {
+        let _ = writeln!(
+            out,
+            "- **Unknown / Non-RakNet UDP Packets:** `{}` (showing {} sample(s))",
+            report.unknown_datagrams,
+            hs.unknown_samples.len()
+        );
+        for sample in &hs.unknown_samples {
+            let preview = format_hex_preview(
+                &sample.preview,
+                sample.raw_len,
+                options.redact,
+                sample.preview_redact_mask,
+            );
+            let _ = writeln!(
+                out,
+                "  - `+{:.3}ms` `{}` `[{}]` header=`0x{:02x}` len=`{}` preview=`{}`",
+                sample.delta_us as f64 / 1_000.0,
+                dir_label(sample.direction),
+                sample.port_tag.label(),
+                sample.header,
+                sample.raw_len,
+                preview
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\n## 3. Observed `0x86` Packet Table\n");
+    let mut rows: Vec<(PacketDirection, u16, PzPacketStats)> = Vec::new();
+    if options.direction.matches(PacketDirection::ClientToServer) {
+        for (&id, &stat) in &report.c2s_pz_packets {
+            if options.packet_id.is_none_or(|want| want == id) {
+                rows.push((PacketDirection::ClientToServer, id, stat));
+            }
+        }
+    }
+    if options.direction.matches(PacketDirection::ServerToClient) {
+        for (&id, &stat) in &report.s2c_pz_packets {
+            if options.packet_id.is_none_or(|want| want == id) {
+                rows.push((PacketDirection::ServerToClient, id, stat));
+            }
+        }
+    }
+    rows.sort_by_key(|(dir, id, stat)| {
+        let dir_ord = match dir {
+            PacketDirection::ClientToServer => 0u8,
+            PacketDirection::ServerToClient => 1u8,
+        };
+        (stat.first_delta_us, stat.first_seen_seq, dir_ord, *id)
+    });
+
+    if rows.is_empty() {
+        let _ = writeln!(out, "_No `0x86` game packets observed._");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Dir | Packet ID (hex/dec) | Count | First Seen (ms) | Min..Max Len | First Sample Preview (up to 24 bytes hex) |"
+        );
+        let _ = writeln!(out, "| --- | --- | ---: | ---: | --- | --- |");
+        for (dir, id, stat) in rows {
+            let preview = format_hex_preview(
+                stat.first_sample_bytes(),
+                stat.first_sample_full_len,
+                options.redact,
+                stat.first_sample_redact_mask,
+            );
+            let _ = writeln!(
+                out,
+                "| `{}` | `0x{:04x}` ({}) | {} | {:.3} | {}..{} | `{}` |",
+                dir_label(dir),
+                id,
+                id,
+                stat.count,
+                stat.first_delta_us as f64 / 1_000.0,
+                stat.min_len,
+                stat.max_len,
+                preview
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\n## 4. Initial Handshake & Login Sequence\n");
+    let seq_events: &[TimelineEntry] = if !report.report_events.is_empty() || !options.timeline {
+        &report.report_events
+    } else {
+        let take = report.timeline.len().min(options.limit);
+        report.timeline.get(..take).unwrap_or(&[])
+    };
+
+    if seq_events.is_empty() {
+        let _ = writeln!(out, "_No significant protocol events captured._");
+    } else {
+        for (idx, entry) in seq_events.iter().enumerate() {
+            let num = idx + 1;
+            let ms = entry.delta_us as f64 / 1_000.0;
+            let dir = dir_label(entry.direction);
+            let port = entry.port_tag.label();
+            match &entry.kind {
+                TimelineKind::Offline(pkt) => {
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **Offline** `{}`",
+                        format_offline(pkt)
+                    );
+                }
+                TimelineKind::Control(ctrl) => {
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **Control** `{}`",
+                        format_control(ctrl)
+                    );
+                }
+                TimelineKind::PzPacket {
+                    packet_id,
+                    was_split,
+                    split_parts,
+                    payload,
+                } => {
+                    let split_note = if *was_split {
+                        format!(" `split={}`", split_parts.unwrap_or(0))
+                    } else {
+                        String::new()
+                    };
+                    let preview_len = payload.len().min(REPORT_PREVIEW_BYTES);
+                    let mask = compute_preview_redact_mask(payload, 3);
+                    let preview = format_hex_preview(
+                        payload.get(..preview_len).unwrap_or(&[]),
+                        payload.len(),
+                        options.redact,
+                        mask,
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **PZ `0x86`** `0x{packet_id:04x}` ({packet_id}) `len={}`{split_note} preview=`{preview}`",
+                        payload.len()
+                    );
+                }
+                TimelineKind::ApplicationOther {
+                    was_split,
+                    split_parts,
+                    payload,
+                } => {
+                    let first = payload.first().copied().unwrap_or(0);
+                    let split_note = if *was_split {
+                        format!(" `split={}`", split_parts.unwrap_or(0))
+                    } else {
+                        String::new()
+                    };
+                    let preview_len = payload.len().min(REPORT_PREVIEW_BYTES);
+                    let mask = compute_preview_redact_mask(payload, 0);
+                    let preview = format_hex_preview(
+                        payload.get(..preview_len).unwrap_or(&[]),
+                        payload.len(),
+                        options.redact,
+                        mask,
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **App** `first=0x{first:02x}` `len={}`{split_note} preview=`{preview}`",
+                        payload.len()
+                    );
+                }
+                TimelineKind::Unknown { header, raw_len } => {
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **Unknown UDP** `header=0x{header:02x}` `len={raw_len}`"
+                    );
+                }
+                TimelineKind::DecodeError { message, raw_len } => {
+                    let _ = writeln!(
+                        out,
+                        "{num}. `+{ms:.3}ms` `{dir}` `[{port}]` **DecodeError** `len={raw_len}` `{message}`"
+                    );
+                }
+            }
+        }
+        if report.report_total_events > seq_events.len() as u64 {
+            let _ = writeln!(
+                out,
+                "\n_Showing first {} of {} significant events (adjust with `--limit`)._",
+                seq_events.len(),
+                report.report_total_events
+            );
+        }
+    }
 }
 
 fn format_summary(out: &mut String, report: &InspectionReport, options: &InspectOptions) {
@@ -584,7 +1013,7 @@ fn format_timeline(out: &mut String, report: &InspectionReport, options: &Inspec
                     {
                         let _ = writeln!(out, "    hdr=[{b0:02x} {b1:02x} {b2:02x}]");
                     }
-                    format_hex_dump(out, payload, options.max_hex_bytes);
+                    format_hex_dump(out, payload, options.max_hex_bytes, options.redact, 3);
                 }
             }
             TimelineKind::ApplicationOther {
@@ -604,7 +1033,7 @@ fn format_timeline(out: &mut String, report: &InspectionReport, options: &Inspec
                     payload.len()
                 );
                 if options.hex {
-                    format_hex_dump(out, payload, options.max_hex_bytes);
+                    format_hex_dump(out, payload, options.max_hex_bytes, options.redact, 0);
                 }
             }
             TimelineKind::Unknown { header, raw_len } => {
@@ -636,7 +1065,13 @@ fn format_raw_udp(out: &mut String, report: &InspectionReport, options: &Inspect
             entry.payload.len()
         );
         if options.hex {
-            format_hex_dump(out, &entry.payload, options.max_hex_bytes);
+            format_hex_dump(
+                out,
+                &entry.payload,
+                options.max_hex_bytes,
+                options.redact,
+                0,
+            );
         }
     }
 }
@@ -728,22 +1163,40 @@ fn format_control(ctrl: &ConnectedControlPacket) -> String {
     }
 }
 
-fn format_hex_dump(out: &mut String, payload: &[u8], max_bytes: usize) {
+fn format_hex_dump(
+    out: &mut String,
+    payload: &[u8],
+    max_bytes: usize,
+    redact: bool,
+    redact_start_offset: usize,
+) {
     let shown_len = payload.len().min(max_bytes);
     let slice = payload.get(..shown_len).unwrap_or(&[]);
+    let redact_mask = if redact {
+        compute_redact_mask_vec(payload, shown_len, redact_start_offset)
+    } else {
+        Vec::new()
+    };
+
     for (row_idx, chunk) in slice.chunks(16).enumerate() {
         let offset = row_idx * 16;
         let _ = write!(out, "    {offset:04x}: ");
         for i in 0..16 {
             if let Some(&b) = chunk.get(i) {
-                let _ = write!(out, "{b:02x} ");
+                if redact && redact_mask.get(offset + i).copied().unwrap_or(false) {
+                    out.push_str("XX ");
+                } else {
+                    let _ = write!(out, "{b:02x} ");
+                }
             } else {
                 out.push_str("   ");
             }
         }
         out.push('|');
-        for &b in chunk {
-            if b.is_ascii_graphic() || b == b' ' {
+        for (i, &b) in chunk.iter().enumerate() {
+            if redact && redact_mask.get(offset + i).copied().unwrap_or(false) {
+                out.push('*');
+            } else if is_printable_ascii(b) {
                 out.push(char::from(b));
             } else {
                 out.push('.');
@@ -756,6 +1209,170 @@ fn format_hex_dump(out: &mut String, payload: &[u8], max_bytes: usize) {
             out,
             "    ... ({} more bytes omitted)",
             payload.len() - shown_len
+        );
+    }
+}
+
+#[inline]
+const fn is_printable_ascii(b: u8) -> bool {
+    b.is_ascii_graphic() || b == b' '
+}
+
+fn compute_redact_mask_vec(payload: &[u8], shown_len: usize, start_offset: usize) -> Vec<bool> {
+    let shown = shown_len.min(payload.len());
+    let mut mask = vec![false; shown];
+    if start_offset >= shown {
+        return mask;
+    }
+
+    // Scan up to REDACT_MIN_ASCII_RUN - 1 bytes past `shown` so runs straddling the preview
+    // boundary are still detected and masked.
+    let scan_end = payload
+        .len()
+        .min(shown.saturating_add(REDACT_MIN_ASCII_RUN - 1));
+    let mut idx = start_offset;
+    while idx < scan_end {
+        if !payload.get(idx).copied().is_some_and(is_printable_ascii) {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < scan_end && payload.get(idx).copied().is_some_and(is_printable_ascii) {
+            idx += 1;
+        }
+        if idx - run_start >= REDACT_MIN_ASCII_RUN {
+            let mark_end = idx.min(shown);
+            if let Some(target) = mask.get_mut(run_start..mark_end) {
+                target.fill(true);
+            }
+        }
+    }
+    mask
+}
+
+fn compute_preview_redact_mask(payload: &[u8], start_offset: usize) -> u32 {
+    let mask = compute_redact_mask_vec(payload, REPORT_PREVIEW_BYTES, start_offset);
+    let mut bits = 0u32;
+    for (idx, &redacted) in mask.iter().enumerate() {
+        if redacted && idx < 32 {
+            bits |= 1u32 << idx;
+        }
+    }
+    bits
+}
+
+fn format_hex_preview(sample: &[u8], full_len: usize, redact: bool, redact_mask: u32) -> String {
+    let mut out = String::with_capacity(sample.len().saturating_mul(3) + 4);
+    for (idx, &b) in sample.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if redact && idx < 32 && ((redact_mask >> idx) & 1) != 0 {
+            out.push_str("XX");
+        } else {
+            let _ = write!(out, "{b:02x}");
+        }
+    }
+    if full_len > sample.len() {
+        out.push_str(" ...");
+    }
+    out
+}
+
+fn push_event(
+    report: &mut InspectionReport,
+    options: &InspectOptions,
+    delta_us: u64,
+    port_tag: PortTag,
+    direction: PacketDirection,
+    kind: TimelineKind,
+) {
+    let want_report = options.report;
+    if want_report {
+        report.report_total_events = report.report_total_events.saturating_add(1);
+    }
+    let store_report = want_report && report.report_events.len() < options.limit;
+
+    match (options.timeline, store_report) {
+        (true, true) => {
+            let entry = TimelineEntry {
+                delta_us,
+                port_tag,
+                direction,
+                kind,
+            };
+            report.report_events.push(entry.clone());
+            report.timeline.push(entry);
+        }
+        (true, false) => {
+            report.timeline.push(TimelineEntry {
+                delta_us,
+                port_tag,
+                direction,
+                kind,
+            });
+        }
+        (false, true) => {
+            report.report_events.push(TimelineEntry {
+                delta_us,
+                port_tag,
+                direction,
+                kind,
+            });
+        }
+        (false, false) => {}
+    }
+}
+
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn record_offline_finding(findings: &mut HandshakeFindings, pkt: &OfflinePacket) {
+    match pkt {
+        OfflinePacket::OpenConnectionRequest1(p) => {
+            push_unique(&mut findings.protocol_versions, p.protocol_version);
+        }
+        OfflinePacket::IncompatibleProtocolVersion(p) => {
+            push_unique(
+                &mut findings.incompatible_protocol_versions,
+                p.protocol_version,
+            );
+        }
+        OfflinePacket::OpenConnectionReply1(p) => {
+            push_unique(
+                &mut findings.reply1,
+                Reply1Finding {
+                    mtu_size: p.mtu_size,
+                    use_security: p.use_security,
+                },
+            );
+        }
+        OfflinePacket::OpenConnectionReply2(p) => {
+            push_unique(
+                &mut findings.reply2,
+                Reply2Finding {
+                    mtu_size: p.mtu_size,
+                    use_encryption: p.use_encryption,
+                },
+            );
+        }
+        OfflinePacket::UnconnectedPing(_)
+        | OfflinePacket::UnconnectedPong(_)
+        | OfflinePacket::OpenConnectionRequest2(_) => {}
+    }
+}
+
+fn record_control_finding(findings: &mut HandshakeFindings, ctrl: &ConnectedControlPacket) {
+    if let ConnectedControlPacket::NewIncomingConnection {
+        internal_addresses, ..
+    } = ctrl
+    {
+        push_unique(
+            &mut findings.new_incoming_address_counts,
+            internal_addresses.len(),
         );
     }
 }
@@ -887,5 +1504,34 @@ mod tests {
         assert_eq!(parse_packet_id("0X0007").unwrap(), 7);
         assert!(parse_packet_id("0x10000").is_err());
         assert!(parse_packet_id("abc").is_err());
+    }
+
+    #[test]
+    fn redacts_printable_ascii_runs_of_len_4_or_more_in_hex_and_ascii() {
+        let mut payload = vec![0x86, 0x00, 0x01, 0x00, 0x05];
+        payload.extend_from_slice(b"Alice");
+        payload.extend_from_slice(&[0x00, b'O', b'K', 0x00]);
+
+        let mask = compute_preview_redact_mask(&payload, 3);
+        let preview = format_hex_preview(&payload, payload.len(), true, mask);
+        assert_eq!(preview, "86 00 01 00 05 XX XX XX XX XX 00 4f 4b 00");
+
+        let mut dump = String::new();
+        format_hex_dump(&mut dump, &payload, 32, true, 3);
+        assert!(dump.contains("86 00 01 00 05 XX XX XX XX XX 00 4f 4b 00"));
+        assert!(dump.contains("|.....*****.OK.|"));
+        assert!(!dump.contains("Alice"));
+    }
+
+    #[test]
+    fn redaction_detects_ascii_runs_straddling_24_byte_preview_boundary() {
+        let mut payload = vec![0x86, 0x00, 0x02];
+        payload.extend_from_slice(&[0x00; 19]); // indices 3..22
+        payload.extend_from_slice(b"SecretPath"); // indices 22..32 (straddles byte 24)
+
+        let mask = compute_preview_redact_mask(&payload, 3);
+        let preview = format_hex_preview(&payload[..24], payload.len(), true, mask);
+        assert!(preview.ends_with("00 XX XX ..."));
+        assert!(!preview.contains("53 65"));
     }
 }
