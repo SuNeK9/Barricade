@@ -4,7 +4,7 @@
 .DESCRIPTION
     Auto-detects Project Zomboid (and Dedicated Server) from Steam libraries,
     creates clean isolated profile directories under SandboxDir, generates
-    vanilla knox_ref.ini / client options.ini, and writes a clean launcher JSON
+    vanilla barricade_ref.ini / client options.ini, and writes a clean launcher JSON
     when mod JVM injections (e.g. -agentlib:zbNative / -javaagent:) are present.
     Never modifies %USERPROFILE%\Zomboid, Steam Workshop, or Steam install files.
 #>
@@ -20,13 +20,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
-        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    if (-not [string]::IsNullOrWhiteSpace($env:BARRICADE_SANDBOX_DIR)) {
+        $SandboxDir = $env:BARRICADE_SANDBOX_DIR
     } else {
         $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
         $repoParent = Split-Path -Parent $repoRootForSandbox
         $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-            Join-Path $repoParent 'Knoxframe-pz-clean'
+            Join-Path $repoParent 'Barricade-pz-clean'
         } else {
             ''
         }
@@ -131,7 +131,7 @@ function Find-SteamAppDir {
     return $null
 }
 
-Write-Host '=== Knoxframe Clean Vanilla PZ 42.23 Sandbox Setup ===' -ForegroundColor Cyan
+Write-Host '=== Barricade Clean Vanilla PZ 42.23 Sandbox Setup ===' -ForegroundColor Cyan
 
 $steamLibraries = @(Get-SteamLibraries)
 
@@ -200,7 +200,7 @@ if ($ResetWorld) {
     }
 }
 
-$serverIniPath = Join-Path $serverIniDir 'knox_ref.ini'
+$serverIniPath = Join-Path $serverIniDir 'barricade_ref.ini'
 $serverIniWritten = $false
 if ($ResetWorld -or -not (Test-Path -LiteralPath $serverIniPath)) {
     $serverIniContent = @(

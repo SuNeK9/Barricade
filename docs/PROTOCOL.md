@@ -1,6 +1,6 @@
 # Project Zomboid Build `42.23.0` Clean-Room Wire Protocol Specification
 
-Verified against a full local `-nosteam` live capture (`b4223_m1_flow.knoxcap`, PZ `42.23.0`, `9,265` UDP datagrams, `9,422` significant decoded events, `167/167` split reassemblies, `decode_errors=0`, `unknown=0`) and cross-checked against the historical `archive/b42.22-proto` baseline.
+Verified against a full local `-nosteam` live capture (`b4223_m1_flow.barricadecap`, PZ `42.23.0`, `9,265` UDP datagrams, `9,422` significant decoded events, `167/167` split reassemblies, `decode_errors=0`, `unknown=0`) and cross-checked against the historical `archive/b42.22-proto` baseline.
 
 All offsets in packet tables are relative to byte `0` of the decoded RakNet application payload (including the 3-byte `0x86` header for game packets) unless stated otherwise. All multi-byte integers and IEEE-754 floats in the PZ application layer are **Big-Endian** (`BE`).
 
@@ -591,7 +591,7 @@ Server responds with one or more `0x007d` (`AddInventoryItemToContainer`) packet
 
 | Area | Build `42.22` (`archive/b42.22-proto`) | Verified Build `42.23.0` Live Capture | Impact |
 | --- | --- | --- | --- |
-| `UnconnectedPong` (`0x1c`) | Assumed `>= 35` bytes (`u16` MOTD length always present) | **Exact `33` bytes** when MOTD is empty (no `0x0000` length prefix) | Caused `3` decode errors in `knox-raknet`; servers must emit `33B` for empty MOTD so stock `42.23.0` clients recognize the server. |
+| `UnconnectedPong` (`0x1c`) | Assumed `>= 35` bytes (`u16` MOTD length always present) | **Exact `33` bytes** when MOTD is empty (no `0x0000` length prefix) | Caused `3` decode errors in `barricade-raknet`; servers must emit `33B` for empty MOTD so stock `42.23.0` clients recognize the server. |
 | WorldVersion | `251` (`0x000000fb`) | **`253` (`0x000000fd`)** | Confirmed in `ConnectionDetails` (`"SAND"`), decompressed `SentChunk` (`0x0028`), and `IsoRegionServerPacket` (`0x00c1`). |
 | `PlayerConnect` (`0x0006`) | `6` bytes (`slot: u8, range: u8=19, extra_flags: u8=0`) | **`5` bytes (`slot: u8, range: u8=13`)** | Trailing `extra_info_flags` byte removed; default local grid narrowed from `19×19` to `13×13` (`169` chunks in `0x00d8`). |
 | Max `PacketType` ordinal | `302` (`0x012e`, 303 enum entries) | **At least `304` (`0x0130`)** | New `S->C` `0x0130` (`57B`, `online_id: i16 + Role`) sent immediately after `ConnectedPlayer` (`0x0007`). |
@@ -605,7 +605,7 @@ Server responds with one or more `0x007d` (`AddInventoryItemToContainer`) packet
 
 ## 8. Verified Build `42.23.0` `.tiles` Format & `WorldVersion 253` Interactive Object Layouts
 
-Verified empirically against all 7 vanilla `.tiles` files in `media/tile_definitions/` and `1,344` live `WorldVersion 253` chunks in `server-ref/Saves/Multiplayer/knox_ref/map/`.
+Verified empirically against all 7 vanilla `.tiles` files in `media/tile_definitions/` and `1,344` live `WorldVersion 253` chunks in `server-ref/Saves/Multiplayer/barricade_ref/map/`.
 
 ### 8.1 Build `42.23.0` `.tiles` (`tdef`) Binary Layout & `sprite_id` Formula
 
@@ -697,7 +697,7 @@ All fields are Big-Endian. Every serialized `IsoGridSquare` object starts with `
 
 ## 9. Milestone 2 Recon (Chat, Player Disconnect/Despawn & Time/Climate Sync)
 
-Clean-room wire findings verified from `1798593222_b4223_m1_flow.knoxcap` (`355.55 s` single-player Build `42.23.0` session) and cross-checked against `archive/b42.22-proto`. Items not exercised in the single-player capture are explicitly flagged as requiring a 2-player live capture.
+Clean-room wire findings verified from `1798593222_b4223_m1_flow.barricadecap` (`355.55 s` single-player Build `42.23.0` session) and cross-checked against `archive/b42.22-proto`. Items not exercised in the single-player capture are explicitly flagged as requiring a 2-player live capture.
 
 ### 9.1 Chat Bootstrap & Message Flow
 
@@ -711,7 +711,7 @@ Immediately after `C->S` `0x0006` (`PlayerConnect`), the vanilla Build `42.23.0`
 | 12 | `0x0115` (`277`) `PlayerConnectedToChat` | `S->C` | `3` | Empty body (`86 01 15`); unlocks the client chat UI |
 
 - **Live Chat Message Packet IDs (`archive/b42.22-proto` cross-check — needs live 2-player chat capture):**
-  Because `InitPlayerChat` (`269`), `PlayerJoinChat` (`270`), `AddChatTab` (`275`), and `PlayerConnectedToChat` (`277`) kept identical ordinals between Build `42.22` and Build `42.23.0`, the chat messaging ordinals from `archive/b42.22-proto` are strong candidates, but **no player chat messages were sent in `1798593222_b4223_m1_flow.knoxcap` — wire payload layouts require a live 2-player chat capture**:
+  Because `InitPlayerChat` (`269`), `PlayerJoinChat` (`270`), `AddChatTab` (`275`), and `PlayerConnectedToChat` (`277`) kept identical ordinals between Build `42.22` and Build `42.23.0`, the chat messaging ordinals from `archive/b42.22-proto` are strong candidates, but **no player chat messages were sent in `1798593222_b4223_m1_flow.barricadecap` — wire payload layouts require a live 2-player chat capture**:
   - `0x010f` (`271`) — `PlayerLeaveChat` *(unobserved in `42.23.0`; needs live capture)*
   - `0x0110` (`272`) — `ChatMessageFromPlayer` (`C->S`, candidate ID; **needs live 2-player chat capture**)
   - `0x0111` (`273`) — `ChatMessageToPlayer` (`S->C`, candidate ID; **needs live 2-player chat capture**)
@@ -721,16 +721,16 @@ Immediately after `C->S` `0x0006` (`PlayerConnect`), the vanilla Build `42.23.0`
 
 ### 9.2 Player Disconnect & Remote Despawn
 
-- **Verified client-initiated disconnect (`1798593222_b4223_m1_flow.knoxcap`, event `#9422` at `+355.532331 s`):**
+- **Verified client-initiated disconnect (`1798593222_b4223_m1_flow.barricadecap`, event `#9422` at `+355.532331 s`):**
   The disconnecting client sends RakNet connected control **`0x15` (`DisconnectionNotification`)** with no preceding PZ `0x86` quit packet.
 - **Server-to-observer remote player removal (`RemovePlayerFromWorld` / `PlayerDisconnect`) — NEEDS 2-PLAYER LIVE CAPTURE:**
-  - Because `1798593222_b4223_m1_flow.knoxcap` is a single-player capture, no second observer remained connected after `#9422` to receive a remote-player removal broadcast.
+  - Because `1798593222_b4223_m1_flow.barricadecap` is a single-player capture, no second observer remained connected after `#9422` to receive a remote-player removal broadcast.
   - Cross-check of `archive/b42.22-proto` (`PacketTypes$PacketType`, `303` entries) shows `0x0069` (`105` `PlayerTimeout`), `0x006c` (`108` `ServerQuit`), `0x0073` (`115` `Kicked`), and `0x0016` (`22` `PlayerDeath`), with no entry literally named `RemovePlayerFromWorld` or `PlayerDisconnect` in `42.22`.
-  - **Action required before M2 implementation:** Record a 2-player capture via `knox-proxy` (Slot 1 observing while Slot 2 disconnects cleanly and on timeout) to confirm the exact `S->C` despawn packet ID and payload (including whether `0x0069 PlayerTimeout`, a `ScoreboardUpdate`/`ConnectedPlayer` update, or a new `> 0x012e` ordinal is emitted).
+  - **Action required before M2 implementation:** Record a 2-player capture via `barricade-proxy` (Slot 1 observing while Slot 2 disconnects cleanly and on timeout) to confirm the exact `S->C` despawn packet ID and payload (including whether `0x0069 PlayerTimeout`, a `ScoreboardUpdate`/`ConnectedPlayer` update, or a new `> 0x012e` ordinal is emitted).
 
 ### 9.3 Time & Weather / Climate Sync Cadence
 
-Verified across the `355.55 s` live Build `42.23.0` session (`1798593222_b4223_m1_flow.knoxcap`):
+Verified across the `355.55 s` live Build `42.23.0` session (`1798593222_b4223_m1_flow.barricadecap`):
 
 | Packet ID (hex/dec) | Dir | Count | Len | Observed Cadence | Verified Key Fields |
 | --- | --- | ---: | ---: | --- | --- |
@@ -745,9 +745,9 @@ Verified across the `355.55 s` live Build `42.23.0` session (`1798593222_b4223_m
 ## 10. Complete Build `42.23.0` `InventoryItem` Class Wire Matrix, `ContainerID 0x09` & `BodyPart` Muscle Strain
 
 Empirical clean-room findings verified READ-ONLY across:
-- ALL `377` `0x007D` (`AddInventoryItemToContainer`) packets in `1798593222_b4223_m1_flow.knoxcap` (`1,405` item blobs, `0` parse errors; `ContainerID` counts: `0x04`: `364`, `0x07`: `10`, `0x01`: `2`, `0x00`: `1`; `100%` of sampled `ItemVisual` entries matched `WorldDictionaryReadable.lua` registry IDs).
-- `1,040/1,344` fully parsed `WorldVersion 253` chunks under `server-ref/Saves/Multiplayer/knox_ref/map/` (`2,371` item stacks), plus targeted signature scans across all `1,344` chunks (`13` `Moveable` blobs, `12` unique) and `server-ref/vehicles.db` (`2` `MapItem` blobs).
-- `0x0005` `CreatePlayerResponse` (`3,824` bytes) vs `server-ref/Saves/Multiplayer/knox_ref/players.db` (`5,264` bytes).
+- ALL `377` `0x007D` (`AddInventoryItemToContainer`) packets in `1798593222_b4223_m1_flow.barricadecap` (`1,405` item blobs, `0` parse errors; `ContainerID` counts: `0x04`: `364`, `0x07`: `10`, `0x01`: `2`, `0x00`: `1`; `100%` of sampled `ItemVisual` entries matched `WorldDictionaryReadable.lua` registry IDs).
+- `1,040/1,344` fully parsed `WorldVersion 253` chunks under `server-ref/Saves/Multiplayer/barricade_ref/map/` (`2,371` item stacks), plus targeted signature scans across all `1,344` chunks (`13` `Moveable` blobs, `12` unique) and `server-ref/vehicles.db` (`2` `MapItem` blobs).
+- `0x0005` `CreatePlayerResponse` (`3,824` bytes) vs `server-ref/Saves/Multiplayer/barricade_ref/players.db` (`5,264` bytes).
 
 Zero copyrighted game assets or raw save blobs are embedded below.
 
@@ -837,11 +837,11 @@ Complete `ContainerID` wire table (extends Section 6.3):
 | `0x07` | `PlayerInventory` | `3` bytes | `player_online_id: i16 BE` |
 | **`0x09`** | **`Ground` (drop target)** | **`11` bytes** | **`x: i32 BE`, `y: i32 BE`, `z: i8`, `flags: u8 (0x00)`** |
 
-Resulting `0x0078` `ItemTransaction` frame sizes for `PlayerInventory (3B) <-> Ground (11B)`: `30`B `C->S`, `38`B `S->C` (matching `knox-protocol` `ContainerId::Ground` on `main`).
+Resulting `0x0078` `ItemTransaction` frame sizes for `PlayerInventory (3B) <-> Ground (11B)`: `30`B `C->S`, `38`B `S->C` (matching `barricade-protocol` `ContainerId::Ground` on `main`).
 
 ### 10.4 `0x0005` `CreatePlayerResponse` `BodyPart.stiffness` (`Muscle Strain`) Offset
 
-In the reference `3,824`B `0x0005` `S->C` packet (`1798593222_b4223_m1_flow.knoxcap`), `BodyDamage` starts immediately after the root `ItemContainer` at packet offset `0x03d9` (`985`):
+In the reference `3,824`B `0x0005` `S->C` packet (`1798593222_b4223_m1_flow.barricadecap`), `BodyDamage` starts immediately after the root `ItemContainer` at packet offset `0x03d9` (`985`):
 
 - `BodyDamage + 0..106`: `looted: u8 (0)`, `capacity: i32 BE (50)`, `asleep: u8 (0)`, `wake_time: f32 BE (-1.0)`, `stats: [f32 BE; 24]` (`96`B; fresh defaults: `stat[3]=1.0`, `stat[10]=1.0`, `stat[15]=1.0`, `stat[18]=37.0`).
 - `BodyDamage + 106..1687` (packet `0x0443..0x0a70`): `17 × BodyPart` records (`93`B fixed stride when `splint_item` and `bandage_type` are empty strings):
@@ -870,7 +870,7 @@ Exact 93-byte `BodyPart` layout:
 | `+81..93` | `12` | `[f32 BE; 3]` | `comfrey_factor`, `garlic_factor`, `plantain_factor` |
 
 **Empirical proof:**
-- In `server-ref/Saves/Multiplayer/knox_ref/players.db`, `BodyPart + 77..81` holds `0.7083292` on `BP[1] Hand_R`, `BP[3] ForeArm_R`, `BP[5] UpperArm_R`, and `0.1334862` on `BP[12] UpperLeg_R`, `BP[14] LowerLeg_R`, `BP[16] Foot_R`.
-- In the fresh `0x0005` capture, `BodyPart + 77..81` is `0.0` on all 17 parts, and `fresh_health()` in `crates/knox-protocol/src/packets/spawn.rs` matches the capture `2,446/2,446` bytes (`0` mismatches); `player_trailer` Fitness collections (`5 × i32 = 0`) also match identically. Keep `+77..81` and the Fitness trailer zeroed on fresh spawns and sanitize on reconnect/save loads in Sprint 5.
+- In `server-ref/Saves/Multiplayer/barricade_ref/players.db`, `BodyPart + 77..81` holds `0.7083292` on `BP[1] Hand_R`, `BP[3] ForeArm_R`, `BP[5] UpperArm_R`, and `0.1334862` on `BP[12] UpperLeg_R`, `BP[14] LowerLeg_R`, `BP[16] Foot_R`.
+- In the fresh `0x0005` capture, `BodyPart + 77..81` is `0.0` on all 17 parts, and `fresh_health()` in `crates/barricade-protocol/src/packets/spawn.rs` matches the capture `2,446/2,446` bytes (`0` mismatches); `player_trailer` Fitness collections (`5 × i32 = 0`) also match identically. Keep `+77..81` and the Fitness trailer zeroed on fresh spawns and sanitize on reconnect/save loads in Sprint 5.
 
 

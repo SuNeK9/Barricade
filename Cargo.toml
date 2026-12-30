@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/knox-core",
-    "crates/knox-raknet",
-    "crates/knox-protocol",
-    "crates/knox-formats",
-    "crates/knox-proxy",
-    "crates/knox-server",
+    "crates/barricade-core",
+    "crates/barricade-raknet",
+    "crates/barricade-protocol",
+    "crates/barricade-formats",
+    "crates/barricade-proxy",
+    "crates/barricade-server",
 ]
 
 [workspace.package]
@@ -16,10 +16,10 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.101"
 
 [workspace.dependencies]
-knox-core = { path = "crates/knox-core" }
-knox-raknet = { path = "crates/knox-raknet" }
-knox-protocol = { path = "crates/knox-protocol" }
-knox-formats = { path = "crates/knox-formats" }
+barricade-core = { path = "crates/barricade-core" }
+barricade-raknet = { path = "crates/barricade-raknet" }
+barricade-protocol = { path = "crates/barricade-protocol" }
+barricade-formats = { path = "crates/barricade-formats" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
 bytes = "1"
 thiserror = "2"

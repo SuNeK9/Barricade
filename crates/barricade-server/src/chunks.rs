@@ -1,0 +1,578 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+
+use barricade_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
+use barricade_formats::{
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, FormatError, LootTables, NativeMapLoader, SynthesizedChunk,
+    load_spawnpoints_file,
+};
+use tracing::{debug, info, warn};
+
+use crate::storage::crc32;
+
+#[derive(Debug)]
+pub struct LoadedChunk {
+    pub wire_bytes: Vec<u8>,
+    pub doors: Vec<ExtractedDoor>,
+    pub containers: Vec<ExtractedContainer>,
+    pub windows: Vec<ExtractedWindow>,
+    pub stoves: Vec<ExtractedStove>,
+    pub light_switches: Vec<ExtractedLightSwitch>,
+    pub square_object_counts: HashMap<SquareCoord, u16>,
+    pub rooms: Vec<ExtractedRoom>,
+    pub square_rooms: HashMap<SquareCoord, String>,
+}
+
+pub trait ChunkProvider: Send + Sync {
+    /// One complete zlib stream, before splitting it into SentChunk packets.
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>>;
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        Some(LoadedChunk {
+            wire_bytes: self.get_chunk_wire_bytes(coord)?,
+            doors: Vec::new(),
+            containers: Vec::new(),
+            windows: Vec::new(),
+            stoves: Vec::new(),
+            light_switches: Vec::new(),
+            square_object_counts: HashMap::new(),
+            rooms: Vec::new(),
+            square_rooms: HashMap::new(),
+        })
+    }
+
+    fn room_name_for_square(&self, _square: SquareCoord) -> Option<String> {
+        None
+    }
+
+    fn loot_tables(&self) -> Option<&LootTables> {
+        None
+    }
+}
+
+/// Resolves a container's room name using exact per-square `.lotheader`/`.lotpack` lookup first,
+/// falling back to chunk-level [`match_container_room`] when no per-square map is available.
+#[must_use]
+pub fn match_container_room_exact<'a>(
+    container: &ExtractedContainer,
+    square_rooms: &'a HashMap<SquareCoord, String>,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    if let Some(exact) = square_rooms.get(&container.square)
+        && !exact.is_empty()
+    {
+        return exact.as_str();
+    }
+    match_container_room(container, rooms, loot_tables)
+}
+
+/// Matches a container to the best room name on its `z` floor inside the same chunk.
+///
+/// Prefers rooms with an explicit `(room, container_type)` entry in `loot_tables` (largest
+/// `square_count`, tie-broken by lowest `room_id`), falls back to the dominant room on that
+/// `z` floor, and finally returns `"all"` when the chunk has no room intersecting that floor.
+#[must_use]
+pub fn match_container_room<'a>(
+    container: &ExtractedContainer,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    let pick_best = |iter: &mut dyn Iterator<Item = &'a ExtractedRoom>| {
+        iter.max_by(|a, b| {
+            a.square_count
+                .cmp(&b.square_count)
+                .then_with(|| b.room_id.cmp(&a.room_id))
+        })
+    };
+
+    if let Some(tables) = loot_tables {
+        let mut exact = rooms.iter().filter(|room| {
+            room.z == container.square.z
+                && !room.name.is_empty()
+                && has_exact_room_container(tables, &room.name, &container.container_type)
+        });
+        if let Some(matched) = pick_best(&mut exact) {
+            return matched.name.as_str();
+        }
+    }
+
+    let mut floor_rooms = rooms
+        .iter()
+        .filter(|room| room.z == container.square.z && !room.name.is_empty());
+    pick_best(&mut floor_rooms).map_or("all", |room| room.name.as_str())
+}
+
+fn has_exact_room_container(tables: &LootTables, room: &str, container: &str) -> bool {
+    if tables
+        .rooms
+        .contains_key(&(room.to_owned(), container.to_owned()))
+    {
+        return true;
+    }
+    let room_lc = room.to_ascii_lowercase();
+    let container_lc = container.to_ascii_lowercase();
+    (room_lc != room || container_lc != container)
+        && tables.rooms.contains_key(&(room_lc, container_lc))
+}
+
+pub struct NativeMapChunkProvider {
+    loader: Mutex<NativeMapLoader>,
+    loot_tables: Option<LootTables>,
+}
+
+impl NativeMapChunkProvider {
+    pub fn from_game_dir(game_dir: &Path, map_name: &str) -> Result<Self, FormatError> {
+        let loader = NativeMapLoader::from_game_dir(game_dir, map_name)?;
+        if let Some(tiles) = loader.tile_defs() {
+            info!(
+                map_name,
+                tilesets = tiles.tileset_count(),
+                sprites = tiles.len(),
+                "loaded native map"
+            );
+        }
+        let loot_tables = match LootTables::load_from_game_dir(game_dir) {
+            Ok(tables) => {
+                info!(
+                    procedural = tables.procedural.len(),
+                    rooms = tables.rooms.len(),
+                    "loaded vanilla loot tables"
+                );
+                Some(tables)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "vanilla loot tables unavailable under game_dir; skipping procedural loot"
+                );
+                None
+            }
+        };
+        Ok(Self {
+            loader: Mutex::new(loader),
+            loot_tables,
+        })
+    }
+
+    #[must_use]
+    pub fn loot_tables(&self) -> Option<&LootTables> {
+        self.loot_tables.as_ref()
+    }
+
+    /// Resolves the exact `.lotheader`/`.lotpack` room name for a global world `SquareCoord`.
+    pub fn room_name_for_square(&self, square: SquareCoord) -> Result<Option<String>, FormatError> {
+        self.loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?
+            .room_name_for_square(square)
+    }
+
+    /// The stock 42.23 bedroom has a clear path north to a door and an east-facing nightstand.
+    pub fn spawn(&self, game_dir: &Path) -> Result<WorldPos, FormatError> {
+        let points =
+            load_spawnpoints_file(&game_dir.join("media/maps/Muldraugh, KY/spawnpoints.lua"))?;
+        let square = SquareCoord {
+            x: 10695,
+            y: 9383,
+            z: 0,
+        };
+        let invalid = || FormatError::InvalidLayout {
+            context: "Muldraugh spawn",
+            message: "expected the stock bedroom spawn, door and nightstand".into(),
+        };
+        let pos = points
+            .get("unemployed")
+            .ok_or_else(invalid)?
+            .iter()
+            .map(barricade_formats::SpawnPoint::to_world_pos)
+            .find(|p| (p.x, p.y, p.z) == (square.x as f32 + 0.5, square.y as f32 + 0.5, square.z))
+            .ok_or_else(invalid)?;
+        let chunk = self
+            .native_chunk(square.chunk_coord())?
+            .ok_or_else(invalid)?;
+        let door = SquareCoord {
+            y: square.y - 2,
+            ..square
+        };
+        let table = SquareCoord {
+            x: square.x - 1,
+            y: square.y - 1,
+            ..square
+        };
+        if !chunk.doors.iter().any(|d| d.square == door && d.north)
+            || !chunk
+                .containers
+                .iter()
+                .any(|c| c.square == table && c.container_type == "sidetable")
+        {
+            return Err(invalid());
+        }
+        Ok(pos)
+    }
+
+    fn native_chunk(&self, coord: ChunkCoord) -> Result<Option<SynthesizedChunk>, FormatError> {
+        self.loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?
+            .load_chunk(coord)
+    }
+
+    fn native_chunk_with_rooms(
+        &self,
+        coord: ChunkCoord,
+    ) -> Result<Option<LoadedChunk>, FormatError> {
+        let mut loader = self
+            .loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?;
+        let Some(chunk) = loader.load_chunk(coord)? else {
+            return Ok(None);
+        };
+        let rooms = loader.load_chunk_rooms(coord)?.unwrap_or_default();
+        let square_rooms = loader.load_chunk_square_rooms(coord)?.unwrap_or_default();
+        Ok(Some(LoadedChunk {
+            wire_bytes: chunk.wire_compressed,
+            doors: chunk.doors,
+            containers: chunk.containers,
+            windows: chunk.windows,
+            stoves: chunk.stoves,
+            light_switches: chunk.light_switches,
+            square_object_counts: chunk.square_object_counts,
+            rooms,
+            square_rooms,
+        }))
+    }
+}
+
+impl ChunkProvider for NativeMapChunkProvider {
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        self.load_chunk(coord).map(|chunk| chunk.wire_bytes)
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        match self.native_chunk_with_rooms(coord) {
+            Ok(Some(loaded)) => {
+                debug!(
+                    ?coord,
+                    bytes = loaded.wire_bytes.len(),
+                    doors = loaded.doors.len(),
+                    containers = loaded.containers.len(),
+                    rooms = loaded.rooms.len(),
+                    "loaded native chunk"
+                );
+                Some(loaded)
+            }
+            Ok(None) => {
+                debug!(?coord, "missing map cell, using flat terrain");
+                FlatWorldChunkProvider.load_chunk(coord)
+            }
+            Err(error) => {
+                warn!(?coord, %error, "failed to load native chunk");
+                None
+            }
+        }
+    }
+
+    fn room_name_for_square(&self, square: SquareCoord) -> Option<String> {
+        self.room_name_for_square(square).ok().flatten()
+    }
+
+    fn loot_tables(&self) -> Option<&LootTables> {
+        self.loot_tables.as_ref()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FlatWorldChunkProvider;
+
+impl ChunkProvider for FlatWorldChunkProvider {
+    fn get_chunk_wire_bytes(&self, _coord: ChunkCoord) -> Option<Vec<u8>> {
+        // RequestZipList binds the coordinates to a request ID outside the record.
+        static WIRE: LazyLock<Option<Vec<u8>>> = LazyLock::new(flat_chunk);
+        WIRE.clone()
+    }
+}
+
+fn flat_chunk() -> Option<Vec<u8>> {
+    // floors_exterior_natural_01_0: base tileset 21, zero-based sheet and tile.
+    const FLOOR: u32 = (21 - 1) << 10;
+    const SOIL: u8 = 10;
+
+    // Single-level v253 layout observed in b4223_m1_flow event #5523.
+    let mut body = vec![0, 0x0f, 0, 1, 0x1f, 0, 0];
+    body.extend([0; 12]); // max Z, min Z, blood splat count
+    for _ in 0..CHUNK_SIZE_SQUARES.pow(2) {
+        body.extend((1u64 << 32).to_be_bytes()); // Z mask starts at -32
+        body.extend([3, 0, SOIL, 0]); // initialized square, no erosion categories
+        // Tile _0 has grass properties but no texture in 42.23.0 Tiles2x.floor.
+        // Keep it as getFloor() and draw the packed _17 surface above it.
+        body.push(0x13);
+        for sprite in [FLOOR, FLOOR + 17] {
+            body.extend([0, 1, 0]);
+            body.extend(sprite.to_be_bytes());
+            body.push(0);
+        }
+        body.push(0);
+    }
+    body.push(1); // initialized chunk erosion data
+    body.extend([0; 8]);
+    body.extend(0.625f32.to_be_bytes());
+    body.extend(0.625f32.to_be_bytes());
+    body.push(SOIL);
+    body.extend([0; 4]);
+    body.extend((-1i32).to_be_bytes()); // no loot respawn
+    body.extend([0; 2]);
+
+    // RFC 1950 with one final stored DEFLATE block. Only LEN and NLEN are LE.
+    let len = u16::try_from(17 + body.len()).ok()?;
+    let mut wire = Vec::with_capacity(usize::from(len) + 11);
+    wire.extend([0x78, 0x01, 0x01]);
+    wire.extend(len.to_le_bytes());
+    wire.extend((!len).to_le_bytes());
+    let start = wire.len();
+    wire.push(0);
+    wire.extend(253i32.to_be_bytes());
+    wire.extend(i32::from(len).to_be_bytes());
+    wire.extend(u64::from(crc32(&body)).to_be_bytes());
+    wire.extend(body);
+
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &wire[start..] {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    wire.extend(((b << 16) | a).to_be_bytes());
+    Some(wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_missing_cells_fall_back_to_flat_terrain() {
+        let dir = crate::common::TestDir::new();
+        let native = NativeMapChunkProvider {
+            loader: Mutex::new(NativeMapLoader::new(dir.0.clone())),
+            loot_tables: None,
+        };
+        let missing = ChunkCoord { x: -1, y: -1 };
+        let loaded = native.load_chunk(missing).unwrap();
+        assert_eq!(loaded.wire_bytes, chunk(-1, -1));
+        assert!(loaded.doors.is_empty() && loaded.containers.is_empty() && loaded.rooms.is_empty());
+        assert_eq!(
+            native.get_chunk_wire_bytes(missing),
+            Some(loaded.wire_bytes)
+        );
+
+        std::fs::write(dir.0.join("0_0.lotheader"), b"corrupt").unwrap();
+        std::fs::write(dir.0.join("world_0_0.lotpack"), b"corrupt").unwrap();
+        assert!(native.load_chunk(ChunkCoord { x: 0, y: 0 }).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local Project Zomboid 42.23.0"]
+    fn muldraugh_spawn_and_neighborhood() {
+        use barricade_formats::{
+            decode_zlib_stored, parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
+        };
+        let game = std::env::var_os("PZ_GAME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                panic!("PZ_GAME_DIR is not set; run with PZ_GAME_DIR=\"<path-to-ProjectZomboid>\"")
+            });
+        let native = NativeMapChunkProvider::from_game_dir(&game, "Muldraugh, KY").unwrap();
+        let pos = native.spawn(&game).unwrap();
+        assert_eq!((pos.x, pos.y, pos.z), (10695.5, 9383.5, 0));
+        let center = ChunkCoord { x: 1336, y: 1172 };
+        let spawn = native.load_chunk(center).unwrap();
+        let door = spawn
+            .doors
+            .iter()
+            .find(|d| (d.square.x, d.square.y, d.square.z) == (10695, 9381, 0))
+            .unwrap();
+        assert!(door.north && door.obj_index == 4);
+        let mut nearby = spawn.containers.iter().filter(|c| {
+            let s = c.square;
+            s.z == 0 && (s.x - 10695).pow(2) + (s.y - 9383).pow(2) <= 2
+        });
+        let table = nearby.next().unwrap();
+        assert!(nearby.next().is_none());
+        assert_eq!((table.square.x, table.square.y), (10694, 9382));
+        assert_eq!((table.obj_index, table.index), (4, 0));
+        assert_eq!(table.container_type, "sidetable");
+
+        let dir = game.join("media/maps/Muldraugh, KY");
+        let header =
+            parse_lotheader_full(&std::fs::read(dir.join("41_36.lotheader")).unwrap()).unwrap();
+        let pack = std::fs::read(dir.join("world_41_36.lotpack")).unwrap();
+        let tiles = parse_lotpack_chunk(&pack, &header, 24, 20).unwrap();
+        {
+            let loader = native.loader.lock().unwrap();
+            let defs = loader.tile_defs().unwrap();
+            assert!(!defs.get_by_name(&door.sprite_name).unwrap().is_door_locked);
+            // From the spawn (7, 7), one step north reaches both the door and the nightstand.
+            for y in [7, 6] {
+                let square = tiles
+                    .squares
+                    .iter()
+                    .find(|s| (s.local_x, s.local_y, s.z) == (7, y, 0))
+                    .unwrap();
+                assert_eq!(square.tile_indices.len(), 1);
+                let name = &header.tile_names[square.tile_indices[0]];
+                assert!(defs.get_by_name(name).unwrap().is_solid_floor);
+            }
+        }
+
+        let flat = chunk(center.x, center.y);
+        let mut totals = [0; 5];
+        let mut world = crate::world::WorldState::default();
+        for x in center.x - 6..=center.x + 6 {
+            for y in center.y - 6..=center.y + 6 {
+                let coord = ChunkCoord { x, y };
+                let loaded = native.load_chunk(coord).unwrap();
+                assert_ne!(loaded.wire_bytes, flat);
+                let stats =
+                    verify_iso_chunk_42_23(&decode_zlib_stored(&loaded.wire_bytes).unwrap())
+                        .unwrap();
+                assert_eq!(stats.door_count, loaded.doors.len());
+                assert_eq!(stats.container_count, loaded.containers.len());
+                totals[0] += 1;
+                totals[1] += stats.door_count;
+                totals[2] += stats.container_count;
+                totals[3] += stats.window_count;
+                totals[4] += stats.tree_count;
+                world
+                    .register_chunk(coord, loaded.doors, loaded.containers, pos)
+                    .unwrap();
+            }
+        }
+        assert_eq!(totals, [169, 69, 243, 76, 50]); // chunks, doors (incl. 12 double/garage), containers, windows, trees
+        assert_eq!(world.doors.len(), 69);
+        assert!(world.door_for_object(door.square, 4).is_some());
+        let key = crate::world::ContainerKey::object(table.square, 4, 0);
+        assert!(world.known_container(key));
+        assert_eq!(world.items_in_container(key).len(), 2);
+    }
+
+    fn chunk(x: i32, y: i32) -> Vec<u8> {
+        FlatWorldChunkProvider
+            .get_chunk_wire_bytes(ChunkCoord { x, y })
+            .unwrap()
+    }
+
+    fn inflate_stored(wire: &[u8]) -> &[u8] {
+        assert_eq!(&wire[..3], &[0x78, 0x01, 0x01]);
+        let len = u16::from_le_bytes(wire[3..5].try_into().unwrap());
+        assert_eq!(&wire[5..7], &(!len).to_le_bytes());
+        let (record, trailer) = wire[7..].split_at(usize::from(len));
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in record {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        assert_eq!(trailer, &((b << 16) | a).to_be_bytes());
+        record
+    }
+
+    #[test]
+    fn stored_chunk_has_v253_header_and_valid_checksums() {
+        let wire = chunk(0, 0);
+        let record = inflate_stored(&wire);
+        let header = barricade_formats::parse_chunk_bin_header(record).unwrap();
+        assert_eq!(header.world_version, 253);
+        assert_eq!(header.payload_len + 9, record.len());
+        // Independent zlib.crc32(record[17:]) and zlib.adler32(record).
+        assert_eq!(&record[9..17], &0x4a3f_0843u64.to_be_bytes());
+        assert_eq!(&wire[wire.len() - 4..], &0x02d7_3c8du32.to_be_bytes());
+    }
+
+    #[test]
+    fn all_64_columns_have_a_grass_floor_and_visible_surface_at_z_zero() {
+        let wire = chunk(-1, -32);
+        let record = inflate_stored(&wire);
+        assert_eq!(&record[24..32], &[0; 8]);
+        let (columns, rest) = record[36..record.len() - 28].as_chunks::<30>();
+        assert!(rest.is_empty());
+        assert_eq!(columns.len(), 64);
+        for column in columns {
+            assert_eq!(&column[..8], &(1u64 << 32).to_be_bytes());
+            assert_eq!(&column[12..16], &[0x13, 0, 1, 0]);
+            assert_eq!(&column[16..20], &0x5000u32.to_be_bytes());
+            assert_eq!(&column[20..24], &[0, 0, 1, 0]);
+            assert_eq!(&column[24..28], &0x5011u32.to_be_bytes());
+            assert_eq!(&column[28..], &[0, 0]);
+        }
+    }
+
+    #[test]
+    fn flat_world_is_deterministic_across_signed_coordinates() {
+        let first = chunk(-1, -32);
+        assert_eq!(chunk(-1, -32), first);
+        assert_eq!(chunk(1337, 1172), first);
+        assert_eq!(chunk(i32::MIN, i32::MAX), first);
+    }
+
+    #[test]
+    fn container_room_matcher_prefers_exact_loot_table_room_then_dominant_floor_then_all() {
+        let mut tables = LootTables::default();
+        tables.rooms.insert(
+            ("kitchen".into(), "fridge".into()),
+            barricade_formats::RoomContainerLoot {
+                room: "kitchen".into(),
+                container: "fridge".into(),
+                procedural_lists: Vec::new(),
+                direct_rolls: 1,
+                direct_items: Vec::new(),
+            },
+        );
+        let rooms = vec![
+            ExtractedRoom {
+                room_id: 1,
+                name: "bedroom".into(),
+                z: 0,
+                square_count: 30,
+            },
+            ExtractedRoom {
+                room_id: 2,
+                name: "kitchen".into(),
+                z: 0,
+                square_count: 14,
+            },
+            ExtractedRoom {
+                room_id: 3,
+                name: "attic".into(),
+                z: 1,
+                square_count: 40,
+            },
+        ];
+        let mk = |z, kind: &str| ExtractedContainer {
+            square: SquareCoord { x: 10, y: 10, z },
+            obj_index: 1,
+            index: 0,
+            container_type: kind.into(),
+            sprite_name: String::new(),
+        };
+        assert_eq!(
+            match_container_room(&mk(0, "fridge"), &rooms, Some(&tables)),
+            "kitchen"
+        );
+        assert_eq!(
+            match_container_room(&mk(0, "wardrobe"), &rooms, Some(&tables)),
+            "bedroom"
+        );
+        assert_eq!(
+            match_container_room(&mk(1, "crate"), &rooms, Some(&tables)),
+            "attic"
+        );
+        assert_eq!(
+            match_container_room(&mk(2, "crate"), &rooms, Some(&tables)),
+            "all"
+        );
+    }
+}

@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Compares a Reference .knoxcap capture against a Candidate .knoxcap capture using knox-proxy diff.
+    Compares a Reference .barricadecap capture against a Candidate .barricadecap capture using barricade-proxy diff.
 .DESCRIPTION
-    Thin PowerShell wrapper around `cargo run --release -p knox-proxy -- diff` for Java-vs-Rust
+    Thin PowerShell wrapper around `cargo run --release -p barricade-proxy -- diff` for Java-vs-Rust
     wire parity analysis.
 #>
 [CmdletBinding()]
@@ -37,7 +37,7 @@ if (-not (Test-Path -LiteralPath $resolvedCand)) {
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
 
 $cargoArgs = @(
-    'run', '--release', '-p', 'knox-proxy', '--',
+    'run', '--release', '-p', 'barricade-proxy', '--',
     'diff',
     $resolvedRef,
     $resolvedCand,

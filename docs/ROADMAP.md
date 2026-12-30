@@ -12,7 +12,7 @@ Status tags used across this matrix:
 | Milestone | Goal | Status |
 | --- | --- | --- |
 | **M0** | 6-crate Rust workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
-| **M1** | Native Muldraugh v253 chunk synthesis, 2-client movement, shared doors, anti-dupe transfers, `world.knoxdb` | `[LIVE-VERIFIED]` |
+| **M1** | Native Muldraugh v253 chunk synthesis, 2-client movement, shared doors, anti-dupe transfers, `world.barricadedb` | `[LIVE-VERIFIED]` |
 | **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[E2E-VERIFIED]` (TZ-SHIP-01 fixes) / `[PLANNED]` (`0x0004`) |
 | **M3** | Steam auth, passwords, admin/roles, zombies, combat, health/wounds, player death | `[PLANNED]` |
 | **M4** | Vehicles, construction/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
@@ -20,7 +20,7 @@ Status tags used across this matrix:
 
 ## Detailed subsystem matrix
 
-### 1. Transport and RakNet 4 (`knox-raknet`)
+### 1. Transport and RakNet 4 (`barricade-raknet`)
 
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Status tags used across this matrix:
 | Account password hashing, whitelist/blacklist, kicks and bans | M3 | `[PLANNED]` | Not implemented yet |
 | Admin roles, permissions (`0x0130 PlayerRole`), RCON / server commands | M3 | `[PLANNED]` | Currently sends default non-admin role only |
 
-### 3. World, map, and chunks (`knox-formats`, `knox-server`)
+### 3. World, map, and chunks (`barricade-formats`, `barricade-server`)
 
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
@@ -52,16 +52,16 @@ Status tags used across this matrix:
 | Chunk blend/shadow seam audit (road boundary dark square) | M2 | `[IN-PROGRESS]` | Needs byte-level diff against `server-ref` |
 | Full `IsoRegion`, roofs/lighting, and dynamic `ClimateManager` weather | M4 | `[PLANNED]` | Currently static morning climate snapshot |
 
-### 4. Items, loot, and persistence (`knox-protocol`, `knox-formats`, `knox-server`)
+### 4. Items, loot, and persistence (`barricade-protocol`, `barricade-formats`, `barricade-server`)
 
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
 | 16-class `InventoryItem` wire codec (`5,092 / 5,092` non-`Animal` items) | M2 | `[UNIT-VERIFIED]` | Zero `ItemVisual` NPE traps; `12-74 B` blobs |
-| `WorldDictionary` stock order (`Base.Axe = 4360`, `Base.Bandage = 2689`) | M2 | `[UNIT-VERIFIED]` | Persisted with tombstones in `world.knoxdb` v4 |
+| `WorldDictionary` stock order (`Base.Axe = 4360`, `Base.Bandage = 2689`) | M2 | `[UNIT-VERIFIED]` | Persisted with tombstones in `world.barricadedb` v4 |
 | Authentic `ItemPickerJava` room/container loot rolling (`1,420` procedural / `1,715` rooms) | M2 | `[LIVE-VERIFIED]` | Empty stoves; food-only fridges/freezers; no re-seed on reload |
 | Timed `0x0078` anti-dupe transfers + `reserved_items` lock + cancel | M2 | `[LIVE-VERIFIED]` | Vanilla progress bar; competing pickups get `Reject` |
 | 3D ground WorldItems (`0x0081 AddItemToMap`, `0x0084 RemoveItemFromSquare`, `ContainerId 0x09`) | M2 | `[E2E-VERIFIED]` | Pending final live stock UI drop/pickup sign-off |
-| `world.knoxdb` v4 atomic snapshot (doors, items, profiles, `WorldDictionary`, `seeded_loot_chunks`) | M1-M2 | `[LIVE-VERIFIED]` | Backward-compatible with v1/v2/v3; appliance/window/food-fraction persistence pending |
+| `world.barricadedb` v4 atomic snapshot (doors, items, profiles, `WorldDictionary`, `seeded_loot_chunks`) | M1-M2 | `[LIVE-VERIFIED]` | Backward-compatible with v1/v2/v3; appliance/window/food-fraction persistence pending |
 | `Base.Animal` 259+ B payload and `FluidContainer` item components | M4 | `[PLANNED]` | `Base.Animal` cleanly excluded from loot minting |
 
 ### 5. Doors, appliances, windows, and building

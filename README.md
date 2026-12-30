@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/knoxframe.png" width="144" alt="Pixel art of a watchtower above a lit cabin">
+<img src="assets/barricade.png" width="144" alt="Pixel art of a watchtower above a lit cabin">
 
 <h1>Barricade</h1>
 
@@ -39,14 +39,14 @@ Measured on Windows 11 Pro (20-core / 28-thread Intel CPU, 32 GiB RAM, `rustc 1.
 
 | Server build and load | Boot time | Private memory | Working set | Peak working set | Status |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Barricade (`knox-server --release`, 0 players idle, `--game-dir`) | **194 ms** (median, 3 runs) | **58.16 MiB** (`60.98 MB`) | 61.32 MiB (`64.30 MB`) | 61.32 MiB (`64.30 MB`) | `[MEASURED]` |
-| Barricade (`knox-server --release`, 2 players) | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` |
-| Barricade (`knox-server` DEBUG, 2 live stock clients in Muldraugh, TZ-11) | n/a | 38.78 MiB (`40.66 MB`) | 42.80 MiB (`44.88 MB`) | 54.08 MiB | `[HISTORICAL]` |
-| Vanilla Java `knox_ref` (`-nosteam -Xms2g -Xmx4g`, 0 players idle, TZ-05B) | 25.4 s | **787.7 MB** (`~751.2 MiB`) | 4,827.1 MB* | n/a | `[HISTORICAL]` |
+| Barricade (`barricade-server --release`, 0 players idle, `--game-dir`) | **194 ms** (median, 3 runs) | **58.16 MiB** (`60.98 MB`) | 61.32 MiB (`64.30 MB`) | 61.32 MiB (`64.30 MB`) | `[MEASURED]` |
+| Barricade (`barricade-server --release`, 2 players) | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` |
+| Barricade (`barricade-server` DEBUG, 2 live stock clients in Muldraugh, TZ-11) | n/a | 38.78 MiB (`40.66 MB`) | 42.80 MiB (`44.88 MB`) | 54.08 MiB | `[HISTORICAL]` |
+| Vanilla Java `barricade_ref` (`-nosteam -Xms2g -Xmx4g`, 0 players idle, TZ-05B) | 25.4 s | **787.7 MB** (`~751.2 MiB`) | 4,827.1 MB* | n/a | `[HISTORICAL]` |
 
 *\*On Windows, ZGC maps the same Java heap across multiple virtual address views, which inflates Working Set (`4,827.1 MB`). Compare **Private memory** (`60.98 MB` vs `787.7 MB` idle) for a fair footprint metric.*
 
-Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room loot mappings, 516 tilesets (60,779 sprites), and 5,093 typed item definitions at startup, which adds roughly 20 MiB over the pre-loot TZ-11 DEBUG run. On the same machine in `--release`, `knox-formats` loads all 516 tilesets in `53.34 ms` and synthesizes and verifies all 169 Muldraugh spawn-grid chunks in `14.08 ms`.
+Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room loot mappings, 516 tilesets (60,779 sprites), and 5,093 typed item definitions at startup, which adds roughly 20 MiB over the pre-loot TZ-11 DEBUG run. On the same machine in `--release`, `barricade-formats` loads all 516 tilesets in `53.34 ms` and synthesizes and verifies all 169 Muldraugh spawn-grid chunks in `14.08 ms`.
 
 2-player `--release`, 32-player soak, 100-player load testing, and vanilla Java benchmarks with active players are `[PENDING]`.
 
@@ -54,15 +54,15 @@ Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room l
 
 Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified `42.23.0` Steam clients), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). See [docs/STATUS.md](docs/STATUS.md) for full run logs.
 
-- **Two-client native Muldraugh multiplayer `[LIVE-VERIFIED]`:** Two unmodified Build `42.23.0 bda9fe80f6` clients connect directly to `knox-server` over RakNet 4 UDP, stream a 13x13 grid (169 chunks) synthesized from `.lotheader`/`.lotpack`/`.tiles`, spawn clothed inside the Muldraugh spawn house, and see each other move in real time. Zero Java exceptions or protocol errors appeared across both client logs in the latest 9-minute two-player playtest.
-- **Shared doors and atomic persistence `[LIVE-VERIFIED]`:** Single doors sync across clients (`0x00C5`) and persist across server restarts in `world.knoxdb` v4 along with player positions, inventories, `WorldDictionary`, and `seeded_loot_chunks` (so emptied containers never re-seed).
+- **Two-client native Muldraugh multiplayer `[LIVE-VERIFIED]`:** Two unmodified Build `42.23.0 bda9fe80f6` clients connect directly to `barricade-server` over RakNet 4 UDP, stream a 13x13 grid (169 chunks) synthesized from `.lotheader`/`.lotpack`/`.tiles`, spawn clothed inside the Muldraugh spawn house, and see each other move in real time. Zero Java exceptions or protocol errors appeared across both client logs in the latest 9-minute two-player playtest.
+- **Shared doors and atomic persistence `[LIVE-VERIFIED]`:** Single doors sync across clients (`0x00C5`) and persist across server restarts in `world.barricadedb` v4 along with player positions, inventories, `WorldDictionary`, and `seeded_loot_chunks` (so emptied containers never re-seed).
 - **Timed anti-dupe item transfers `[LIVE-VERIFIED]`:** Container-to-player and player-to-container transfers (`0x0078`) run on a server-side tick queue with the vanilla progress bar, mid-timer item reservation locks (competing pickups return `Reject`), and cancel/disconnect release.
 - **Appliances, loot tables, and weapon equip `[LIVE-VERIFIED]`:** Muldraugh containers roll deterministic vanilla `ItemPickerJava` tables (`194 / 243` spawn-grid containers stocked with `524` items across `300` types; stoves spawn empty; fridges and freezers spawn food only). Stoves toggle on and off from the inventory panel (`0x007A` `ISToggleStoveAction`), and weapons equip cleanly into hands and hotbar (`ISEquipWeaponAction` / `0x0013 Equip`).
 - **Live multiplayer chat `[LIVE-VERIFIED]`:** `General` and `Say` chat messages (`0x0110` / `0x0111`) relay between players with overhead floating text, range checks, and server-bound author names. `Shout` (`< 60` tiles) and `Whisper` PM lifecycle (`0x010E` / `0x010F` / `0x0112` / `0x0116`) are `[E2E-VERIFIED]`.
 - **Universal item codec and `WorldDictionary` parity `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** `5,092 / 5,092` non-`Animal` Build `42.23.0` items encode and roundtrip through `0x007D` with zero `ItemVisual` NPE traps and `5,093 / 5,093` `WorldDictionary` short-ID parity (`Base.Axe = 4360`, `Base.Bandage = 2689`). `Base.Animal` is excluded from loot minting and cleanly rejected without its 259-byte blob.
 - **Session lifecycle and heartbeat `[E2E-VERIFIED]`:** Graceful disconnect broadcasts `0x0069 PlayerTimeout` and `0x010F PlayerLeaveChat`, FIFO `OnlineId` recycling with a monotonic `session_generation` fence prevents stale-ID races, graceful shutdown broadcasts `0x006C ServerQuit`, and a 2-second idle `0x000D` heartbeat prevents ghost timeouts.
 - **Multi-part doors, windows, light switches, stove settings, climbs, food stats, and 3D ground items `[E2E-VERIFIED]`:** 4-part double doors, N-part garage doors (`65 B` / `77 B` `hasParts` payloads), `IsoWindow` open/close and smashing/glass removal (`0x0059` / `0x0089`), inbound `C->S 0x00C5` sync for `IsoStove` settings (clamped `0..=500` temperature, `secondsTimer >= 0`), `IsoLightSwitch`, and `IsoWindow`, `ISEatFoodAction` hunger reduction with `healthFromFoodTimer` ("Well Fed") in `160 B` `0x00A8 PlayerStats`, climb/vault state relays (`0x0010`..`0x0013`, `0x0057`), and 3D ground WorldItems (`0x0081` / `0x0084` with `ContainerId 0x09`) pass headless UDP E2E tests.
-- **Seasonal vanilla trees and clean Windows logs `[UNIT-VERIFIED]`:** `knox-formats` replaces `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders with deterministic Build `42.23.0` seasonal `IsoTree` sprites verified against `1,122` `server-ref` chunks (`0` placeholders remain across `169 / 169` Muldraugh chunks), and `knox-server` disables ANSI color escapes automatically on legacy Windows PowerShell 5.1 consoles (`WT_SESSION` / `NO_COLOR` / TTY detection).
+- **Seasonal vanilla trees and clean Windows logs `[UNIT-VERIFIED]`:** `barricade-formats` replaces `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders with deterministic Build `42.23.0` seasonal `IsoTree` sprites verified against `1,122` `server-ref` chunks (`0` placeholders remain across `169 / 169` Muldraugh chunks), and `barricade-server` disables ANSI color escapes automatically on legacy Windows PowerShell 5.1 consoles (`WT_SESSION` / `NO_COLOR` / TTY detection).
 
 ## Known issues and missing features
 
@@ -70,7 +70,7 @@ Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with
 
 1. **Dark square / chunk-boundary shadow seam near the cone-lined road:** Seen visually in the live playtest with zero client log errors or warnings. `chunk.rs` currently writes zero extra blend/room header entries and uninitialized square erosion alongside a static default `ClimateManagerPacket`. Byte-level diffing of that exact square against `server-ref` is still needed to isolate the exact visual cause.
 2. **Crafting recipes (such as making meat patties) are rejected:** `NetTimedAction` only parses 8 core actions; craft recipes and Build 42 `0x012D` (`GameEntity`) are not implemented yet.
-3. **Partial persistence scope:** `world.knoxdb` v4 persists doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`, but toggled stove/light/window states and partially eaten food fractions currently live in memory only.
+3. **Partial persistence scope:** `world.barricadedb` v4 persists doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`, but toggled stove/light/window states and partially eaten food fractions currently live in memory only.
 4. **Live re-verification pending for TZ-SHIP-01 fixes:** Seasonal tree replacement, inbound `C->S 0x00C5` stove settings dialog, window smashing (`0x0059` / `0x0089`), food `healthFromFoodTimer` ("Well Fed"), and clean PowerShell 5.1 logging are `[UNIT-VERIFIED]` / `[E2E-VERIFIED]` and awaiting a fresh GUI playtest for `[LIVE-VERIFIED]` sign-off.
 
 ### Major systems not implemented yet
@@ -83,7 +83,7 @@ Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with
 
 ## Screenshots
 
-Captured live with unmodified Project Zomboid Build `42.23.0 bda9fe80f6` clients connected directly to `knox-server` in native Muldraugh.
+Captured live with unmodified Project Zomboid Build `42.23.0 bda9fe80f6` clients connected directly to `barricade-server` in native Muldraugh.
 
 | Two-client Muldraugh session with open shared door and live `Say` chat overhead |
 | :---: |
@@ -105,26 +105,26 @@ Requires Rust `1.101` or newer and a local Steam installation of Project Zomboid
 git clone https://github.com/xhthc/Barricade.git
 cd Barricade
 cargo test --workspace --locked
-cargo build --release --locked -p knox-server
+cargo build --release --locked -p barricade-server
 ```
 
 Run the native Muldraugh server on loopback:
 
 ```sh
-./target/release/knox-server \
+./target/release/barricade-server \
   --bind 127.0.0.1:16261 \
   --game-dir "<path-to-ProjectZomboid>" \
   --save-dir "<save-dir>" \
   --log-level info
 ```
 
-On Windows, the isolated sandbox launcher starts `knox-server` and two clean `-nosteam` clients without touching `%USERPROFILE%\Zomboid` (pass `-SandboxDir <sandbox-dir>` to override the local default):
+On Windows, the isolated sandbox launcher starts `barricade-server` and two clean `-nosteam` clients without touching `%USERPROFILE%\Zomboid` (pass `-SandboxDir <sandbox-dir>` to override the local default):
 
 ```powershell
-.\tools\dev\play-knox.ps1 -Players 2 -Release -ResetWorld -SandboxDir "<sandbox-dir>"
+.\tools\dev\play-barricade.ps1 -Players 2 -Release -ResetWorld -SandboxDir "<sandbox-dir>"
 ```
 
-Connect from a stock `42.23.0` client started with `-nosteam` and a disposable `-cachedir` to `127.0.0.1:16261`. Press `Ctrl+C` to flush `world.knoxdb` and shut down cleanly.
+Connect from a stock `42.23.0` client started with `-nosteam` and a disposable `-cachedir` to `127.0.0.1:16261`. Press `Ctrl+C` to flush `world.barricadedb` and shut down cleanly.
 
 ## Roadmap
 
@@ -133,7 +133,7 @@ Full subsystem matrix: [docs/ROADMAP.md](docs/ROADMAP.md).
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | **M0** | Six-crate workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
-| **M1** | Native Muldraugh v253 chunks, 2-client movement, shared doors, anti-dupe transfers, `world.knoxdb` | `[LIVE-VERIFIED]` |
+| **M1** | Native Muldraugh v253 chunks, 2-client movement, shared doors, anti-dupe transfers, `world.barricadedb` | `[LIVE-VERIFIED]` |
 | **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[E2E-VERIFIED]` (stove dial, window smash, hunger, trees) / `[PLANNED]` (`0x0004`) |
 | **M3** | Steam auth, passwords, admin/roles, zombie simulation, combat, wounds, player death | `[PLANNED]` |
 | **M4** | Vehicles, building/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
@@ -141,18 +141,18 @@ Full subsystem matrix: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Repository layout and protocol coverage
 
-The public project name is **Barricade**; the local Cargo workspace and crate names keep their original `knox-*` identifiers from `Knoxframe`.
+The workspace is organized into six `barricade-*` crates:
 
 | Crate | Responsibility |
 | --- | --- |
-| [knox-core](crates/knox-core) | Pure domain types: `BuildVersion`, IDs, ticks, coordinates, delivery modes (zero I/O or async) |
-| [knox-raknet](crates/knox-raknet) | RakNet 4 UDP transport, framing, ACK/NACK, split reassembly, per-peer rate and size limits |
-| [knox-protocol](crates/knox-protocol) | Bounded Build `42.23.0` wire codecs, 16-class `InventoryItem` encoder, packet registry |
-| [knox-formats](crates/knox-formats) | `.lotheader`/`.lotpack`/`.tiles` map readers, v253 chunk synthesizer, script and Lua loot parsers |
-| [knox-proxy](crates/knox-proxy) | Local MITM capture, offline inspector, diffing, and Milestone 1 auditor (dev only) |
-| [knox-server](crates/knox-server) | Fixed-tick authoritative game loop, session lifecycle, timed action queues, `world.knoxdb` v4 |
+| [barricade-core](crates/barricade-core) | Pure domain types: `BuildVersion`, IDs, ticks, coordinates, delivery modes (zero I/O or async) |
+| [barricade-raknet](crates/barricade-raknet) | RakNet 4 UDP transport, framing, ACK/NACK, split reassembly, per-peer rate and size limits |
+| [barricade-protocol](crates/barricade-protocol) | Bounded Build `42.23.0` wire codecs, 16-class `InventoryItem` encoder, packet registry |
+| [barricade-formats](crates/barricade-formats) | `.lotheader`/`.lotpack`/`.tiles` map readers, v253 chunk synthesizer, script and Lua loot parsers |
+| [barricade-proxy](crates/barricade-proxy) | Local MITM capture, offline inspector, diffing, and Milestone 1 auditor (dev only) |
+| [barricade-server](crates/barricade-server) | Fixed-tick authoritative game loop, session lifecycle, timed action queues, `world.barricadedb` v4 |
 
-**Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/knox-protocol/src/registry.rs](crates/knox-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
+**Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
 More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md).
 

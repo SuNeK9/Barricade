@@ -15,13 +15,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
-        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    if (-not [string]::IsNullOrWhiteSpace($env:BARRICADE_SANDBOX_DIR)) {
+        $SandboxDir = $env:BARRICADE_SANDBOX_DIR
     } else {
         $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
         $repoParent = Split-Path -Parent $repoRootForSandbox
         $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-            Join-Path $repoParent 'Knoxframe-pz-clean'
+            Join-Path $repoParent 'Barricade-pz-clean'
         } else {
             ''
         }
@@ -96,9 +96,9 @@ $javaArgs = @(
     'zombie.network.GameServer',
     '-nosteam',
     "-cachedir=$serverCacheDir",
-    '-servername', 'knox_ref',
+    '-servername', 'barricade_ref',
     '-adminusername', 'admin',
-    '-adminpassword', 'knoxdev',
+    '-adminpassword', 'barricadedev',
     '-ip', '127.0.0.1'
 )
 
@@ -108,7 +108,7 @@ Write-Host '====================================================================
 Write-Host ("  Launch Mode : {0}" -f $(if ($useDedicated) { "Dedicated Server ($workingDir)" } else { "Client Fallback ($workingDir)" })) -ForegroundColor Cyan
 Write-Host "  JVM Heap    : -Xms${xmsGb}g -Xmx${RamGb}g" -ForegroundColor Cyan
 Write-Host "  Cache Dir   : $serverCacheDir" -ForegroundColor Cyan
-Write-Host '  Server Name : knox_ref (admin / knoxdev)' -ForegroundColor Cyan
+Write-Host '  Server Name : barricade_ref (admin / barricadedev)' -ForegroundColor Cyan
 Write-Host "  Stop cleanly: type 'quit' and press Enter." -ForegroundColor Yellow
 Write-Host ''
 

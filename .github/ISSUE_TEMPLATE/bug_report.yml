@@ -6,10 +6,10 @@ body:
     attributes:
       value: |
         Barricade is an early Pre-Alpha for local testing (`127.0.0.1`, `-nosteam`).
-        Never attach copyrighted Project Zomboid files, raw `.knoxcap` captures with credentials, personal paths, or real player tokens.
+        Never attach copyrighted Project Zomboid files, raw `.barricadecap` captures with credentials, personal paths, or real player tokens.
 
         Barricade — ранняя пре-альфа для локальных тестов (`127.0.0.1`, `-nosteam`).
-        Не прикладывайте файлы Project Zomboid, сырые захваты `.knoxcap` с учётными данными, личные пути и токены.
+        Не прикладывайте файлы Project Zomboid, сырые захваты `.barricadecap` с учётными данными, личные пути и токены.
   - type: input
     id: pz_build
     attributes:
@@ -61,8 +61,8 @@ body:
     attributes:
       label: Redacted log excerpt / Очищенный фрагмент логов
       description: |
-        Paste only the relevant `knox-server` lines and any Java exception or `ERROR`/`WARN` lines from client `console.txt` / `DebugLog.txt`.
+        Paste only the relevant `barricade-server` lines and any Java exception or `ERROR`/`WARN` lines from client `console.txt` / `DebugLog.txt`.
         Redact personal drive paths (`<path-to-ProjectZomboid>`), usernames, and IP addresses before posting.
 
-        Вставьте только нужные строки `knox-server` и сообщения об ошибках из `console.txt` / `DebugLog.txt` клиента.
+        Вставьте только нужные строки `barricade-server` и сообщения об ошибках из `console.txt` / `DebugLog.txt` клиента.
         Перед отправкой уберите личные пути (`<path-to-ProjectZomboid>`), имена пользователей и IP-адреса.

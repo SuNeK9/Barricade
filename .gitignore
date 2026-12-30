@@ -1,6 +1,6 @@
 /target/
 /.captures/
-*.knoxcap
+*.barricadecap
 *.pcap
 *.pcapng
 *.db

@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Inspects the newest .knoxcap capture in <SandboxDir>\captures using knox-proxy.
+    Inspects the newest .barricadecap capture in <SandboxDir>\captures using barricade-proxy.
 .DESCRIPTION
-    Finds the most recently modified .knoxcap file and runs
-    `cargo run --release -p knox-proxy -- inspect` with summary or timeline/hex flags.
+    Finds the most recently modified .barricadecap file and runs
+    `cargo run --release -p barricade-proxy -- inspect` with summary or timeline/hex flags.
 #>
 [CmdletBinding()]
 param(
@@ -17,13 +17,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
-        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    if (-not [string]::IsNullOrWhiteSpace($env:BARRICADE_SANDBOX_DIR)) {
+        $SandboxDir = $env:BARRICADE_SANDBOX_DIR
     } else {
         $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
         $repoParent = Split-Path -Parent $repoRootForSandbox
         $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-            Join-Path $repoParent 'Knoxframe-pz-clean'
+            Join-Path $repoParent 'Barricade-pz-clean'
         } else {
             ''
         }
@@ -47,21 +47,21 @@ if (-not (Test-Path -LiteralPath $capturesDir)) {
     throw "Captures directory does not exist: $capturesDir. Run .\tools\dev\start-proxy.ps1 first to record a capture."
 }
 
-$captures = @(Get-ChildItem -LiteralPath $capturesDir -Filter '*.knoxcap' -File | Sort-Object LastWriteTimeUtc -Descending)
+$captures = @(Get-ChildItem -LiteralPath $capturesDir -Filter '*.barricadecap' -File | Sort-Object LastWriteTimeUtc -Descending)
 if ($captures.Count -eq 0) {
-    throw "No .knoxcap files found in $capturesDir. Record a session with .\tools\dev\start-proxy.ps1 first."
+    throw "No .barricadecap files found in $capturesDir. Record a session with .\tools\dev\start-proxy.ps1 first."
 }
 
 $latest = $captures[0]
 
-Write-Host '=== Inspecting Latest Knoxframe Capture ===' -ForegroundColor Cyan
+Write-Host '=== Inspecting Latest Barricade Capture ===' -ForegroundColor Cyan
 Write-Host ("  File     : {0}" -f $latest.FullName)
 Write-Host ("  Size     : {0} bytes" -f $latest.Length)
 Write-Host ("  Modified : {0}" -f $latest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
 Write-Host ''
 
 $cargoArgs = @(
-    'run', '--release', '-p', 'knox-proxy', '--',
+    'run', '--release', '-p', 'barricade-proxy', '--',
     'inspect',
     $latest.FullName
 )

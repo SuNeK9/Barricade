@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Starts knox-proxy to transparently relay and record PZ 42.23 traffic to .knoxcap.
+    Starts barricade-proxy to transparently relay and record PZ 42.23 traffic to .barricadecap.
 .DESCRIPTION
-    Runs knox-proxy in release mode from the repository root and writes captures
+    Runs barricade-proxy in release mode from the repository root and writes captures
     under <SandboxDir>\captures.
 #>
 [CmdletBinding()]
@@ -19,13 +19,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
-        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    if (-not [string]::IsNullOrWhiteSpace($env:BARRICADE_SANDBOX_DIR)) {
+        $SandboxDir = $env:BARRICADE_SANDBOX_DIR
     } else {
         $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
         $repoParent = Split-Path -Parent $repoRootForSandbox
         $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-            Join-Path $repoParent 'Knoxframe-pz-clean'
+            Join-Path $repoParent 'Barricade-pz-clean'
         } else {
             ''
         }
@@ -60,7 +60,7 @@ if ($AuxListen -match ':(\d+)$') {
 }
 
 Write-Host '=====================================================================' -ForegroundColor Cyan
-Write-Host 'Knoxframe Transparent Capture Proxy (knox-proxy)' -ForegroundColor Cyan
+Write-Host 'Barricade Transparent Capture Proxy (barricade-proxy)' -ForegroundColor Cyan
 Write-Host '=====================================================================' -ForegroundColor Cyan
 Write-Host "  Primary Relay : $Listen -> $Upstream"
 if (-not [string]::IsNullOrWhiteSpace($AuxListen) -and -not [string]::IsNullOrWhiteSpace($AuxUpstream)) {
@@ -77,7 +77,7 @@ if ($listenPort -and $auxPort) {
 Write-Host ''
 
 $cargoArgs = @(
-    'run', '--release', '-p', 'knox-proxy', '--',
+    'run', '--release', '-p', 'barricade-proxy', '--',
     'run',
     '--listen', $Listen,
     '--upstream', $Upstream

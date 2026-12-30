@@ -62,6 +62,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "barricade-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "barricade-formats"
+version = "0.1.0"
+dependencies = [
+ "barricade-core",
+ "thiserror",
+]
+
+[[package]]
+name = "barricade-protocol"
+version = "0.1.0"
+dependencies = [
+ "barricade-core",
+ "bytes",
+ "thiserror",
+]
+
+[[package]]
+name = "barricade-proxy"
+version = "0.1.0"
+dependencies = [
+ "barricade-core",
+ "barricade-raknet",
+ "bytes",
+ "clap",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "barricade-raknet"
+version = "0.1.0"
+dependencies = [
+ "barricade-core",
+ "bytes",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "barricade-server"
+version = "0.1.0"
+dependencies = [
+ "barricade-core",
+ "barricade-formats",
+ "barricade-protocol",
+ "barricade-raknet",
+ "clap",
+ "serde",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -162,73 +229,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "knox-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "knox-formats"
-version = "0.1.0"
-dependencies = [
- "knox-core",
- "thiserror",
-]
-
-[[package]]
-name = "knox-protocol"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "knox-core",
- "thiserror",
-]
-
-[[package]]
-name = "knox-proxy"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "knox-core",
- "knox-raknet",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "knox-raknet"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "knox-core",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "knox-server"
-version = "0.1.0"
-dependencies = [
- "clap",
- "knox-core",
- "knox-formats",
- "knox-protocol",
- "knox-raknet",
- "serde",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "lazy_static"

@@ -18,13 +18,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
-        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    if (-not [string]::IsNullOrWhiteSpace($env:BARRICADE_SANDBOX_DIR)) {
+        $SandboxDir = $env:BARRICADE_SANDBOX_DIR
     } else {
         $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
         $repoParent = Split-Path -Parent $repoRootForSandbox
         $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-            Join-Path $repoParent 'Knoxframe-pz-clean'
+            Join-Path $repoParent 'Barricade-pz-clean'
         } else {
             ''
         }
@@ -101,8 +101,8 @@ if (-not [string]::IsNullOrWhiteSpace($DirectConnect)) {
 
 Write-Host ''
 Write-Host 'How to connect inside the clean client:' -ForegroundColor Yellow
-Write-Host "  1) Record traffic via knox-proxy : JOIN -> IP 127.0.0.1, Port 16265, any username (e.g. dev$Slot)."
-Write-Host "  2) Test Rust knox-server directly: JOIN -> IP 127.0.0.1, Port 16261, any username (e.g. dev$Slot)."
+Write-Host "  1) Record traffic via barricade-proxy : JOIN -> IP 127.0.0.1, Port 16265, any username (e.g. dev$Slot)."
+Write-Host "  2) Test Rust barricade-server directly: JOIN -> IP 127.0.0.1, Port 16261, any username (e.g. dev$Slot)."
 Write-Host ''
 
 # Prevent inherited JVM agent env vars from leaking into the clean client.
