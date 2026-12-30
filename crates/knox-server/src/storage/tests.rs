@@ -87,7 +87,7 @@ fn rejects_bad_header_lengths_checksum_and_trailing_data() {
     store.save(&WorldState::default(), "test").unwrap();
     let path = store.snapshot_path();
     let bytes = fs::read(&path).unwrap();
-    assert_eq!(&bytes[..16], b"KNOXDB01\0\x02\0\x2a\0\x17\0\0");
+    assert_eq!(&bytes[..16], b"KNOXDB01\0\x03\0\x2a\0\x17\0\0");
     let reject = |data: &[u8]| {
         fs::write(&path, data).unwrap();
         store.load().unwrap_err()
@@ -124,6 +124,9 @@ fn pre_wire_snapshot_restores_door_without_an_object_index() {
     store.save(&world, "w").unwrap();
     let mut bytes = fs::read(store.snapshot_path()).unwrap();
     bytes[9] = 1;
+    // Strip v3 trailer (world_seed: 8B + seeded_loot_chunks count: 4B).
+    bytes.truncate(bytes.len() - 12);
+    // Strip v2 door object_index byte.
     bytes.remove(HEADER_SIZE + 3 + 24 + 4 + 20);
     let len = (bytes.len() - HEADER_SIZE) as u32;
     let crc = crc32(&bytes[HEADER_SIZE..]);
@@ -133,6 +136,55 @@ fn pre_wire_snapshot_restores_door_without_an_object_index() {
     let loaded = store.load().unwrap().unwrap().world;
     assert_eq!(loaded.door_for_object(SQUARE, 1), Some(key));
     assert!(loaded.door_state(key).unwrap().is_open);
+    assert_eq!(loaded.world_seed, crate::config::DEFAULT_WORLD_SEED);
+}
+
+#[test]
+fn v2_snapshot_upgrades_cleanly_to_v3_and_v3_persists_seed_and_chunks() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    world.world_seed = 0x1234_5678_9ABC_DEF0;
+    let key = DoorKey {
+        square: SQUARE,
+        north: false,
+    };
+    world.register_door_object(key, 4, true, false);
+    let chest = ContainerKey::WorldContainer {
+        square: SQUARE,
+        index: 3,
+    };
+    let item = world.mint_item("Base.Axe", 15, chest).unwrap();
+    let seeded_a = knox_core::ChunkCoord { x: 1336, y: 1172 };
+    let seeded_b = knox_core::ChunkCoord { x: -4, y: 9 };
+    assert!(world.mark_loot_chunk_seeded(seeded_a));
+    assert!(world.mark_loot_chunk_seeded(seeded_b));
+    store.save(&world, "w").unwrap();
+
+    // Verify v3 roundtrip preserves seed and seeded_loot_chunks.
+    let v3_loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(v3_loaded.world_seed, 0x1234_5678_9ABC_DEF0);
+    assert!(v3_loaded.is_loot_chunk_seeded(seeded_a));
+    assert!(v3_loaded.is_loot_chunk_seeded(seeded_b));
+    assert_eq!(v3_loaded.seeded_loot_chunks().len(), 2);
+    assert_eq!(v3_loaded.get_item(item).unwrap().location, chest);
+
+    // Strip the v3 trailer (8B seed + 4B count + 2 * 8B coords = 28B) to build a v2 snapshot.
+    let mut bytes = fs::read(store.snapshot_path()).unwrap();
+    bytes[9] = 2;
+    bytes.truncate(bytes.len() - 28);
+    let len = (bytes.len() - HEADER_SIZE) as u32;
+    let crc = crc32(&bytes[HEADER_SIZE..]);
+    bytes[16..20].copy_from_slice(&len.to_be_bytes());
+    bytes[20..24].copy_from_slice(&crc.to_be_bytes());
+    fs::write(store.snapshot_path(), bytes).unwrap();
+
+    let v2_loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(v2_loaded.world_seed, crate::config::DEFAULT_WORLD_SEED);
+    assert_eq!(v2_loaded.door_for_object(SQUARE, 4), Some(key));
+    assert_eq!(v2_loaded.get_item(item).unwrap().location, chest);
+    // Occupied v2 world-container chunk is marked seeded on upgrade to prevent double-seeding.
+    assert!(v2_loaded.is_loot_chunk_seeded(SQUARE.chunk_coord()));
 }
 
 #[test]

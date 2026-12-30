@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use knox_core::SquareCoord;
 
-use super::{frame, packet_id, require};
+use super::{ItemWireSpec, encode_inventory_item, frame, packet_id, require};
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
@@ -339,6 +339,31 @@ impl InventoryItem {
 
     pub fn new(item_id: i32, registry_id: i16, condition: Option<u8>) -> Self {
         Self::minimal(item_id, registry_id, condition, false)
+    }
+
+    /// Builds a wire `InventoryItem` for any Build `42.23.0` item class via [`encode_inventory_item`].
+    pub fn from_wire_spec(spec: &ItemWireSpec) -> Result<Self, ProtocolError> {
+        let blob = encode_inventory_item(spec)?;
+        let mut r = PacketReader::new(&blob);
+        let registry_id = r.read_i16_be()?;
+        require(
+            registry_id >= 0 && r.read_u8()? == 0xff,
+            "item registry header",
+        )?;
+        let item_id = r.read_i32_be()?;
+        require(item_id > 0, "item ID")?;
+        let flags = r.read_u8()?;
+        let uses = (flags & 1 != 0).then(|| r.read_i32_be()).transpose()?;
+        let condition = (flags & 4 != 0).then(|| r.read_u8()).transpose()?;
+        Ok(Self {
+            item_id,
+            registry_id,
+            condition,
+            stack_ids: Vec::new(),
+            flags: flags & !4,
+            uses,
+            fields: Bytes::copy_from_slice(r.read_remaining()),
+        })
     }
 
     fn minimal(item_id: i32, registry_id: i16, condition: Option<u8>, weapon: bool) -> Self {

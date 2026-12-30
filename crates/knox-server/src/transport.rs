@@ -60,6 +60,10 @@ impl BoundServer {
         self.engine.set_chunk_provider(provider);
     }
 
+    pub fn set_loot_tables(&mut self, tables: Option<knox_formats::LootTables>) {
+        self.engine.set_loot_tables(tables);
+    }
+
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> EngineSummary {
         let (handle, events) = self.transport.spawn();
         let (tx, mut commands) = mpsc::channel(4096);

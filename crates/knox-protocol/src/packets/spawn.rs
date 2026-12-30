@@ -1416,6 +1416,40 @@ mod tests {
     }
 
     #[test]
+    fn create_player_response_zeros_all_17_body_part_stiffness_floats() {
+        let req = request();
+        let response =
+            CreatePlayerResponse::from_request(&req, 1, POS, "test", |_| Some(1)).unwrap();
+        let frame = response.encode().unwrap();
+        let mut r = PacketReader::new(&frame.payload);
+        // Parse prefix up to BodyDamage (fresh_health).
+        r.read_bytes_exact(11).unwrap();
+        let _ = read_pos(&mut r).unwrap();
+        assert_eq!(r.read_i32_be().unwrap(), 5);
+        assert!(!r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        let _ = SurvivorDesc::read(&mut r).unwrap();
+        let _ = HumanVisual::read(&mut r).unwrap();
+        assert_eq!(text(&mut r).unwrap(), "none");
+        assert!(r.read_bool().unwrap());
+        for _ in 0..r.read_u16_be().unwrap() {
+            let _ = SpawnItem::read(&mut r).unwrap();
+        }
+        let body_damage_offset = r.position();
+        let body_parts_start = body_damage_offset + 106; // looted + cap + asleep + wake + 24 stats
+        const BODY_PART_STRIDE: usize = 93;
+        for part_idx in 0..17 {
+            let part = &frame.payload[body_parts_start + part_idx * BODY_PART_STRIDE
+                ..body_parts_start + (part_idx + 1) * BODY_PART_STRIDE];
+            let health = f32::from_be_bytes(part[8..12].try_into().unwrap());
+            let stiffness = f32::from_be_bytes(part[77..81].try_into().unwrap());
+            assert_eq!(health, 100.0, "BodyPart[{part_idx}] health");
+            assert_eq!(stiffness, 0.0, "BodyPart[{part_idx}] stiffness must be 0.0");
+            assert_eq!(&part[77..81], &0.0f32.to_be_bytes());
+        }
+    }
+
+    #[test]
     fn join_distinguishes_local_clock_from_remote_appearance() {
         assert_eq!(
             PlayerConnectRequest::decode(&[2, 13])

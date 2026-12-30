@@ -3,12 +3,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use knox_core::{ChunkCoord, OnlineId, PeerId, ServerTick, SquareCoord, WorldPos};
-use knox_formats::{ExtractedContainer, ExtractedDoor};
+use knox_formats::{ExtractedContainer, ExtractedDoor, ExtractedRoom, LootTables};
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
+use crate::chunks::match_container_room;
+use crate::config::DEFAULT_WORLD_SEED;
+use crate::item_factory::ItemFactory;
+
 #[cfg(test)]
 mod tests;
+
+/// Default upper bound on procedurally rolled items per world container.
+pub const DEFAULT_MAX_LOOT_PER_CONTAINER: usize = 4;
+
+/// Borrowed catalog and loot tables passed when seeding newly registered map chunks.
+pub struct LootSeedContext<'a> {
+    pub tables: &'a LootTables,
+    pub factory: &'a ItemFactory,
+    pub max_items_per_container: usize,
+}
 
 pub struct ServerClock {
     interval: Interval,
@@ -216,10 +230,12 @@ pub struct WorldState {
     pub(crate) tick: ServerTick,
     pub(crate) world_revision: u64,
     pub(crate) next_item_id: u64,
+    pub world_seed: u64,
     pub(crate) dirty: bool,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
     registered_chunks: HashSet<ChunkCoord>,
+    pub(crate) seeded_loot_chunks: BTreeSet<(i32, i32)>,
     containers: HashMap<ContainerKey, String>,
     pub(crate) doors: BTreeMap<DoorKey, DoorState>,
     pub(crate) profiles: BTreeMap<String, PlayerProfile>,
@@ -234,10 +250,12 @@ impl Default for WorldState {
             tick: ServerTick(0),
             world_revision: 0,
             next_item_id: 1,
+            world_seed: DEFAULT_WORLD_SEED,
             dirty: false,
             players: HashMap::new(),
             chunk_subscribers: HashMap::new(),
             registered_chunks: HashSet::new(),
+            seeded_loot_chunks: BTreeSet::new(),
             containers: HashMap::new(),
             doors: BTreeMap::new(),
             profiles: BTreeMap::new(),
@@ -434,6 +452,25 @@ impl WorldState {
         self.chunk_subscribers.get(&chunk)
     }
 
+    pub fn is_loot_chunk_seeded(&self, coord: ChunkCoord) -> bool {
+        self.seeded_loot_chunks.contains(&(coord.x, coord.y))
+    }
+
+    pub fn mark_loot_chunk_seeded(&mut self, coord: ChunkCoord) -> bool {
+        if self.seeded_loot_chunks.insert((coord.x, coord.y)) {
+            self.changed();
+            return true;
+        }
+        false
+    }
+
+    pub fn seeded_loot_chunks(&self) -> impl ExactSizeIterator<Item = ChunkCoord> + '_ {
+        self.seeded_loot_chunks
+            .iter()
+            .map(|&(x, y)| ChunkCoord { x, y })
+    }
+
+    #[cfg(test)]
     pub(crate) fn register_chunk(
         &mut self,
         coord: ChunkCoord,
@@ -441,9 +478,22 @@ impl WorldState {
         containers: Vec<ExtractedContainer>,
         spawn: WorldPos,
     ) -> Result<(), WorldError> {
+        self.register_chunk_with_loot(coord, doors, containers, &[], spawn, None)?;
+        Ok(())
+    }
+
+    pub fn register_chunk_with_loot(
+        &mut self,
+        coord: ChunkCoord,
+        doors: Vec<ExtractedDoor>,
+        containers: Vec<ExtractedContainer>,
+        rooms: &[ExtractedRoom],
+        spawn: WorldPos,
+        loot: Option<&LootSeedContext<'_>>,
+    ) -> Result<usize, WorldError> {
         // Arbitrary out-of-map requests must not grow the registration set.
         if (doors.is_empty() && containers.is_empty()) || !self.registered_chunks.insert(coord) {
-            return Ok(());
+            return Ok(0);
         }
         for door in doors {
             if let Ok(index) = u8::try_from(door.obj_index) {
@@ -460,6 +510,7 @@ impl WorldState {
             z: spawn.z,
         };
         let mut nearest = None;
+        let mut registered_containers = Vec::with_capacity(containers.len());
         for container in containers {
             let (Ok(object), Ok(slot)) = (
                 u8::try_from(container.obj_index),
@@ -469,7 +520,8 @@ impl WorldState {
             };
             let square = container.square;
             let key = ContainerKey::object(square, object, slot);
-            self.containers.insert(key, container.container_type);
+            self.containers
+                .insert(key, container.container_type.clone());
             if square.z == origin.z && square.chunk_coord() == origin.chunk_coord() {
                 let distance =
                     square.x.abs_diff(origin.x).pow(2) + square.y.abs_diff(origin.y).pow(2);
@@ -477,7 +529,63 @@ impl WorldState {
                     nearest = Some((distance, key));
                 }
             }
+            registered_containers.push((key, container));
         }
+
+        if registered_containers.is_empty() || self.is_loot_chunk_seeded(coord) {
+            return Ok(0);
+        }
+
+        if let Some(ctx) = loot {
+            let mut minted = 0usize;
+            for (key, container) in &registered_containers {
+                let room_name = match_container_room(container, rooms, Some(ctx.tables));
+                let seed = container_loot_seed(self.world_seed, container);
+                let rolled = ctx.tables.roll_container_loot(
+                    room_name,
+                    &container.container_type,
+                    seed,
+                    ctx.max_items_per_container,
+                    ctx.factory.catalog(),
+                );
+                let mut container_minted = 0usize;
+                for full_type in rolled {
+                    if ctx.factory.registry_id(&full_type).is_none() {
+                        continue;
+                    }
+                    let cond = ctx.factory.default_condition(&full_type);
+                    self.mint_item(full_type, cond, *key)?;
+                    minted += 1;
+                    container_minted += 1;
+                }
+                tracing::debug!(
+                    ?coord,
+                    ?key,
+                    room = room_name,
+                    container = %container.container_type,
+                    minted = container_minted,
+                    "seeded container loot"
+                );
+            }
+            // Keep M1 starter Axe + Bandage present in the spawn nightstand alongside rolled loot.
+            if coord == origin.chunk_coord()
+                && let Some((_, key)) = nearest
+            {
+                for starter in ["Base.Axe", "Base.Bandage"] {
+                    if ctx.factory.registry_id(starter).is_some()
+                        && !self
+                            .container_items(key)
+                            .any(|item| item.full_type == starter)
+                    {
+                        self.mint_item(starter, ctx.factory.default_condition(starter), key)?;
+                        minted += 1;
+                    }
+                }
+            }
+            self.mark_loot_chunk_seeded(coord);
+            return Ok(minted);
+        }
+
         if self.next_item_id == 1
             && self.items.is_empty()
             && let Some((_, key)) = nearest
@@ -485,9 +593,11 @@ impl WorldState {
             for name in ["Base.Axe", "Base.Bandage"] {
                 self.mint_item(name, ItemRecord::DEFAULT_CONDITION, key)?;
             }
+            self.mark_loot_chunk_seeded(coord);
             tracing::info!(?key, "seeded starter items");
+            return Ok(2);
         }
-        Ok(())
+        Ok(0)
     }
 
     pub(crate) fn known_container(&self, key: ContainerKey) -> bool {
@@ -757,4 +867,20 @@ impl WorldState {
             }
         }
     }
+}
+
+fn container_loot_seed(world_seed: u64, container: &ExtractedContainer) -> u64 {
+    let mut x = world_seed
+        ^ (u64::from(container.square.x as u32) << 32)
+        ^ u64::from(container.square.y as u32);
+    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(
+        (u64::from(container.square.z as u8) << 32)
+            | (u64::from(container.obj_index) << 16)
+            | u64::from(container.index),
+    );
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }

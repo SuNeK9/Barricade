@@ -22,6 +22,9 @@ pub enum ConfigError {
     Invalid(&'static str),
 }
 
+/// Deterministic non-zero default seed for fresh worlds (`<= i64::MAX` for TOML compatibility).
+pub const DEFAULT_WORLD_SEED: u64 = 0x4B4E_4F58_4234_3233;
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -29,6 +32,7 @@ pub struct ServerConfig {
     pub max_players: usize,
     pub tick_rate_hz: u32,
     pub world_name: String,
+    pub world_seed: u64,
     pub save_dir: PathBuf,
     /// Optional stock game root containing media/scripts.
     pub game_dir: Option<PathBuf>,
@@ -49,6 +53,7 @@ impl Default for ServerConfig {
             max_players: transport.max_connections,
             tick_rate_hz: 20,
             world_name: "knoxframe".into(),
+            world_seed: DEFAULT_WORLD_SEED,
             save_dir: "data/world".into(),
             game_dir: None,
             autosave_interval_secs: 60,
@@ -101,6 +106,9 @@ impl ServerConfig {
         }
         if self.world_name.len() > u16::MAX as usize {
             return Err(ConfigError::Invalid("world_name exceeds 65535 bytes"));
+        }
+        if self.world_seed == 0 {
+            return Err(ConfigError::Invalid("world_seed must be non-zero"));
         }
         Ok(())
     }

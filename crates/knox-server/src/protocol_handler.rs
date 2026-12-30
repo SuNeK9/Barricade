@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use knox_core::{ChannelId, ChunkCoord, OnlineId, PeerId, Reliability, SquareCoord, WorldPos};
-use knox_formats::ItemCatalog;
+use knox_formats::{ItemCatalog, LootTables};
 use knox_protocol::packets::*;
 use knox_protocol::{GamePacketFrame, ProtocolError, TARGET_BUILD, WireEnvelope, packet_id};
 use knox_raknet::OutboundPacket;
@@ -9,26 +9,22 @@ use tracing::{debug, info, warn};
 
 use crate::ServerError;
 use crate::chunks::ChunkProvider;
-use crate::config::{ConfigError, ServerConfig};
+use crate::config::ServerConfig;
 use crate::engine::ServerCommand;
+use crate::item_factory::ItemFactory;
 use crate::session::{LoadingStage, SessionManager, SessionState};
 use crate::world::{
-    ChunkInterest, ContainerKey, DoorKey, DoorState, ItemId, ItemRecord, WorldState,
+    ChunkInterest, ContainerKey, DEFAULT_MAX_LOOT_PER_CONTAINER, DoorKey, DoorState, ItemId,
+    ItemRecord, LootSeedContext, WorldState,
 };
 
 pub(crate) struct ProtocolHandler {
     pub(crate) chunks: Box<dyn ChunkProvider>,
+    pub(crate) loot_tables_override: Option<LootTables>,
     spawn: WorldPos,
     started: Instant,
     bootstrap: Vec<GamePacketFrame>,
-    base_items: Vec<BaseItem>,
-}
-
-struct BaseItem {
-    name: String,
-    location: Option<String>,
-    model: Option<String>,
-    weapon: bool,
+    items: ItemFactory,
 }
 
 pub(crate) enum DispatchError {
@@ -48,75 +44,19 @@ impl ProtocolHandler {
         chunks: Box<dyn ChunkProvider>,
         spawn: WorldPos,
     ) -> Result<Self, ServerError> {
-        let mut base_items = if let Some(root) = &config.game_dir {
+        let items = if let Some(root) = &config.game_dir {
             let report = ItemCatalog::load_dir(&root.join("media/scripts"))?;
-            let names: Vec<_> = report
-                .catalog
-                .iter()
-                .filter(|(_, item)| item.module == "Base")
-                .map(|(_, item)| BaseItem {
-                    name: item.short_name.clone(),
-                    location: item.properties.get("BodyLocation").cloned(),
-                    model: item.properties.get("ClothingItem").cloned(),
-                    weapon: item.item_type.as_deref() == Some("base:weapon"),
-                })
-                .collect();
-            if names.is_empty() {
-                return Err(ConfigError::Invalid(
-                    "no Base items found under game_dir/media/scripts",
-                )
-                .into());
-            }
             info!(
                 files = report.files_scanned,
                 items = report.catalog.len(),
                 warnings = report.warnings.len(),
                 "loaded item catalog"
             );
-            names
+            ItemFactory::from_catalog(report.catalog)?
         } else {
-            [
-                "Apple",
-                "Axe",
-                "Bandage",
-                "BaseballBat",
-                "BerryGeneric1",
-                "Hammer",
-                "MushroomGeneric5",
-                "WaterBottle",
-            ]
-            .into_iter()
-            .map(|name| BaseItem {
-                name: name.into(),
-                location: None,
-                model: None,
-                weapon: matches!(name, "Axe" | "BaseballBat" | "Hammer"),
-            })
-            .chain(
-                [
-                    ("Belt2", "base:belt"),
-                    ("Hat_GolfHat", "base:hat"),
-                    ("Shirt_CropTopTINT", "base:tanktop"),
-                    ("Shirt_HawaiianTINT", "base:shortsleeveshirt"),
-                    ("Shoes_Strapped", "base:shoes"),
-                    ("Socks_Long", "base:socks"),
-                    ("Trousers_Denim", "base:pants"),
-                ]
-                .map(|(name, slot)| BaseItem {
-                    name: name.into(),
-                    location: Some(slot.into()),
-                    model: (name == "Belt2").then(|| "Belt".into()),
-                    weapon: false,
-                }),
-            )
-            .collect()
+            ItemFactory::fallback_minimal()?
         };
-        // WorldDictionary assigns registry shorts in exactly this order.
-        base_items.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let details = connection_details(
-            config.max_players,
-            base_items.iter().map(|item| item.name.as_str()),
-        )?;
+        let details = connection_details(config.max_players, items.ordered_short_names()?)?;
         let mut bootstrap = ServerBootstrapChunk::vanilla()
             .filter(|region| config.game_dir.is_none() || region.index == 1)
             .map(|mut region| {
@@ -144,20 +84,22 @@ impl ProtocolHandler {
         );
         Ok(Self {
             chunks,
+            loot_tables_override: None,
             spawn,
             started: Instant::now(),
             bootstrap,
-            base_items,
+            items,
         })
     }
 
+    fn loot_tables(&self) -> Option<&LootTables> {
+        self.loot_tables_override
+            .as_ref()
+            .or_else(|| self.chunks.loot_tables())
+    }
+
     fn registry_id(&self, item: &str) -> Option<i16> {
-        let short = item.strip_prefix("Base.").unwrap_or(item);
-        let index = self
-            .base_items
-            .binary_search_by(|item| item.name.as_str().cmp(short))
-            .ok()?;
-        i16::try_from(index).ok()
+        self.items.registry_id(item)
     }
 
     pub fn dispatch(
@@ -313,7 +255,12 @@ impl ProtocolHandler {
                 }
                 let requests = RequestZipList::decode(body)?.entries;
                 let mut out = Vec::new();
-                let (mut doors, mut containers) = (0, 0);
+                let loot_ctx = self.loot_tables().map(|tables| LootSeedContext {
+                    tables,
+                    factory: &self.items,
+                    max_items_per_container: DEFAULT_MAX_LOOT_PER_CONTAINER,
+                });
+                let (mut doors, mut containers, mut minted) = (0, 0, 0);
                 for entry in &requests {
                     let Some(loaded) = self.chunks.load_chunk(entry.coord) else {
                         return Err(DispatchError::Denied("missing terrain"));
@@ -327,8 +274,15 @@ impl ProtocolHandler {
                     }
                     doors += loaded.doors.len();
                     containers += loaded.containers.len();
-                    world
-                        .register_chunk(entry.coord, loaded.doors, loaded.containers, self.spawn)
+                    minted += world
+                        .register_chunk_with_loot(
+                            entry.coord,
+                            loaded.doors,
+                            loaded.containers,
+                            &loaded.rooms,
+                            self.spawn,
+                            loot_ctx.as_ref(),
+                        )
                         .map_err(|_| DispatchError::Denied("invalid map features"))?;
                 }
                 debug!(
@@ -336,6 +290,7 @@ impl ProtocolHandler {
                     chunks = requests.len(),
                     doors,
                     containers,
+                    minted,
                     parts = out.len(),
                     "SentChunk"
                 );
@@ -381,19 +336,15 @@ impl ProtocolHandler {
                     |name| self.registry_id(name),
                 )?;
                 for (item, (slot, _)) in player.inventory.iter_mut().zip(&mut player.worn) {
-                    let BaseItem {
-                        location, model, ..
-                    } = self
-                        .base_items
-                        .get(item.registry_id as usize)
+                    let (location, model) = self
+                        .items
+                        .worn_metadata(item.registry_id)
                         .ok_or_else(invalid)?;
-                    *slot = location
-                        .clone()
-                        .ok_or(ProtocolError::InvalidField("item is not wearable"))?;
+                    *slot = location.ok_or(ProtocolError::InvalidField("item is not wearable"))?;
                     if let (Some(model), SpawnItemKind::Clothing { visual, .. }) =
                         (model, &mut item.kind)
                     {
-                        visual.clothing_item.clone_from(model);
+                        visual.clothing_item = model;
                     }
                 }
                 let result = vec![
@@ -643,19 +594,8 @@ impl ProtocolHandler {
         Ok(())
     }
 
-    fn wire_item(&self, item: &ItemRecord) -> Option<InventoryItem> {
-        let id = i32::try_from(item.id.0).ok()?;
-        if id >= STARTER_ITEM_BASE {
-            return None;
-        }
-        let condition = u8::try_from(item.condition).ok()?;
-        let registry = self.registry_id(&item.full_type)?;
-        let condition = (item.condition != ItemRecord::DEFAULT_CONDITION).then_some(condition);
-        Some(if self.base_items.get(registry as usize)?.weapon {
-            InventoryItem::hand_weapon(id, registry, condition)
-        } else {
-            InventoryItem::new(id, registry, condition)
-        })
+    fn wire_item(&self, item: &ItemRecord) -> Result<Option<InventoryItem>, ProtocolError> {
+        self.items.encode_wire_item(item)
     }
 
     fn send_items(
@@ -672,7 +612,7 @@ impl ProtocolHandler {
                 return Err(DispatchError::Denied("inventory too large"));
             }
             items.push(
-                self.wire_item(item)
+                self.wire_item(item)?
                     .ok_or(DispatchError::Denied("unsupported inventory item"))?,
             );
         }
@@ -730,7 +670,10 @@ impl ProtocolHandler {
             return reject();
         }
         let id = ItemId(transfer.item_id as u64);
-        let Some(item) = world.get_item(id).and_then(|item| self.wire_item(item)) else {
+        let Some(record) = world.get_item(id) else {
+            return reject();
+        };
+        let Some(item) = self.wire_item(record)? else {
             return reject();
         };
         transfer.player_id = actor.0;
@@ -964,7 +907,7 @@ mod tests {
         };
         let frame = AddInventoryItemToContainerPacket {
             container: Some(ContainerId::PlayerInventory(0)),
-            items: vec![handler.wire_item(&record).unwrap()],
+            items: vec![handler.wire_item(&record).unwrap().unwrap()],
         }
         .encode()
         .unwrap();

@@ -3,6 +3,7 @@
 pub mod chunks;
 pub mod config;
 pub mod engine;
+pub mod item_factory;
 mod protocol_handler;
 pub mod rate_limit;
 pub mod session;

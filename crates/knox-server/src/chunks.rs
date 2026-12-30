@@ -3,8 +3,8 @@ use std::sync::{LazyLock, Mutex};
 
 use knox_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
 use knox_formats::{
-    ExtractedContainer, ExtractedDoor, FormatError, NativeMapLoader, SynthesizedChunk,
-    load_spawnpoints_file,
+    ExtractedContainer, ExtractedDoor, ExtractedRoom, FormatError, LootTables, NativeMapLoader,
+    SynthesizedChunk, load_spawnpoints_file,
 };
 use tracing::{debug, info, warn};
 
@@ -15,6 +15,7 @@ pub struct LoadedChunk {
     pub wire_bytes: Vec<u8>,
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
+    pub rooms: Vec<ExtractedRoom>,
 }
 
 pub trait ChunkProvider: Send + Sync {
@@ -26,12 +27,67 @@ pub trait ChunkProvider: Send + Sync {
             wire_bytes: self.get_chunk_wire_bytes(coord)?,
             doors: Vec::new(),
             containers: Vec::new(),
+            rooms: Vec::new(),
         })
     }
+
+    fn loot_tables(&self) -> Option<&LootTables> {
+        None
+    }
+}
+
+/// Matches a container to the best room name on its `z` floor inside the same chunk.
+///
+/// Prefers rooms with an explicit `(room, container_type)` entry in `loot_tables` (largest
+/// `square_count`, tie-broken by lowest `room_id`), falls back to the dominant room on that
+/// `z` floor, and finally returns `"all"` when the chunk has no room intersecting that floor.
+#[must_use]
+pub fn match_container_room<'a>(
+    container: &ExtractedContainer,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    let pick_best = |iter: &mut dyn Iterator<Item = &'a ExtractedRoom>| {
+        iter.max_by(|a, b| {
+            a.square_count
+                .cmp(&b.square_count)
+                .then_with(|| b.room_id.cmp(&a.room_id))
+        })
+    };
+
+    if let Some(tables) = loot_tables {
+        let mut exact = rooms.iter().filter(|room| {
+            room.z == container.square.z
+                && !room.name.is_empty()
+                && has_exact_room_container(tables, &room.name, &container.container_type)
+        });
+        if let Some(matched) = pick_best(&mut exact) {
+            return matched.name.as_str();
+        }
+    }
+
+    let mut floor_rooms = rooms
+        .iter()
+        .filter(|room| room.z == container.square.z && !room.name.is_empty());
+    pick_best(&mut floor_rooms).map_or("all", |room| room.name.as_str())
+}
+
+fn has_exact_room_container(tables: &LootTables, room: &str, container: &str) -> bool {
+    if tables
+        .rooms
+        .contains_key(&(room.to_owned(), container.to_owned()))
+    {
+        return true;
+    }
+    let room_lc = room.to_ascii_lowercase();
+    let container_lc = container.to_ascii_lowercase();
+    (room_lc != room || container_lc != container)
+        && tables.rooms.contains_key(&(room_lc, container_lc))
 }
 
 pub struct NativeMapChunkProvider {
     loader: Mutex<NativeMapLoader>,
+    loot_tables: Option<LootTables>,
 }
 
 impl NativeMapChunkProvider {
@@ -45,9 +101,32 @@ impl NativeMapChunkProvider {
                 "loaded native map"
             );
         }
+        let loot_tables = match LootTables::load_from_game_dir(game_dir) {
+            Ok(tables) => {
+                info!(
+                    procedural = tables.procedural.len(),
+                    rooms = tables.rooms.len(),
+                    "loaded vanilla loot tables"
+                );
+                Some(tables)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "vanilla loot tables unavailable under game_dir; skipping procedural loot"
+                );
+                None
+            }
+        };
         Ok(Self {
             loader: Mutex::new(loader),
+            loot_tables,
         })
+    }
+
+    #[must_use]
+    pub fn loot_tables(&self) -> Option<&LootTables> {
+        self.loot_tables.as_ref()
     }
 
     /// The stock 42.23 bedroom has a clear path north to a door and an east-facing nightstand.
@@ -99,6 +178,21 @@ impl NativeMapChunkProvider {
             .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?
             .load_chunk(coord)
     }
+
+    fn native_chunk_with_rooms(
+        &self,
+        coord: ChunkCoord,
+    ) -> Result<Option<(SynthesizedChunk, Vec<ExtractedRoom>)>, FormatError> {
+        let mut loader = self
+            .loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?;
+        let Some(chunk) = loader.load_chunk(coord)? else {
+            return Ok(None);
+        };
+        let rooms = loader.load_chunk_rooms(coord)?.unwrap_or_default();
+        Ok(Some((chunk, rooms)))
+    }
 }
 
 impl ChunkProvider for NativeMapChunkProvider {
@@ -107,19 +201,21 @@ impl ChunkProvider for NativeMapChunkProvider {
     }
 
     fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
-        match self.native_chunk(coord) {
-            Ok(Some(chunk)) => {
+        match self.native_chunk_with_rooms(coord) {
+            Ok(Some((chunk, rooms))) => {
                 debug!(
                     ?coord,
                     bytes = chunk.wire_compressed.len(),
                     doors = chunk.doors.len(),
                     containers = chunk.containers.len(),
+                    rooms = rooms.len(),
                     "loaded native chunk"
                 );
                 Some(LoadedChunk {
                     wire_bytes: chunk.wire_compressed,
                     doors: chunk.doors,
                     containers: chunk.containers,
+                    rooms,
                 })
             }
             Ok(None) => {
@@ -131,6 +227,10 @@ impl ChunkProvider for NativeMapChunkProvider {
                 None
             }
         }
+    }
+
+    fn loot_tables(&self) -> Option<&LootTables> {
+        self.loot_tables.as_ref()
     }
 }
 
@@ -206,11 +306,12 @@ mod tests {
         let dir = crate::common::TestDir::new();
         let native = NativeMapChunkProvider {
             loader: Mutex::new(NativeMapLoader::new(dir.0.clone())),
+            loot_tables: None,
         };
         let missing = ChunkCoord { x: -1, y: -1 };
         let loaded = native.load_chunk(missing).unwrap();
         assert_eq!(loaded.wire_bytes, chunk(-1, -1));
-        assert!(loaded.doors.is_empty() && loaded.containers.is_empty());
+        assert!(loaded.doors.is_empty() && loaded.containers.is_empty() && loaded.rooms.is_empty());
         assert_eq!(
             native.get_chunk_wire_bytes(missing),
             Some(loaded.wire_bytes)
@@ -362,5 +463,63 @@ mod tests {
         assert_eq!(chunk(-1, -32), first);
         assert_eq!(chunk(1337, 1172), first);
         assert_eq!(chunk(i32::MIN, i32::MAX), first);
+    }
+
+    #[test]
+    fn container_room_matcher_prefers_exact_loot_table_room_then_dominant_floor_then_all() {
+        let mut tables = LootTables::default();
+        tables.rooms.insert(
+            ("kitchen".into(), "fridge".into()),
+            knox_formats::RoomContainerLoot {
+                room: "kitchen".into(),
+                container: "fridge".into(),
+                procedural_lists: Vec::new(),
+                direct_rolls: 1,
+                direct_items: Vec::new(),
+            },
+        );
+        let rooms = vec![
+            ExtractedRoom {
+                room_id: 1,
+                name: "bedroom".into(),
+                z: 0,
+                square_count: 30,
+            },
+            ExtractedRoom {
+                room_id: 2,
+                name: "kitchen".into(),
+                z: 0,
+                square_count: 14,
+            },
+            ExtractedRoom {
+                room_id: 3,
+                name: "attic".into(),
+                z: 1,
+                square_count: 40,
+            },
+        ];
+        let mk = |z, kind: &str| ExtractedContainer {
+            square: SquareCoord { x: 10, y: 10, z },
+            obj_index: 1,
+            index: 0,
+            container_type: kind.into(),
+            sprite_name: String::new(),
+        };
+        assert_eq!(
+            match_container_room(&mk(0, "fridge"), &rooms, Some(&tables)),
+            "kitchen"
+        );
+        assert_eq!(
+            match_container_room(&mk(0, "wardrobe"), &rooms, Some(&tables)),
+            "bedroom"
+        );
+        assert_eq!(
+            match_container_room(&mk(1, "crate"), &rooms, Some(&tables)),
+            "attic"
+        );
+        assert_eq!(
+            match_container_room(&mk(2, "crate"), &rooms, Some(&tables)),
+            "all"
+        );
     }
 }

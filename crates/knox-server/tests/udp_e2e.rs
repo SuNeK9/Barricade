@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use knox_core::{ChannelId, ChunkCoord, SquareCoord};
-use knox_formats::{ExtractedContainer, ExtractedDoor};
+use knox_formats::{
+    ExtractedContainer, ExtractedDoor, ExtractedRoom, LootEntry, LootTables, ProceduralTable,
+    RoomContainerLoot,
+};
 use knox_protocol::packets::*;
 use knox_protocol::{GamePacketFrame, PacketId, PacketWriter, WireEnvelope, packet_id};
 use knox_raknet::ack::{AckRange, encode_ack};
@@ -1003,6 +1006,7 @@ impl ChunkProvider for SpawnChunk {
                 chest(SquareCoord { z: 1, ..SPAWN }),
                 chest(SPAWN),
             ],
+            rooms: Vec::new(),
         })
     }
 }
@@ -1307,4 +1311,382 @@ async fn udp_graceful_shutdown_disconnects_active_clients() {
     assert_eq!(summary.stats.admitted_peers, 1);
     assert_eq!(summary.peers_at_shutdown.len(), 1);
     client.expect_disconnect().await;
+}
+
+struct MultiClassLootChunk {
+    fridge_square: SquareCoord,
+}
+
+impl ChunkProvider for MultiClassLootChunk {
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        let center = SPAWN.chunk_coord();
+        let neighbor = ChunkCoord {
+            x: center.x + 1,
+            y: center.y,
+        };
+        if coord != center && coord != neighbor {
+            return None;
+        }
+        FlatWorldChunkProvider.get_chunk_wire_bytes(coord)
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        let wire_bytes = self.get_chunk_wire_bytes(coord)?;
+        let center = SPAWN.chunk_coord();
+        if coord == center {
+            return Some(LoadedChunk {
+                wire_bytes,
+                doors: Vec::new(),
+                containers: vec![ExtractedContainer {
+                    square: SPAWN,
+                    obj_index: 3,
+                    index: 0,
+                    container_type: "counter".into(),
+                    sprite_name: "test_counter".into(),
+                }],
+                rooms: vec![ExtractedRoom {
+                    room_id: 1,
+                    name: "kitchen".into(),
+                    z: 0,
+                    square_count: 16,
+                }],
+            });
+        }
+        Some(LoadedChunk {
+            wire_bytes,
+            doors: Vec::new(),
+            containers: vec![ExtractedContainer {
+                square: self.fridge_square,
+                obj_index: 2,
+                index: 0,
+                container_type: "fridge".into(),
+                sprite_name: "test_fridge".into(),
+            }],
+            rooms: vec![ExtractedRoom {
+                room_id: 2,
+                name: "kitchen".into(),
+                z: 0,
+                square_count: 20,
+            }],
+        })
+    }
+}
+
+fn synthetic_kitchen_loot_tables() -> LootTables {
+    let mut tables = LootTables::default();
+    tables.procedural.insert(
+        "KitchenFridge".into(),
+        ProceduralTable {
+            name: "KitchenFridge".into(),
+            rolls: 2,
+            items: vec![LootEntry {
+                item_type: "Base.Apple".into(),
+                weight: 100.0,
+            }],
+        },
+    );
+    tables.rooms.insert(
+        ("kitchen".into(), "fridge".into()),
+        RoomContainerLoot {
+            room: "kitchen".into(),
+            container: "fridge".into(),
+            procedural_lists: vec![("KitchenFridge".into(), 100.0)],
+            direct_rolls: 0,
+            direct_items: Vec::new(),
+        },
+    );
+    tables
+}
+
+async fn request_two_chunks(client: &mut Client, first: ChunkCoord, second: ChunkCoord) {
+    let mut batch = PacketWriter::new();
+    batch.write_bytes(&[134, 0, 41]);
+    batch.write_i32_be(2);
+    for (req_id, coord) in [(0, first), (1, second)] {
+        batch.write_i32_be(req_id);
+        batch.write_i32_be(coord.x);
+        batch.write_i32_be(coord.y);
+        batch.write_i64_be(0);
+    }
+    client.send(batch.as_slice()).await;
+    client.receive_chunks(2).await;
+}
+
+async fn race_ground_pickup(client: &mut Client, own: i16, item: i32) -> i16 {
+    let WireEnvelope::Game(mut first) = client.receive_app().await else {
+        panic!("expected game packet");
+    };
+    let accepted = first.id == packet_id::ITEM_TRANSACTION;
+    if accepted {
+        assert_eq!(&first.payload[..2], &[11, 2]);
+        first = client
+            .game_reply(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+            .await;
+    }
+    assert_eq!(first.id, packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER);
+    assert_eq!(first.payload[0], 0x09);
+    let add = client
+        .game_reply(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+        .await;
+    assert_eq!(add.payload[0], 7);
+    let owner = i16::from_be_bytes(add.payload[1..3].try_into().unwrap());
+    assert_eq!(&add.payload[16..20], &item.to_be_bytes());
+    assert_eq!(accepted, owner == own);
+    let terminal = client.game_reply(packet_id::ITEM_TRANSACTION).await;
+    assert_eq!(&terminal.payload[..2], &[11, if accepted { 3 } else { 0 }]);
+    owner
+}
+
+#[tokio::test]
+async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
+    let dir = common::TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let center = SPAWN.chunk_coord();
+    let neighbor = ChunkCoord {
+        x: center.x + 1,
+        y: center.y,
+    };
+    let fridge_square = SquareCoord {
+        x: neighbor.x * 8 + 2,
+        y: neighbor.y * 8 + 2,
+        z: 0,
+    };
+    let chest_key = ContainerKey::WorldContainer {
+        square: SPAWN,
+        index: u16::from_le_bytes([3, 0]),
+    };
+    let fridge_key = ContainerKey::WorldContainer {
+        square: fridge_square,
+        index: u16::from_le_bytes([2, 0]),
+    };
+
+    // Pre-seed the spawn counter with 6 distinct item classes and mark only the spawn chunk seeded.
+    // The neighbor chunk remains unseeded so BoundServer rolls real LootTables into its fridge live!
+    let mut initial = WorldState::default();
+    let food_id = initial.mint_item("Base.Apple", 100, chest_key).unwrap();
+    let weapon_id = initial.mint_item("Base.Axe", 100, chest_key).unwrap();
+    let lit_id = initial.mint_item("Base.Book", 100, chest_key).unwrap();
+    let cloth_id = initial
+        .mint_item("Base.Trousers_Denim", 100, chest_key)
+        .unwrap();
+    let drain_id = initial
+        .mint_item("Base.WaterBottle", 100, chest_key)
+        .unwrap();
+    let bag_id = initial
+        .mint_item("Base.Bag_DuffelBag", 100, chest_key)
+        .unwrap();
+    initial.mark_loot_chunk_seeded(center);
+    store.save(&initial, "knoxframe").unwrap();
+
+    let spawn_bound = |save_dir: std::path::PathBuf| async move {
+        let mut server = BoundServer::bind(ServerConfig {
+            save_dir,
+            bind_addr: LOCAL.parse().unwrap(),
+            strict_unknown_packets: true,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        server.set_chunk_provider(MultiClassLootChunk { fridge_square });
+        server.set_loot_tables(Some(synthetic_kitchen_loot_tables()));
+        server
+    };
+
+    let bound = spawn_bound(dir.0.clone()).await;
+    let server = TestServer::launch(bound, dir);
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    // Enter world while streaming both `center` (6 multi-class items) and `neighbor` (live fridge loot).
+    alice.phase_one("alice", true).await;
+    request_two_chunks(&mut alice, center, neighbor).await;
+    // Finish alice's spawn & connect.
+    let mut create_alice = PacketWriter::new();
+    create_alice.write_bytes(&[134, 0, 5, 0]);
+    create_alice.write_pz_string_i16("Muldraugh, KY").unwrap();
+    create_alice.write_i32_be(1);
+    for field in ["alice", "Test", "Kate"] {
+        create_alice.write_pz_string_i16(field).unwrap();
+    }
+    create_alice.write_i32_be(1);
+    create_alice.write_pz_string_i16("base:unemployed").unwrap();
+    create_alice.write_i32_be(0);
+    create_alice.write_i32_be(0);
+    create_alice.write_pz_string_i16("VoiceFemale").unwrap();
+    create_alice.write_f32_be(0.0);
+    create_alice.write_i32_be(0);
+    create_alice.write_i16_be(2);
+    for (slot, item, texture) in [
+        ("base:belt", "Belt2", "Item_Belt"),
+        ("base:pants", "Trousers_Denim", "Item_TrousersDenimBlue"),
+    ] {
+        for field in [slot, item, texture] {
+            create_alice.write_pz_string_i16(field).unwrap();
+        }
+        for _ in 0..4 {
+            create_alice.write_f32_be(1.0);
+        }
+        create_alice.write_i32_be(0);
+        create_alice.write_i32_be(-1);
+        for _ in 0..4 {
+            create_alice.write_f32_be(1.0);
+        }
+    }
+    create_alice.write_bytes(&[0; 11]);
+    create_alice.write_i16_be(0);
+    alice.send(create_alice.as_slice()).await;
+    alice.game_reply(packet_id::CREATE_PLAYER).await;
+    alice.game_reply(packet_id::SERVER_MAP).await;
+    alice.game_reply(packet_id::META_DATA).await;
+    alice.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice.finish_loading().await;
+    alice.send(&[134, 0, 6, 0, 13]).await;
+    alice.game_reply(PacketId(269)).await;
+    for _ in 0..5 {
+        alice.game_reply(PacketId(270)).await;
+        alice.game_reply(PacketId(275)).await;
+    }
+    alice.game_reply(PacketId(277)).await;
+    let local_a = alice.game_reply(packet_id::CONNECTED_PLAYER).await;
+    let a = i16::from_be_bytes(local_a.payload[3..5].try_into().unwrap());
+    alice.game_reply(packet_id::PLAYER_ROLE).await;
+    alice.game_reply(packet_id::CLIMATE_MANAGER).await;
+
+    let chest_cid = ContainerId::ObjectContainer {
+        square: SPAWN,
+        object_index: 3,
+        container_index: 0,
+    };
+    let fridge_cid = ContainerId::ObjectContainer {
+        square: fridge_square,
+        object_index: 2,
+        container_index: 0,
+    };
+
+    // Initial sync delivers chest (6 items) and neighbor fridge (2 rolled apples) in sorted ContainerKey order.
+    let initial_chest = alice.items(chest_cid).await;
+    assert_eq!(initial_chest.len(), 6);
+    let initial_fridge = alice.items(fridge_cid).await;
+    assert_eq!(initial_fridge.len(), 2);
+    let fridge_item_ids: Vec<i32> = initial_fridge.iter().map(|i| i.item_id).collect();
+
+    // Connect bob so both players observe transfers and race for dropped Food.
+    let b = bob.enter_world("bob", 10695.5, 1).await;
+    assert_eq!(bob.items(chest_cid).await.len(), 6);
+    assert_eq!(bob.items(fridge_cid).await.len(), 2);
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // Verify explicit 0x0086 RequestItemsForContainer returns all 6 multi-class items cleanly.
+    alice.request_items(chest_cid).await;
+    let fetched = alice.items(chest_cid).await;
+    assert_eq!(fetched.len(), 6);
+    let fetched_ids: Vec<i32> = fetched.iter().map(|i| i.item_id).collect();
+    assert_eq!(
+        fetched_ids,
+        vec![
+            food_id.0 as i32,
+            weapon_id.0 as i32,
+            lit_id.0 as i32,
+            cloth_id.0 as i32,
+            drain_id.0 as i32,
+            bag_id.0 as i32,
+        ]
+    );
+
+    // Alice takes Food (Apple) and Literature (Book) into inventory, and empties the neighbor fridge.
+    let inv = ContainerId::PlayerInventory(0);
+    transfer_success(&mut alice, Some(&mut bob), chest_cid, inv, food_id.0 as i32).await;
+    transfer_success(&mut alice, Some(&mut bob), chest_cid, inv, lit_id.0 as i32).await;
+    for &fid in &fridge_item_ids {
+        transfer_success(&mut alice, Some(&mut bob), fridge_cid, inv, fid).await;
+    }
+
+    // Alice drops Food on ground (0x09), then Alice and Bob race to pick it up!
+    let ground = ContainerId::Ground(SPAWN);
+    transfer_success(&mut alice, Some(&mut bob), inv, ground, food_id.0 as i32).await;
+
+    let grab = ItemTransactionPacket::Request(ItemTransfer {
+        transaction_id: 11,
+        player_id: 0,
+        item_id: food_id.0 as i32,
+        source: ground,
+        destination: inv,
+    })
+    .encode()
+    .unwrap()
+    .encode();
+    tokio::join!(alice.send(&grab), bob.send(&grab));
+    let (owner_a, owner_b) = tokio::join!(
+        race_ground_pickup(&mut alice, a, food_id.0 as i32),
+        race_ground_pickup(&mut bob, b, food_id.0 as i32)
+    );
+    assert_eq!(owner_a, owner_b);
+    assert!(owner_a == a || owner_a == b);
+
+    // Shutdown cleanly and verify world.knoxdb v3 persisted both seeded chunks and exact ownership.
+    let (_, dir) = server.shutdown_and_save().await;
+    let saved_before_restart = store.load().unwrap().unwrap().world;
+    assert!(saved_before_restart.is_loot_chunk_seeded(center));
+    assert!(saved_before_restart.is_loot_chunk_seeded(neighbor));
+    assert!(
+        saved_before_restart
+            .items_in_container(fridge_key)
+            .is_empty()
+    );
+    assert_eq!(saved_before_restart.items_in_container(chest_key).len(), 4);
+
+    // Restart BoundServer against the SAME save_dir and SAME LootTables -> ZERO re-seeding!
+    let bound2 = spawn_bound(dir.0.clone()).await;
+    let server2 = TestServer::launch(bound2, dir);
+    let mut alice2 = server2.connect().await;
+    alice2.phase_one("alice", true).await;
+    request_two_chunks(&mut alice2, center, neighbor).await;
+    alice2.send(create_alice.as_slice()).await;
+    alice2.game_reply(packet_id::CREATE_PLAYER).await;
+    alice2.game_reply(packet_id::SERVER_MAP).await;
+    alice2.game_reply(packet_id::META_DATA).await;
+    alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice2.finish_loading().await;
+    alice2.send(&[134, 0, 6, 0, 13]).await;
+    alice2.game_reply(PacketId(269)).await;
+    for _ in 0..5 {
+        alice2.game_reply(PacketId(270)).await;
+        alice2.game_reply(PacketId(275)).await;
+    }
+    alice2.game_reply(PacketId(277)).await;
+    let local_a2 = alice2.game_reply(packet_id::CONNECTED_PLAYER).await;
+    let a2 = i16::from_be_bytes(local_a2.payload[3..5].try_into().unwrap());
+    alice2.game_reply(packet_id::PLAYER_ROLE).await;
+    alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
+
+    // Restored inventory arrives first, then the remaining 4 items in chest (fridge is NOT sent because empty!).
+    let restored_inv = alice2.items(ContainerId::PlayerInventory(a2)).await;
+    let expected_alice_items = if owner_a == a { 4 } else { 3 }; // Book + 2 fridge apples (+ Apple if alice won)
+    assert_eq!(restored_inv.len(), expected_alice_items);
+    let restored_chest = alice2.items(chest_cid).await;
+    assert_eq!(restored_chest.len(), 4);
+
+    // Explicit 0x0086 on emptied fridge must NOT produce any items, and 0x0086 on chest returns the 4 remaining items.
+    alice2.request_items(fridge_cid).await;
+    alice2.request_items(chest_cid).await;
+    assert_eq!(alice2.items(chest_cid).await.len(), 4);
+
+    let (_, _dir) = server2.shutdown_and_save().await;
+    let final_world = store.load().unwrap().unwrap().world;
+    assert!(final_world.is_loot_chunk_seeded(center));
+    assert!(final_world.is_loot_chunk_seeded(neighbor));
+    assert!(final_world.items_in_container(fridge_key).is_empty());
+    assert_eq!(final_world.items_in_container(chest_key).len(), 4);
+
+    // Verify every single item ID (1..=8) exists exactly once across chest + alice + bob.
+    let mut seen = std::collections::BTreeSet::new();
+    for item in final_world.items_in_container(chest_key) {
+        assert!(seen.insert(item.id));
+    }
+    for name in ["alice", "bob"] {
+        for &id in &final_world.profile(name).unwrap().inventory_items {
+            assert!(seen.insert(id), "duplicate item {id:?}");
+        }
+    }
+    assert_eq!(seen.len(), 8);
+    assert!(final_world.get_item(ItemId(9)).is_none());
 }
