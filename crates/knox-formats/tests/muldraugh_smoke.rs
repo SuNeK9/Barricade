@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use knox_core::ChunkCoord;
+use knox_core::{ChunkCoord, SquareCoord};
 use knox_formats::{
     ItemCatalog, LootTables, NativeMapLoader, TileDefinitions, VANILLA_MAP_REGIONS,
     WORLD_VERSION_42_23, encode_zlib_stored, load_vanilla_regions, parse_chunk_bin_header,
@@ -422,6 +422,54 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     assert!(room_type_squares.contains_key("bedroom"));
     assert!(room_type_squares.contains_key("bathroom"));
 
+    // 2c. Verify exact per-square room resolution across spawn house and neighboring Muldraugh kitchen.
+    assert_eq!(
+        loader
+            .room_name_for_square(SquareCoord {
+                x: 10692,
+                y: 9383,
+                z: 0,
+            })
+            .unwrap()
+            .as_deref(),
+        Some("livingroom"),
+        "spawn trailer open-plan kitchenette at (10692, 9383, 0) belongs to lotheader room livingroom"
+    );
+    assert_eq!(
+        loader
+            .room_name_for_square(SquareCoord {
+                x: 10695,
+                y: 9380,
+                z: 0,
+            })
+            .unwrap()
+            .as_deref(),
+        Some("bathroom")
+    );
+    assert_eq!(
+        loader
+            .room_name_for_square(SquareCoord {
+                x: 10698,
+                y: 9380,
+                z: 0,
+            })
+            .unwrap()
+            .as_deref(),
+        Some("bedroom")
+    );
+    assert_eq!(
+        loader
+            .room_name_for_square(SquareCoord {
+                x: 10693,
+                y: 9395,
+                z: 0,
+            })
+            .unwrap()
+            .as_deref(),
+        Some("kitchen"),
+        "Muldraugh kitchen fridge at (10693, 9395, 0) must resolve to exact room kitchen"
+    );
+
     // 3. Cross-verify real server-ref WorldVersion 253 chunks and sprite_id match rate.
     let ref_dir = server_ref_map_root();
     if ref_dir.is_dir() {
@@ -572,6 +620,26 @@ fn smoke_build_42_23_item_schema_and_loot_tables() {
     let sorted = report.catalog.sorted_full_types();
     assert_eq!(sorted.len(), report.catalog.len());
     assert!(sorted.windows(2).all(|w| w[0] < w[1]));
+
+    let stock_order = report.catalog.stock_42_23_order();
+    assert_eq!(stock_order.len(), 5_093);
+    let axe_idx = stock_order.iter().position(|&ft| ft == "Base.Axe").unwrap();
+    let bandage_idx = stock_order
+        .iter()
+        .position(|&ft| ft == "Base.Bandage")
+        .unwrap();
+    println!(
+        "STOCK_42_23_ORDER: count={} Base.Axe={axe_idx} Base.Bandage={bandage_idx}",
+        stock_order.len()
+    );
+    assert_eq!(
+        axe_idx, 4360,
+        "Base.Axe must match stock 42.23.0 HashMap ID 4360"
+    );
+    assert_eq!(
+        bandage_idx, 2689,
+        "Base.Bandage must match stock 42.23.0 HashMap ID 2689"
+    );
 
     let tables = LootTables::load_from_game_dir(&game_dir).unwrap();
     println!(

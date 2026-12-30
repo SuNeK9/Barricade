@@ -7,15 +7,38 @@ use knox_formats::{ExtractedContainer, ExtractedDoor, ExtractedRoom, LootTables}
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
-use crate::chunks::match_container_room;
+use crate::chunks::match_container_room_exact;
 use crate::config::DEFAULT_WORLD_SEED;
 use crate::item_factory::ItemFactory;
 
 #[cfg(test)]
 mod tests;
 
+/// `WorldDictionary` `DictionaryInfo` flag bit: modded entry (`0x01`).
+pub const WORLD_DICT_FLAG_MODDED: u8 = 0x01;
+/// `WorldDictionary` `DictionaryInfo` flag bit: exists as vanilla (`0x02`).
+pub const WORLD_DICT_FLAG_VANILLA: u8 = 0x02;
+/// `WorldDictionary` `DictionaryInfo` flag bit: obsolete (`0x04`).
+pub const WORLD_DICT_FLAG_OBSOLETE: u8 = 0x04;
+/// `WorldDictionary` `DictionaryInfo` flag bit: removed/tombstoned (`0x08`).
+pub const WORLD_DICT_FLAG_REMOVED: u8 = 0x08;
+
+/// Persisted `WorldDictionary` mapping entry stored inside `world.knoxdb` v4+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldDictEntry {
+    pub id: i16,
+    pub full_type: String,
+    pub flags: u8,
+}
+
 /// Default upper bound on procedurally rolled items per world container.
 pub const DEFAULT_MAX_LOOT_PER_CONTAINER: usize = 4;
+
+/// Borrowed chunk-level and per-square room lookup data passed during chunk loot seeding.
+pub struct ChunkRoomInfo<'a> {
+    pub rooms: &'a [ExtractedRoom],
+    pub square_rooms: &'a HashMap<SquareCoord, String>,
+}
 
 /// Borrowed catalog and loot tables passed when seeding newly registered map chunks.
 pub struct LootSeedContext<'a> {
@@ -232,6 +255,8 @@ pub struct WorldState {
     pub(crate) next_item_id: u64,
     pub world_seed: u64,
     pub(crate) dirty: bool,
+    pub(crate) world_dict: Vec<WorldDictEntry>,
+    pub(crate) next_dict_info_id: i16,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
     registered_chunks: HashSet<ChunkCoord>,
@@ -252,6 +277,8 @@ impl Default for WorldState {
             next_item_id: 1,
             world_seed: DEFAULT_WORLD_SEED,
             dirty: false,
+            world_dict: Vec::new(),
+            next_dict_info_id: 0,
             players: HashMap::new(),
             chunk_subscribers: HashMap::new(),
             registered_chunks: HashSet::new(),
@@ -470,6 +497,93 @@ impl WorldState {
             .map(|&(x, y)| ChunkCoord { x, y })
     }
 
+    /// Returns the persisted `WorldDictionary` entries (`full_type <-> i16` + flags).
+    #[must_use]
+    pub fn world_dict(&self) -> &[WorldDictEntry] {
+        &self.world_dict
+    }
+
+    /// Returns the next monotonically allocated `WorldDictionary` short ID.
+    #[must_use]
+    pub fn next_dict_info_id(&self) -> i16 {
+        self.next_dict_info_id
+    }
+
+    /// Reconciles the persisted `WorldDictionary` against the currently loaded script items.
+    ///
+    /// - Fresh worlds or upgraded v1/v2/v3 worlds assign IDs `0..N` in `ordered_full_types` order.
+    /// - Existing v4 worlds **never** renumber persisted IDs, tombstone absent entries with
+    ///   `WORLD_DICT_FLAG_REMOVED` (`0x08`), reinstate non-obsolete reappearing entries, and
+    ///   append newly discovered items at `next_dict_info_id++` (failing cleanly before `32_767`).
+    pub fn reconcile_world_dictionary<'a>(
+        &mut self,
+        ordered_full_types: impl IntoIterator<Item = &'a str>,
+    ) -> Result<bool, WorldError> {
+        let mut live_ordered: Vec<&str> = Vec::new();
+        let mut live_set: HashSet<&str> = HashSet::new();
+        for raw in ordered_full_types {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > u16::MAX as usize {
+                return Err(WorldError::InvalidItemType);
+            }
+            if live_set.insert(trimmed) {
+                live_ordered.push(trimmed);
+            }
+        }
+
+        let existing_types: HashSet<&str> = self
+            .world_dict
+            .iter()
+            .map(|entry| entry.full_type.as_str())
+            .collect();
+        let new_items: Vec<&str> = live_ordered
+            .iter()
+            .copied()
+            .filter(|ft| !existing_types.contains(ft))
+            .collect();
+
+        // Guard before mutating: Build 42.23.0 stops allocating before i16::MAX (32_767).
+        let base_next =
+            usize::try_from(self.next_dict_info_id).map_err(|_| WorldError::CounterExhausted)?;
+        let Some(final_next) = base_next.checked_add(new_items.len()) else {
+            return Err(WorldError::CounterExhausted);
+        };
+        if final_next > i16::MAX as usize {
+            return Err(WorldError::CounterExhausted);
+        }
+
+        let mut changed = false;
+        for entry in &mut self.world_dict {
+            if live_set.contains(entry.full_type.as_str()) {
+                if (entry.flags & WORLD_DICT_FLAG_REMOVED) != 0
+                    && (entry.flags & WORLD_DICT_FLAG_OBSOLETE) == 0
+                {
+                    entry.flags &= !WORLD_DICT_FLAG_REMOVED;
+                    changed = true;
+                }
+            } else if (entry.flags & WORLD_DICT_FLAG_REMOVED) == 0 {
+                entry.flags |= WORLD_DICT_FLAG_REMOVED;
+                changed = true;
+            }
+        }
+
+        for ft in new_items {
+            let id = self.next_dict_info_id;
+            self.world_dict.push(WorldDictEntry {
+                id,
+                full_type: ft.to_owned(),
+                flags: WORLD_DICT_FLAG_VANILLA,
+            });
+            self.next_dict_info_id += 1;
+            changed = true;
+        }
+
+        if changed {
+            self.changed();
+        }
+        Ok(changed)
+    }
+
     #[cfg(test)]
     pub(crate) fn register_chunk(
         &mut self,
@@ -488,6 +602,29 @@ impl WorldState {
         doors: Vec<ExtractedDoor>,
         containers: Vec<ExtractedContainer>,
         rooms: &[ExtractedRoom],
+        spawn: WorldPos,
+        loot: Option<&LootSeedContext<'_>>,
+    ) -> Result<usize, WorldError> {
+        let empty = HashMap::new();
+        self.register_chunk_with_square_rooms(
+            coord,
+            doors,
+            containers,
+            ChunkRoomInfo {
+                rooms,
+                square_rooms: &empty,
+            },
+            spawn,
+            loot,
+        )
+    }
+
+    pub fn register_chunk_with_square_rooms(
+        &mut self,
+        coord: ChunkCoord,
+        doors: Vec<ExtractedDoor>,
+        containers: Vec<ExtractedContainer>,
+        room_info: ChunkRoomInfo<'_>,
         spawn: WorldPos,
         loot: Option<&LootSeedContext<'_>>,
     ) -> Result<usize, WorldError> {
@@ -539,7 +676,12 @@ impl WorldState {
         if let Some(ctx) = loot {
             let mut minted = 0usize;
             for (key, container) in &registered_containers {
-                let room_name = match_container_room(container, rooms, Some(ctx.tables));
+                let room_name = match_container_room_exact(
+                    container,
+                    room_info.square_rooms,
+                    room_info.rooms,
+                    Some(ctx.tables),
+                );
                 let seed = container_loot_seed(self.world_seed, container);
                 let rolled = ctx.tables.roll_container_loot(
                     room_name,
@@ -550,7 +692,7 @@ impl WorldState {
                 );
                 let mut container_minted = 0usize;
                 for full_type in rolled {
-                    if ctx.factory.registry_id(&full_type).is_none() {
+                    if !ctx.factory.is_mintable(&full_type) {
                         continue;
                     }
                     let cond = ctx.factory.default_condition(&full_type);
@@ -572,7 +714,7 @@ impl WorldState {
                 && let Some((_, key)) = nearest
             {
                 for starter in ["Base.Axe", "Base.Bandage"] {
-                    if ctx.factory.registry_id(starter).is_some()
+                    if ctx.factory.is_mintable(starter)
                         && !self
                             .container_items(key)
                             .any(|item| item.full_type == starter)

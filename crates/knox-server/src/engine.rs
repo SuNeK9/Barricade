@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use knox_core::{OnlineId, PeerId, ServerTick, WorldPos};
+use knox_protocol::packets::{PlayerTimeoutPacket, PlayerUpdateReliable, ServerQuitPacket};
 use knox_protocol::{IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError, WireEnvelope};
 use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
 use tokio::sync::{mpsc, watch};
@@ -13,7 +14,7 @@ use tracing::{debug, error, info};
 use crate::ServerError;
 use crate::chunks::{ChunkProvider, FlatWorldChunkProvider, NativeMapChunkProvider};
 use crate::config::ServerConfig;
-use crate::protocol_handler::{DispatchError, ProtocolHandler};
+use crate::protocol_handler::{DispatchError, ProtocolHandler, game};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
 use crate::session::{PeerSession, SessionManager, SessionState};
 use crate::storage::{self, StorageError, WorldStore};
@@ -21,6 +22,8 @@ use crate::world::{ServerClock, WorldState};
 
 const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+const SILENT_PLAYER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const SILENT_PLAYER_HEARTBEAT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum ServerCommand {
@@ -63,7 +66,7 @@ pub struct ServerEngine {
 impl ServerEngine {
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
-        let world = match WorldStore::new(&config.save_dir).load()? {
+        let mut world = match WorldStore::new(&config.save_dir).load()? {
             Some(loaded) => {
                 if loaded.world_name != config.world_name {
                     return Err(StorageError::InvalidData(
@@ -79,6 +82,7 @@ impl ServerEngine {
                     items = world.items().len(),
                     profiles = world.profiles.len(),
                     seeded_chunks = world.seeded_loot_chunks().len(),
+                    world_dict = world.world_dict().len(),
                     "loaded world"
                 );
                 world
@@ -104,9 +108,10 @@ impl ServerEngine {
                 },
             )
         };
+        let protocol = ProtocolHandler::new(&config, chunks, spawn, &mut world)?;
         Ok(Self {
             registry: PacketRegistry::build_42_23_default(!config.strict_unknown_packets),
-            protocol: ProtocolHandler::new(&config, chunks, spawn)?,
+            protocol,
             sessions: SessionManager::new(config.max_players)?,
             config,
             world,
@@ -160,9 +165,10 @@ impl ServerEngine {
         let mut clock = ServerClock::new(self.config.tick_rate_hz);
         let autosave = Duration::from_secs(self.config.autosave_interval_secs);
         let mut last_save = Instant::now();
+        let mut last_silent_check = Instant::now();
         let mut saves = JoinSet::new();
         // At most one bounded transfer window. Ticks and shutdown stay responsive.
-        let mut pending = Vec::new().into_iter();
+        let mut pending: VecDeque<ServerCommand> = VecDeque::new();
         while !*shutdown.borrow_and_update() {
             tokio::select! {
                 biased;
@@ -174,22 +180,27 @@ impl ServerEngine {
                 _ = clock.tick() => {
                     self.world.advance_tick();
                     self.stats.ticks_executed += 1;
+                    let now = Instant::now();
+                    if now.duration_since(last_silent_check) >= SILENT_PLAYER_CHECK_INTERVAL {
+                        last_silent_check = now;
+                        pending.extend(self.poll_silent_player_heartbeats(now));
+                    }
                     if !autosave.is_zero() && saves.is_empty() && last_save.elapsed() >= autosave {
-                        last_save = Instant::now();
+                        last_save = now;
                         let result = self.save_if_dirty(&mut saves);
                         self.autosave_result(result);
                     }
                 }
-                permit = tx_commands.reserve(), if pending.len() != 0 => {
+                permit = tx_commands.reserve(), if !pending.is_empty() => {
                     let Ok(permit) = permit else { break };
-                    if let Some(command) = pending.next() {
+                    if let Some(command) = pending.pop_front() {
                         permit.send(command);
                     }
                 }
-                event = rx_events.recv(), if pending.len() == 0 => {
+                event = rx_events.recv(), if pending.is_empty() => {
                     let Some(event) = event else { break };
                     if let Some(commands) = self.handle_event(event, Instant::now()) {
-                        pending = commands.into_iter();
+                        pending.extend(commands);
                     }
                 }
             }
@@ -236,8 +247,7 @@ impl ServerEngine {
             }
             PeerEvent::Disconnected { peer, reason } => {
                 debug!(peer_id = peer.0, ?reason, "peer disconnected");
-                self.remove_peer(peer);
-                None
+                self.handle_disconnect(peer)
             }
             PeerEvent::Payload {
                 peer,
@@ -357,6 +367,97 @@ impl ServerEngine {
         }
     }
 
+    fn handle_disconnect(&mut self, peer: PeerId) -> Option<Vec<ServerCommand>> {
+        let (was_in_world, online_id, generation) = {
+            let session = self.sessions.get(peer)?;
+            (
+                session.was_in_world,
+                session.online_id,
+                session.session_generation,
+            )
+        };
+        let mut commands = Vec::new();
+        // Broadcast 0x0069 PlayerTimeout to all remaining InWorld peers BEFORE recycling OnlineId.
+        if was_in_world && let Ok(frame) = (PlayerTimeoutPacket { online_id }).encode() {
+            let recipients: Vec<PeerId> = self
+                .sessions
+                .in_world()
+                .filter(|s| s.peer_id != peer)
+                .map(|s| s.peer_id)
+                .collect();
+            for target_peer in recipients {
+                let cmd = game(target_peer, frame.clone());
+                if let ServerCommand::Send(ref packet) = cmd
+                    && let Some(target_session) = self.sessions.get_mut(target_peer)
+                {
+                    target_session.metrics.tx_packets += 1;
+                    target_session.metrics.tx_bytes = target_session
+                        .metrics
+                        .tx_bytes
+                        .saturating_add(packet.payload.len() as u64);
+                }
+                commands.push(cmd);
+            }
+        }
+        debug!(
+            peer_id = peer.0,
+            online_id = online_id.0,
+            generation,
+            was_in_world,
+            notified = commands.len(),
+            "disconnect teardown complete"
+        );
+        self.remove_peer(peer);
+        (!commands.is_empty()).then_some(commands)
+    }
+
+    fn poll_silent_player_heartbeats(&mut self, now: Instant) -> Vec<ServerCommand> {
+        let mut stale: Vec<(PeerId, OnlineId, PlayerUpdateReliable)> = Vec::new();
+        for session in self.sessions.iter_mut() {
+            if session.state != SessionState::InWorld {
+                continue;
+            }
+            let Some(last_tx) = session.last_movement_tx else {
+                continue;
+            };
+            if now.duration_since(last_tx) < SILENT_PLAYER_HEARTBEAT {
+                continue;
+            }
+            let Some(update) = session.last_movement_packet.clone() else {
+                continue;
+            };
+            session.last_movement_tx = Some(now);
+            stale.push((session.peer_id, session.online_id, update));
+        }
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        let recipients: Vec<PeerId> = self.sessions.in_world().map(|s| s.peer_id).collect();
+        let mut commands = Vec::new();
+        for (sender_peer, online_id, update) in stale {
+            let Ok(frame) = update.with_online_id(online_id).encode() else {
+                continue;
+            };
+            for &target_peer in &recipients {
+                if target_peer == sender_peer {
+                    continue;
+                }
+                let cmd = game(target_peer, frame.clone());
+                if let ServerCommand::Send(ref packet) = cmd
+                    && let Some(target_session) = self.sessions.get_mut(target_peer)
+                {
+                    target_session.metrics.tx_packets += 1;
+                    target_session.metrics.tx_bytes = target_session
+                        .metrics
+                        .tx_bytes
+                        .saturating_add(packet.payload.len() as u64);
+                }
+                commands.push(cmd);
+            }
+        }
+        commands
+    }
+
     fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
         let session = self.sessions.remove_peer(peer)?;
         self.world.despawn_player(session.online_id);
@@ -366,7 +467,7 @@ impl ServerEngine {
     async fn drain(
         mut self,
         tx: mpsc::Sender<ServerCommand>,
-        pending: std::vec::IntoIter<ServerCommand>,
+        pending: VecDeque<ServerCommand>,
         mut saves: JoinSet<Result<(), StorageError>>,
     ) -> EngineSummary {
         let peers_at_shutdown: HashMap<_, _> = self
@@ -374,7 +475,16 @@ impl ServerEngine {
             .iter()
             .map(|s| (s.peer_id, s.online_id))
             .collect();
-        let mut commands: Vec<_> = pending.collect();
+        let mut commands: Vec<_> = pending.into_iter().collect();
+        // Broadcast 0x006C ServerQuit to all connected InWorld peers before RakNet disconnects.
+        let in_world_peers: Vec<PeerId> = self.sessions.in_world().map(|s| s.peer_id).collect();
+        if !in_world_peers.is_empty()
+            && let Ok(quit_frame) = ServerQuitPacket.encode()
+        {
+            for peer in in_world_peers {
+                commands.push(game(peer, quit_frame.clone()));
+            }
+        }
         for &peer in peers_at_shutdown.keys() {
             if let Some(session) = self.remove_peer(peer)
                 && session.state != SessionState::Disconnecting

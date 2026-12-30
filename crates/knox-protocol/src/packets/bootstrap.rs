@@ -174,10 +174,40 @@ fn options(w: &mut PacketWriter, entries: &[(&str, &str)]) -> Result<(), Protoco
     Ok(())
 }
 
+/// One `WorldDictionary` item record serialized into `0x002B/0` (`ConnectionDetails`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldDictWireEntry<'a> {
+    pub id: i16,
+    pub short_name: &'a str,
+    pub flags: u8,
+}
+
 /// RequestData section 0. Only the non-Steam, no-mod path is present in M1.
 pub fn connection_details<'a>(
     max_players: usize,
     base_items: impl IntoIterator<Item = &'a str>,
+) -> Result<Bytes, ProtocolError> {
+    let mut entries = Vec::new();
+    let mut next_id = 0i16;
+    for short_name in base_items {
+        entries.push(WorldDictWireEntry {
+            id: next_id,
+            short_name,
+            flags: 0x02,
+        });
+        next_id = next_id
+            .checked_add(1)
+            .ok_or(ProtocolError::InvalidField("item count"))?;
+    }
+    connection_details_with_dictionary(max_players, next_id, entries)
+}
+
+/// RequestData section 0 using an explicit persisted `WorldDictionary` table (`id`, `short_name`,
+/// `flags`) and `next_info_id` counter.
+pub fn connection_details_with_dictionary<'a>(
+    max_players: usize,
+    next_info_id: i16,
+    entries: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
 ) -> Result<Bytes, ProtocolError> {
     require((1..=1024).contains(&max_players), "player limit")?;
     let mut w = PacketWriter::new();
@@ -250,6 +280,16 @@ pub fn connection_details<'a>(
             ("StartMonth", "7"),
             ("StartDay", "9"),
             ("StartTime", "2"),
+            ("WaterShut", "2"),
+            ("ElecShut", "2"),
+            ("WaterShutModifier", "14"),
+            ("ElecShutModifier", "14"),
+            ("Temperature", "3"),
+            ("Rain", "3"),
+            ("ErosionSpeed", "3"),
+            ("StatsDecrease", "3"),
+            ("MuscleStrainFactor", "1.0"),
+            ("DiscomfortFactor", "1.0"),
         ],
     )?;
     w.write_pz_string_i16("Apocalypse")?;
@@ -257,7 +297,7 @@ pub fn connection_details<'a>(
     w.write_i32_be(1); // new world ResetID
     w.write_pz_string_i16("Base.BerryGeneric1")?;
     w.write_pz_string_i16("Base.MushroomGeneric5")?;
-    let dictionary = vanilla_dictionary(base_items)?;
+    let dictionary = vanilla_dictionary_entries(next_info_id, entries)?;
     check_limit(
         "ConnectionDetails",
         w.len() + 4 + dictionary.len(),
@@ -362,37 +402,46 @@ pub fn world_dict_ordered_short_names(
     Ok(ordered)
 }
 
-fn vanilla_dictionary<'a>(
-    items: impl IntoIterator<Item = &'a str>,
+fn vanilla_dictionary_entries<'a>(
+    next_info_id: i16,
+    items: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
 ) -> Result<Bytes, ProtocolError> {
+    require(next_info_id >= 0, "dictionary next info ID")?;
     let mut entries = PacketWriter::new();
-    let mut count = 0i16;
-    for name in items {
+    let mut count = 0i32;
+    for entry in items {
+        let name = entry.short_name;
         require(!name.is_empty(), "item name")?;
+        require(entry.id >= 0 && entry.id < next_info_id, "item registry ID")?;
+        // Base vanilla dictionary only emits non-modded info records (vanilla=0x02, obsolete=0x04, removed=0x08).
+        require(
+            entry.flags & !(0x02 | 0x04 | 0x08) == 0,
+            "item dictionary flags",
+        )?;
         check_limit("item name", name.len(), i16::MAX as usize)?;
         check_limit(
             "dictionary entries",
             entries.len() + 6 + name.len(),
             TRANSFER_LIMIT,
         )?;
-        entries.write_i16_be(count);
+        entries.write_i16_be(entry.id);
         entries.write_u8(0); // Base module index
         entries.write_pz_string_i16(name)?;
-        entries.write_u8(2); // vanilla
+        entries.write_u8(entry.flags);
         count = count
             .checked_add(1)
             .ok_or(ProtocolError::InvalidField("item count"))?;
     }
     let mut w = PacketWriter::new();
     w.write_i32_be(1);
-    w.write_i16_be(count);
+    w.write_i16_be(next_info_id);
     w.write_u8(0); // next object id
     w.write_i32_be(0); // next sprite id
     for name in ["pz-vanilla", "Base"] {
         w.write_i32_be(1);
         w.write_pz_string_i16(name)?;
     }
-    w.write_i32_be(i32::from(count));
+    w.write_i32_be(count);
     w.write_bytes(entries.as_slice());
     // Empty buildable, object and sprite lists.
     for _ in 0..3 {
@@ -470,5 +519,73 @@ mod tests {
             decoded.insert(format!("Base.{short}"), wire_id);
         }
         assert_eq!(decoded, ids);
+    }
+
+    #[test]
+    fn connection_details_emits_explicit_muscle_strain_factor_and_persisted_dict_flags() {
+        let entries = [
+            WorldDictWireEntry {
+                id: 4360,
+                short_name: "Axe",
+                flags: 0x02,
+            },
+            WorldDictWireEntry {
+                id: 4361,
+                short_name: "OldModItem",
+                flags: 0x02 | 0x08,
+            },
+        ];
+        let details = connection_details_with_dictionary(16, 4362, entries).unwrap();
+
+        let sand_pos = details.windows(4).position(|w| w == b"SAND").unwrap();
+        let mut r = PacketReader::new(&details[sand_pos + 4..]);
+        assert_eq!(r.read_i32_be().unwrap(), 253);
+        assert_eq!(r.read_i32_be().unwrap(), 6);
+        let sandbox_count = r.read_i32_be().unwrap() as usize;
+        let mut sandbox = BTreeMap::new();
+        for _ in 0..sandbox_count {
+            let k = r.read_pz_string_i16().unwrap();
+            let v = r.read_pz_string_i16().unwrap();
+            sandbox.insert(k, v);
+        }
+        assert_eq!(
+            sandbox.get("MuscleStrainFactor").map(String::as_str),
+            Some("1.0")
+        );
+        assert_eq!(
+            sandbox.get("WaterShutModifier").map(String::as_str),
+            Some("14")
+        );
+        assert_eq!(
+            sandbox.get("ElecShutModifier").map(String::as_str),
+            Some("14")
+        );
+        assert_eq!(sandbox.get("DayLength").map(String::as_str), Some("4"));
+
+        let wd_start = details
+            .windows(12)
+            .position(|w| w == b"\0\npz-vanilla")
+            .unwrap()
+            - 19;
+        let mut wd = PacketReader::new(&details[wd_start..]);
+        let dict_len = wd.read_u32_be().unwrap() as usize;
+        assert_eq!(dict_len, wd.remaining());
+        assert_eq!(wd.read_i32_be().unwrap(), 1);
+        assert_eq!(wd.read_i16_be().unwrap(), 4362);
+        assert_eq!(wd.read_u8().unwrap(), 0);
+        assert_eq!(wd.read_i32_be().unwrap(), 0);
+        assert_eq!(wd.read_i32_be().unwrap(), 1);
+        assert_eq!(wd.read_pz_string_i16().unwrap(), "pz-vanilla");
+        assert_eq!(wd.read_i32_be().unwrap(), 1);
+        assert_eq!(wd.read_pz_string_i16().unwrap(), "Base");
+        assert_eq!(wd.read_i32_be().unwrap(), 2);
+        assert_eq!(wd.read_i16_be().unwrap(), 4360);
+        assert_eq!(wd.read_u8().unwrap(), 0);
+        assert_eq!(wd.read_pz_string_i16().unwrap(), "Axe");
+        assert_eq!(wd.read_u8().unwrap(), 0x02);
+        assert_eq!(wd.read_i16_be().unwrap(), 4361);
+        assert_eq!(wd.read_u8().unwrap(), 0);
+        assert_eq!(wd.read_pz_string_i16().unwrap(), "OldModItem");
+        assert_eq!(wd.read_u8().unwrap(), 0x0A);
     }
 }

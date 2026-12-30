@@ -13,9 +13,10 @@ use crate::config::ServerConfig;
 use crate::engine::ServerCommand;
 use crate::item_factory::ItemFactory;
 use crate::session::{LoadingStage, SessionManager, SessionState};
+use crate::storage::StorageError;
 use crate::world::{
-    ChunkInterest, ContainerKey, DEFAULT_MAX_LOOT_PER_CONTAINER, DoorKey, DoorState, ItemId,
-    ItemRecord, LootSeedContext, WorldState,
+    ChunkInterest, ChunkRoomInfo, ContainerKey, DEFAULT_MAX_LOOT_PER_CONTAINER, DoorKey, DoorState,
+    ItemId, ItemRecord, LootSeedContext, WorldState,
 };
 
 pub(crate) struct ProtocolHandler {
@@ -43,8 +44,9 @@ impl ProtocolHandler {
         config: &ServerConfig,
         chunks: Box<dyn ChunkProvider>,
         spawn: WorldPos,
+        world: &mut WorldState,
     ) -> Result<Self, ServerError> {
-        let items = if let Some(root) = &config.game_dir {
+        let catalog = if let Some(root) = &config.game_dir {
             let report = ItemCatalog::load_dir(&root.join("media/scripts"))?;
             info!(
                 files = report.files_scanned,
@@ -52,11 +54,35 @@ impl ProtocolHandler {
                 warnings = report.warnings.len(),
                 "loaded item catalog"
             );
-            ItemFactory::from_catalog(report.catalog)?
+            report.catalog
         } else {
-            ItemFactory::fallback_minimal()?
+            ItemFactory::fallback_catalog()?
         };
-        let details = connection_details(config.max_players, items.ordered_short_names()?)?;
+        let ordered_base: Vec<String> = catalog
+            .stock_42_23_order()
+            .into_iter()
+            .filter(|ft| catalog.get(ft).is_some_and(|def| def.module == "Base"))
+            .map(str::to_owned)
+            .collect();
+        if ordered_base.is_empty() {
+            return Err(crate::config::ConfigError::Invalid(
+                "no Base items found under game_dir/media/scripts",
+            )
+            .into());
+        }
+        world
+            .reconcile_world_dictionary(ordered_base.iter().map(String::as_str))
+            .map_err(StorageError::from)?;
+        let items = ItemFactory::from_catalog_and_world_dict(
+            catalog,
+            world.world_dict(),
+            world.next_dict_info_id(),
+        )?;
+        let details = connection_details_with_dictionary(
+            config.max_players,
+            items.next_dict_info_id(),
+            items.wire_dict_entries()?,
+        )?;
         let mut bootstrap = ServerBootstrapChunk::vanilla()
             .filter(|region| config.game_dir.is_none() || region.index == 1)
             .map(|mut region| {
@@ -275,11 +301,14 @@ impl ProtocolHandler {
                     doors += loaded.doors.len();
                     containers += loaded.containers.len();
                     minted += world
-                        .register_chunk_with_loot(
+                        .register_chunk_with_square_rooms(
                             entry.coord,
                             loaded.doors,
                             loaded.containers,
-                            &loaded.rooms,
+                            ChunkRoomInfo {
+                                rooms: &loaded.rooms,
+                                square_rooms: &loaded.square_rooms,
+                            },
                             self.spawn,
                             loot_ctx.as_ref(),
                         )
@@ -418,6 +447,9 @@ impl ProtocolHandler {
                 }
                 let session = sessions.get_mut(peer).ok_or_else(invalid)?;
                 session.state = SessionState::InWorld;
+                session.was_in_world = true;
+                session.last_movement_tx = Some(Instant::now());
+                session.last_movement_packet = Some(stationary_player_update(online_id, pos));
                 info!(
                     peer_id = peer.0,
                     online_id = online_id.0,
@@ -493,6 +525,10 @@ impl ProtocolHandler {
                 }
                 if before != world.player(online_id).ok_or_else(invalid)?.chunk() {
                     world.refresh_chunk_interest(online_id);
+                }
+                if let Some(sender) = sessions.get_mut(peer) {
+                    sender.last_movement_tx = Some(Instant::now());
+                    sender.last_movement_packet = Some(update.clone());
                 }
                 debug!(peer_id = peer.0, pos = ?update.pos, "movement applied");
                 let frame = update.with_online_id(online_id).encode()?;
@@ -853,7 +889,24 @@ fn timed_action(
     Ok(out)
 }
 
-fn game(peer: PeerId, frame: GamePacketFrame) -> ServerCommand {
+fn stationary_player_update(online_id: OnlineId, pos: WorldPos) -> PlayerUpdateReliable {
+    PlayerUpdateReliable {
+        player_slot: online_id.0,
+        prediction_type: 0,
+        pos,
+        direction: 0.0,
+        move_direction: 0.0,
+        speed: 0.0,
+        distance: 0,
+        path: None,
+        state_flags: 0x4000,
+        variables: Vec::new(),
+        disconnected: false,
+        hit_vehicle_id: -1,
+    }
+}
+
+pub(crate) fn game(peer: PeerId, frame: GamePacketFrame) -> ServerCommand {
     send(peer, WireEnvelope::Game(frame))
 }
 
@@ -866,7 +919,10 @@ fn send(peer: PeerId, envelope: WireEnvelope) -> ServerCommand {
                 SPAWN_REGION
                     | SENT_CHUNK
                     | REQUEST_DATA
+                    | PLAYER_TIMEOUT
                     | SYNC_CLOCK
+                    | SERVER_QUIT
+                    | PLAYER_LEAVE_CHAT
                     | RADIO_SERVER_DATA
                     | FISHING_DATA
                     | TIME_SYNC
@@ -898,7 +954,10 @@ mod tests {
             y: 0.5,
             z: 0,
         };
-        let handler = ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), pos).unwrap();
+        let mut world = WorldState::default();
+        let handler =
+            ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), pos, &mut world)
+                .unwrap();
         let record = ItemRecord {
             id: ItemId(1),
             full_type: "Base.Axe".into(),
@@ -911,8 +970,9 @@ mod tests {
         }
         .encode()
         .unwrap();
-        assert_eq!(&frame.payload[9..13], &21u32.to_be_bytes());
-        assert_eq!(&frame.payload[30..], &[0; 4]);
+        // 12B base header + 1B condition (13 != 100) + 4B weapon_bh (0) = 17B (4B saved without wetCooldown).
+        assert_eq!(&frame.payload[9..13], &17u32.to_be_bytes());
+        assert_eq!(&frame.payload[26..30], &[0; 4]);
     }
 
     #[test]
@@ -931,8 +991,10 @@ mod tests {
             y: 58.5,
             z: 0,
         };
+        let mut world = WorldState::default();
         let handler =
-            ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), spawn).unwrap();
+            ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), spawn, &mut world)
+                .unwrap();
         std::fs::remove_file(file).unwrap();
         assert_eq!(handler.registry_id("Base.SyntheticItem"), Some(0));
         let region = ServerBootstrapChunk::decode(&handler.bootstrap[0].payload).unwrap();

@@ -87,7 +87,7 @@ fn rejects_bad_header_lengths_checksum_and_trailing_data() {
     store.save(&WorldState::default(), "test").unwrap();
     let path = store.snapshot_path();
     let bytes = fs::read(&path).unwrap();
-    assert_eq!(&bytes[..16], b"KNOXDB01\0\x03\0\x2a\0\x17\0\0");
+    assert_eq!(&bytes[..16], b"KNOXDB01\0\x04\0\x2a\0\x17\0\0");
     let reject = |data: &[u8]| {
         fs::write(&path, data).unwrap();
         store.load().unwrap_err()
@@ -124,8 +124,8 @@ fn pre_wire_snapshot_restores_door_without_an_object_index() {
     store.save(&world, "w").unwrap();
     let mut bytes = fs::read(store.snapshot_path()).unwrap();
     bytes[9] = 1;
-    // Strip v3 trailer (world_seed: 8B + seeded_loot_chunks count: 4B).
-    bytes.truncate(bytes.len() - 12);
+    // Strip v3+v4 trailers (world_seed: 8B + seeded_loot_chunks count: 4B + next_dict_info_id: 2B + dict count: 4B = 18B).
+    bytes.truncate(bytes.len() - 18);
     // Strip v2 door object_index byte.
     bytes.remove(HEADER_SIZE + 3 + 24 + 4 + 20);
     let len = (bytes.len() - HEADER_SIZE) as u32;
@@ -169,10 +169,10 @@ fn v2_snapshot_upgrades_cleanly_to_v3_and_v3_persists_seed_and_chunks() {
     assert_eq!(v3_loaded.seeded_loot_chunks().len(), 2);
     assert_eq!(v3_loaded.get_item(item).unwrap().location, chest);
 
-    // Strip the v3 trailer (8B seed + 4B count + 2 * 8B coords = 28B) to build a v2 snapshot.
+    // Strip the v3+v4 trailers (v3: 8B seed + 4B count + 2 * 8B coords = 28B; v4: 2B next_id + 4B count = 6B) to build a v2 snapshot.
     let mut bytes = fs::read(store.snapshot_path()).unwrap();
     bytes[9] = 2;
-    bytes.truncate(bytes.len() - 28);
+    bytes.truncate(bytes.len() - 34);
     let len = (bytes.len() - HEADER_SIZE) as u32;
     let crc = crc32(&bytes[HEADER_SIZE..]);
     bytes[16..20].copy_from_slice(&len.to_be_bytes());
@@ -185,6 +185,95 @@ fn v2_snapshot_upgrades_cleanly_to_v3_and_v3_persists_seed_and_chunks() {
     assert_eq!(v2_loaded.get_item(item).unwrap().location, chest);
     // Occupied v2 world-container chunk is marked seeded on upgrade to prevent double-seeding.
     assert!(v2_loaded.is_loot_chunk_seeded(SQUARE.chunk_coord()));
+}
+
+#[test]
+fn v3_upgrades_to_v4_and_persisted_world_dictionary_never_shifts_or_drops_tombstones() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    world.world_seed = 0x55AA_1234_5678_9ABC;
+    assert!(
+        world
+            .reconcile_world_dictionary(["Base.Axe", "Base.Bandage", "Base.OldItem"])
+            .unwrap()
+    );
+    assert_eq!(world.next_dict_info_id(), 3);
+    let axe_id_initial = world
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.Axe")
+        .unwrap()
+        .id;
+    assert_eq!(axe_id_initial, 0);
+
+    // Save v4 snapshot and also verify legacy v3 snapshot (v4 trailer stripped) loads cleanly.
+    store.save(&world, "w").unwrap();
+    let v4_bytes = fs::read(store.snapshot_path()).unwrap();
+
+    let loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(loaded.next_dict_info_id(), 3);
+    assert_eq!(loaded.world_dict(), world.world_dict());
+
+    // Simulate mod update: add alphabetically-earlier "Base.AAA_ModItem", remove "Base.OldItem".
+    let mut upgraded = loaded;
+    assert!(
+        upgraded
+            .reconcile_world_dictionary(["Base.AAA_ModItem", "Base.Axe", "Base.Bandage"])
+            .unwrap()
+    );
+    assert_eq!(upgraded.next_dict_info_id(), 4);
+    let axe = upgraded
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.Axe")
+        .unwrap();
+    assert_eq!(axe.id, axe_id_initial, "Base.Axe ID must NEVER shift");
+    assert_eq!(axe.flags, crate::world::WORLD_DICT_FLAG_VANILLA);
+
+    let old = upgraded
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.OldItem")
+        .unwrap();
+    assert_eq!(old.id, 2, "removed item must retain its persisted ID");
+    assert_ne!(
+        old.flags & crate::world::WORLD_DICT_FLAG_REMOVED,
+        0,
+        "removed item must be tombstoned with 0x08"
+    );
+
+    let added = upgraded
+        .world_dict()
+        .iter()
+        .find(|e| e.full_type == "Base.AAA_ModItem")
+        .unwrap();
+    assert_eq!(added.id, 3, "new item must append at next_dict_info_id++");
+
+    // Save & reload again to confirm persisted tombstones & new ID survive restart.
+    store.save(&upgraded, "w").unwrap();
+    let reloaded = store.load().unwrap().unwrap().world;
+    assert_eq!(reloaded.world_dict(), upgraded.world_dict());
+    assert_eq!(reloaded.next_dict_info_id(), 4);
+
+    // Strip v4 trailer from v4_bytes to construct a real v3 snapshot and verify backward-compat load.
+    let v4_trailer_len = 2
+        + 4
+        + (2 + 1 + 2 + "Base.Axe".len())
+        + (2 + 1 + 2 + "Base.Bandage".len())
+        + (2 + 1 + 2 + "Base.OldItem".len());
+    let mut v3_bytes = v4_bytes;
+    v3_bytes[9] = 3;
+    v3_bytes.truncate(v3_bytes.len() - v4_trailer_len);
+    let len = (v3_bytes.len() - HEADER_SIZE) as u32;
+    let crc = crc32(&v3_bytes[HEADER_SIZE..]);
+    v3_bytes[16..20].copy_from_slice(&len.to_be_bytes());
+    v3_bytes[20..24].copy_from_slice(&crc.to_be_bytes());
+    fs::write(store.snapshot_path(), v3_bytes).unwrap();
+    let v3_loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(v3_loaded.world_seed, 0x55AA_1234_5678_9ABC);
+    assert!(v3_loaded.world_dict().is_empty());
+    assert_eq!(v3_loaded.next_dict_info_id(), 0);
 }
 
 #[test]

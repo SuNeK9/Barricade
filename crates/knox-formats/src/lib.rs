@@ -21,7 +21,7 @@ pub use chunk::{
 };
 pub use error::FormatError;
 pub use ini::{MAX_INI_BYTES, PzServerIni};
-pub use item_schema::{ItemClass, ItemTypedStats};
+pub use item_schema::{DEFAULT_USE_DELTA, ItemClass, ItemTypedStats, RadioScriptStats};
 pub use loot::{
     DEFAULT_PROC_WEIGHT_CHANCE, LootEntry, LootTables, MAX_LOOT_ENTRIES_PER_TABLE,
     MAX_LOOT_LUA_BYTES, MAX_LOOT_TABLES, MAX_LUA_NESTING_DEPTH, ProceduralTable, RoomContainerLoot,
@@ -33,7 +33,7 @@ pub use lotpack::{
     LotSquareTiles, MAX_LOTHEADER_BUILDING_ROOMS, MAX_LOTHEADER_BUILDINGS,
     MAX_LOTHEADER_ROOM_METAS, MAX_LOTHEADER_ROOM_RECTS, MAX_TILES_PER_SQUARE,
     classify_container_sprite, classify_door_sprite, extract_chunk_features, extract_chunk_rooms,
-    parse_lotheader_full, parse_lotpack_chunk, parse_lotpack_chunk_indexed,
+    parse_lotheader_full, parse_lotpack_chunk, parse_lotpack_chunk_indexed, room_name_for_square,
 };
 pub use map::{
     CHUNK_BIN_HEADER_LEN, ChunkBinHeader, LOTHEADER_MAGIC, LOTPACK_MAGIC, LotHeaderSummary,

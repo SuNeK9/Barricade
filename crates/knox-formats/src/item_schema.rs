@@ -5,6 +5,9 @@ use std::fmt;
 
 use crate::catalog::{ItemDef, get_prop_ci};
 
+/// Default Build `42.23.0` `Item.UseDelta` (`1 / 32` -> 32 uses for drainables without explicit `UseDelta`).
+pub const DEFAULT_USE_DELTA: f32 = 0.03125;
+
 /// Canonical item class covering every `ItemType` present in Project Zomboid Build 42.23.0.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemClass {
@@ -102,6 +105,23 @@ impl fmt::Display for ItemClass {
     }
 }
 
+/// Parsed radio / TV script properties for `ItemClass::Radio` definitions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioScriptStats {
+    pub two_way: bool,
+    pub transmit_range: i32,
+    pub mic_range: i32,
+    pub base_volume_range: f32,
+    pub is_portable: bool,
+    pub is_television: bool,
+    pub is_high_tier: bool,
+    pub min_channel: i32,
+    pub max_channel: i32,
+    pub uses_battery: bool,
+    pub accept_media_type: i8,
+    pub no_transmit: bool,
+}
+
 /// Typed, safely parsed stats extracted from an `ItemDef`'s property map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemTypedStats {
@@ -109,18 +129,49 @@ pub struct ItemTypedStats {
     pub weight: f32,
     pub condition_max: i32,
     pub max_ammo: i32,
+    pub clip_size: i32,
     pub use_delta: f32,
+    pub has_explicit_use_delta: bool,
+    pub uses_battery: bool,
     pub hunger_change: f32,
     pub thirst_change: f32,
     pub calories: f32,
+    pub proteins: f32,
+    pub lipids: f32,
+    pub carbohydrates: f32,
+    pub unhappy_change: f32,
+    pub boredom_change: f32,
+    pub is_cookable: bool,
+    pub dangerous_uncooked: bool,
+    pub stress_change: f32,
+    pub fatigue_change: f32,
+    pub endurance_change: f32,
+    pub pain_reduction: f32,
+    pub flu_reduction: i32,
+    pub food_sickness_change: i32,
+    pub poison_power: i32,
     pub days_fresh: i32,
     pub days_totally_rotten: i32,
     pub min_damage: f32,
     pub max_damage: f32,
     pub max_range: f32,
+    pub min_range_ranged: f32,
+    pub recoil_delay: i32,
+    pub aiming_time: i32,
+    pub reload_time: i32,
+    pub hit_chance: i32,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub fire_mode: Option<String>,
+    pub cyclic_rate_multiplier: f32,
+    pub min_sight_range: f32,
+    pub max_sight_range: f32,
     pub capacity: i32,
     pub weight_reduction: i32,
     pub num_pages: i32,
+    pub can_be_write: bool,
+    pub is_padlock: bool,
+    pub radio: Option<RadioScriptStats>,
     pub body_location: Option<String>,
     pub clothing_item: Option<String>,
     pub display_category: Option<String>,
@@ -145,29 +196,101 @@ impl ItemTypedStats {
         } else {
             parse_i32_prop(props, "NumPages", 0)
         };
+        let has_explicit_use_delta = get_prop_ci(props, "UseDelta")
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .is_some_and(f32::is_finite);
+        let uses_battery =
+            parse_bool_prop(props, "UsesBattery", false) || has_tag_ci(props, "usesbattery");
+        let radio = (class == ItemClass::Radio).then(|| RadioScriptStats {
+            two_way: parse_bool_prop(props, "TwoWay", false),
+            transmit_range: parse_i32_prop(props, "TransmitRange", 0),
+            mic_range: parse_i32_prop(props, "MicRange", 5),
+            base_volume_range: parse_f32_prop(props, "BaseVolumeRange", 15.0),
+            is_portable: parse_bool_prop(props, "IsPortable", false),
+            is_television: parse_bool_prop(props, "IsTelevision", false),
+            is_high_tier: parse_bool_prop(props, "IsHighTier", false),
+            min_channel: parse_i32_prop(props, "MinChannel", 88_000),
+            max_channel: parse_i32_prop(props, "MaxChannel", 108_000),
+            uses_battery,
+            accept_media_type: parse_i32_prop(props, "AcceptMediaType", -1)
+                .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+            no_transmit: parse_bool_prop(props, "NoTransmit", false),
+        });
 
         Self {
             class,
             weight,
             condition_max: parse_i32_prop(props, "ConditionMax", 10),
             max_ammo: parse_i32_prop(props, "MaxAmmo", 0),
-            use_delta: parse_f32_prop(props, "UseDelta", 0.0),
+            clip_size: parse_i32_prop(props, "ClipSize", 0),
+            use_delta: parse_f32_prop(props, "UseDelta", DEFAULT_USE_DELTA),
+            has_explicit_use_delta,
+            uses_battery,
             hunger_change: parse_f32_prop(props, "HungerChange", 0.0),
             thirst_change: parse_f32_prop(props, "ThirstChange", 0.0),
             calories: parse_f32_prop(props, "Calories", 0.0),
+            proteins: parse_f32_prop(props, "Proteins", 0.0),
+            lipids: parse_f32_prop(props, "Lipids", 0.0),
+            carbohydrates: parse_f32_prop(props, "Carbohydrates", 0.0),
+            unhappy_change: parse_f32_prop(props, "UnhappyChange", 0.0),
+            boredom_change: parse_f32_prop(props, "BoredomChange", 0.0),
+            is_cookable: parse_bool_prop(props, "IsCookable", false),
+            dangerous_uncooked: parse_bool_prop(props, "DangerousUncooked", false),
+            stress_change: parse_f32_prop(props, "StressChange", 0.0),
+            fatigue_change: parse_f32_prop(props, "FatigueChange", 0.0),
+            endurance_change: parse_f32_prop(props, "EnduranceChange", 0.0),
+            pain_reduction: parse_f32_prop(props, "PainReduction", 0.0),
+            flu_reduction: parse_i32_prop(props, "FluReduction", 0),
+            food_sickness_change: parse_i32_prop(props, "FoodSicknessChange", 0),
+            poison_power: parse_i32_prop(props, "PoisonPower", 0),
             days_fresh: parse_i32_prop(props, "DaysFresh", 0),
             days_totally_rotten: parse_i32_prop(props, "DaysTotallyRotten", 0),
-            min_damage: parse_f32_prop(props, "MinDamage", 0.0),
-            max_damage: parse_f32_prop(props, "MaxDamage", 0.0),
-            max_range: parse_f32_prop(props, "MaxRange", 0.0),
+            min_damage: parse_f32_prop(props, "MinDamage", 0.4),
+            max_damage: parse_f32_prop(props, "MaxDamage", 1.5),
+            max_range: parse_f32_prop(props, "MaxRange", 1.0),
+            min_range_ranged: parse_f32_prop(props, "MinRangeRanged", 0.0),
+            recoil_delay: parse_i32_prop(props, "RecoilDelay", 0),
+            aiming_time: parse_i32_prop(props, "AimingTime", 0),
+            reload_time: parse_i32_prop(props, "ReloadTime", 0),
+            hit_chance: parse_i32_prop(props, "HitChance", 0),
+            min_angle: parse_f32_prop(props, "MinAngle", 0.5),
+            max_angle: parse_f32_prop(props, "MaxAngle", 1.0),
+            fire_mode: get_non_empty_prop_ci(props, "FireMode"),
+            cyclic_rate_multiplier: parse_f32_prop(props, "CyclicRateMultiplier", 0.0),
+            min_sight_range: parse_f32_prop(props, "MinSightRange", 2.0),
+            max_sight_range: parse_f32_prop(props, "MaxSightRange", 6.0),
             capacity: parse_i32_prop(props, "Capacity", 0),
             weight_reduction: parse_i32_prop(props, "WeightReduction", 0),
             num_pages,
+            can_be_write: parse_bool_prop(props, "CanBeWrite", false),
+            is_padlock: parse_bool_prop(props, "Padlock", false),
+            radio,
             body_location: get_non_empty_prop_ci(props, "BodyLocation"),
             clothing_item: get_non_empty_prop_ci(props, "ClothingItem"),
             display_category: get_non_empty_prop_ci(props, "DisplayCategory"),
         }
     }
+}
+
+fn parse_bool_prop(props: &BTreeMap<String, String>, key: &str, default: bool) -> bool {
+    match get_prop_ci(props, key).map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        _ => default,
+    }
+}
+
+fn has_tag_ci(props: &BTreeMap<String, String>, needle: &str) -> bool {
+    let Some(raw) = get_prop_ci(props, "Tags") else {
+        return false;
+    };
+    raw.split(';').any(|part| {
+        let trimmed = part.trim();
+        let unprefixed = trimmed
+            .split_once(':')
+            .map_or(trimmed, |(_, suffix)| suffix);
+        unprefixed.eq_ignore_ascii_case(needle)
+    })
 }
 
 fn parse_f32_prop(props: &BTreeMap<String, String>, key: &str, default: f32) -> f32 {
@@ -365,11 +488,144 @@ module Base {
         assert_eq!(stats.weight, 1.0);
         assert_eq!(stats.condition_max, 10);
         assert_eq!(stats.max_ammo, 0);
-        assert_eq!(stats.use_delta, 0.0);
+        assert_eq!(stats.use_delta, DEFAULT_USE_DELTA);
+        assert!(!stats.has_explicit_use_delta);
         assert_eq!(stats.days_fresh, 3);
         assert_eq!(stats.capacity, 0);
         assert_eq!(stats.body_location, None);
         assert_eq!(stats.clothing_item, None);
+    }
+
+    #[test]
+    fn parses_extended_weapon_food_literature_drainable_radio_and_key_fields() {
+        let script = r#"
+module Base {
+    item Pistol {
+        ItemType = base:weapon,
+        ClipSize = 15,
+        MaxAmmo = 15,
+        MinRangeRanged = 0.75,
+        RecoilDelay = 12,
+        Aimingtime = 25,
+        Reloadtime = 30,
+        HitChance = 50,
+        MinAngle = 0.95,
+        MaxAngle = 1.1,
+        FireMode = Single,
+        CyclicRateMultiplier = 1.25,
+        MinSightRange = 3.0,
+        MaxSightRange = 9.0,
+    }
+    item RawSteak {
+        ItemType = base:food,
+        Calories = 220.0,
+        Proteins = 31.62,
+        Lipids = 9.35,
+        Carbohydrates = 1.25,
+        UnhappyChange = 20.0,
+        BoredomChange = -5.0,
+        IsCookable = true,
+        DangerousUncooked = true,
+        StressChange = -10.0,
+        fatigueChange = -15.0,
+        enduranceChange = 2.0,
+        painReduction = 7.0,
+        fluReduction = 5,
+        FoodSicknessChange = 28,
+        PoisonPower = 4,
+    }
+    item Notebook {
+        ItemType = base:literature,
+        NumberOfPages = 100,
+        CanBeWrite = true,
+    }
+    item DefaultDrainable {
+        ItemType = base:drainable,
+        Weight = 0.5,
+    }
+    item WalkieTalkie {
+        ItemType = base:radio,
+        TwoWay = true,
+        TransmitRange = 2000,
+        MicRange = 5,
+        BaseVolumeRange = 10.0,
+        IsPortable = true,
+        IsTelevision = false,
+        IsHighTier = true,
+        MinChannel = 50000,
+        MaxChannel = 200000,
+        UsesBattery = true,
+        AcceptMediaType = 0,
+        NoTransmit = false,
+    }
+    item Padlock {
+        ItemType = base:key,
+        Padlock = true,
+    }
+}
+"#;
+        let mut catalog = ItemCatalog::new();
+        catalog.ingest_script_str(script).unwrap();
+
+        let pistol = catalog.get("Base.Pistol").unwrap().typed_stats();
+        assert_eq!(pistol.clip_size, 15);
+        assert_eq!(pistol.min_range_ranged, 0.75);
+        assert_eq!(pistol.recoil_delay, 12);
+        assert_eq!(pistol.aiming_time, 25);
+        assert_eq!(pistol.reload_time, 30);
+        assert_eq!(pistol.hit_chance, 50);
+        assert_eq!(pistol.min_angle, 0.95);
+        assert_eq!(pistol.max_angle, 1.1);
+        assert_eq!(pistol.fire_mode.as_deref(), Some("Single"));
+        assert_eq!(pistol.cyclic_rate_multiplier, 1.25);
+        assert_eq!(pistol.min_sight_range, 3.0);
+        assert_eq!(pistol.max_sight_range, 9.0);
+
+        let steak = catalog.get("Base.RawSteak").unwrap().typed_stats();
+        assert_eq!(steak.proteins, 31.62);
+        assert_eq!(steak.lipids, 9.35);
+        assert_eq!(steak.carbohydrates, 1.25);
+        assert_eq!(steak.unhappy_change, 20.0);
+        assert_eq!(steak.boredom_change, -5.0);
+        assert!(steak.is_cookable);
+        assert!(steak.dangerous_uncooked);
+        assert_eq!(steak.stress_change, -10.0);
+        assert_eq!(steak.fatigue_change, -15.0);
+        assert_eq!(steak.endurance_change, 2.0);
+        assert_eq!(steak.pain_reduction, 7.0);
+        assert_eq!(steak.flu_reduction, 5);
+        assert_eq!(steak.food_sickness_change, 28);
+        assert_eq!(steak.poison_power, 4);
+
+        let book = catalog.get("Base.Notebook").unwrap().typed_stats();
+        assert!(book.can_be_write);
+        assert_eq!(book.num_pages, 100);
+
+        let drain = catalog.get("Base.DefaultDrainable").unwrap().typed_stats();
+        assert_eq!(drain.use_delta, DEFAULT_USE_DELTA);
+        assert!(!drain.has_explicit_use_delta);
+
+        let radio = catalog
+            .get("Base.WalkieTalkie")
+            .unwrap()
+            .typed_stats()
+            .radio
+            .unwrap();
+        assert!(radio.two_way);
+        assert_eq!(radio.transmit_range, 2000);
+        assert_eq!(radio.mic_range, 5);
+        assert_eq!(radio.base_volume_range, 10.0);
+        assert!(radio.is_portable);
+        assert!(!radio.is_television);
+        assert!(radio.is_high_tier);
+        assert_eq!(radio.min_channel, 50_000);
+        assert_eq!(radio.max_channel, 200_000);
+        assert!(radio.uses_battery);
+        assert_eq!(radio.accept_media_type, 0);
+        assert!(!radio.no_transmit);
+
+        let lock = catalog.get("Base.Padlock").unwrap().typed_stats();
+        assert!(lock.is_padlock);
     }
 
     #[test]

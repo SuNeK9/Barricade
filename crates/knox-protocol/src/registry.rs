@@ -92,7 +92,9 @@ impl PacketRegistry {
             ),
             (REQUEST_DATA, "RequestData", Bidirectional, 2, 2),
             (TIME_SYNC, "TimeSync", Bidirectional, 16, 1),
+            (PLAYER_TIMEOUT, "PlayerTimeout", ServerToClientOnly, 2, 1),
             (SYNC_CLOCK, "SyncClock", ServerToClientOnly, 9, 1),
+            (SERVER_QUIT, "ServerQuit", ServerToClientOnly, 0, 1),
             (
                 SPAWN_REGION,
                 "SpawnRegion",
@@ -154,6 +156,13 @@ impl PacketRegistry {
                 "PlayerJoinChat",
                 ServerToClientOnly,
                 57,
+                1,
+            ),
+            (
+                PLAYER_LEAVE_CHAT,
+                "PlayerLeaveChat",
+                ServerToClientOnly,
+                8,
                 1,
             ),
             (ADD_CHAT_TAB, "AddChatTab", ServerToClientOnly, 2, 1),

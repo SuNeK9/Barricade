@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
@@ -16,6 +17,7 @@ pub struct LoadedChunk {
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
     pub rooms: Vec<ExtractedRoom>,
+    pub square_rooms: HashMap<SquareCoord, String>,
 }
 
 pub trait ChunkProvider: Send + Sync {
@@ -28,12 +30,34 @@ pub trait ChunkProvider: Send + Sync {
             doors: Vec::new(),
             containers: Vec::new(),
             rooms: Vec::new(),
+            square_rooms: HashMap::new(),
         })
+    }
+
+    fn room_name_for_square(&self, _square: SquareCoord) -> Option<String> {
+        None
     }
 
     fn loot_tables(&self) -> Option<&LootTables> {
         None
     }
+}
+
+/// Resolves a container's room name using exact per-square `.lotheader`/`.lotpack` lookup first,
+/// falling back to chunk-level [`match_container_room`] when no per-square map is available.
+#[must_use]
+pub fn match_container_room_exact<'a>(
+    container: &ExtractedContainer,
+    square_rooms: &'a HashMap<SquareCoord, String>,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    if let Some(exact) = square_rooms.get(&container.square)
+        && !exact.is_empty()
+    {
+        return exact.as_str();
+    }
+    match_container_room(container, rooms, loot_tables)
 }
 
 /// Matches a container to the best room name on its `z` floor inside the same chunk.
@@ -129,6 +153,14 @@ impl NativeMapChunkProvider {
         self.loot_tables.as_ref()
     }
 
+    /// Resolves the exact `.lotheader`/`.lotpack` room name for a global world `SquareCoord`.
+    pub fn room_name_for_square(&self, square: SquareCoord) -> Result<Option<String>, FormatError> {
+        self.loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?
+            .room_name_for_square(square)
+    }
+
     /// The stock 42.23 bedroom has a clear path north to a door and an east-facing nightstand.
     pub fn spawn(&self, game_dir: &Path) -> Result<WorldPos, FormatError> {
         let points =
@@ -182,7 +214,7 @@ impl NativeMapChunkProvider {
     fn native_chunk_with_rooms(
         &self,
         coord: ChunkCoord,
-    ) -> Result<Option<(SynthesizedChunk, Vec<ExtractedRoom>)>, FormatError> {
+    ) -> Result<Option<LoadedChunk>, FormatError> {
         let mut loader = self
             .loader
             .lock()
@@ -191,7 +223,14 @@ impl NativeMapChunkProvider {
             return Ok(None);
         };
         let rooms = loader.load_chunk_rooms(coord)?.unwrap_or_default();
-        Ok(Some((chunk, rooms)))
+        let square_rooms = loader.load_chunk_square_rooms(coord)?.unwrap_or_default();
+        Ok(Some(LoadedChunk {
+            wire_bytes: chunk.wire_compressed,
+            doors: chunk.doors,
+            containers: chunk.containers,
+            rooms,
+            square_rooms,
+        }))
     }
 }
 
@@ -202,21 +241,16 @@ impl ChunkProvider for NativeMapChunkProvider {
 
     fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
         match self.native_chunk_with_rooms(coord) {
-            Ok(Some((chunk, rooms))) => {
+            Ok(Some(loaded)) => {
                 debug!(
                     ?coord,
-                    bytes = chunk.wire_compressed.len(),
-                    doors = chunk.doors.len(),
-                    containers = chunk.containers.len(),
-                    rooms = rooms.len(),
+                    bytes = loaded.wire_bytes.len(),
+                    doors = loaded.doors.len(),
+                    containers = loaded.containers.len(),
+                    rooms = loaded.rooms.len(),
                     "loaded native chunk"
                 );
-                Some(LoadedChunk {
-                    wire_bytes: chunk.wire_compressed,
-                    doors: chunk.doors,
-                    containers: chunk.containers,
-                    rooms,
-                })
+                Some(loaded)
             }
             Ok(None) => {
                 debug!(?coord, "missing map cell, using flat terrain");
@@ -227,6 +261,10 @@ impl ChunkProvider for NativeMapChunkProvider {
                 None
             }
         }
+    }
+
+    fn room_name_for_square(&self, square: SquareCoord) -> Option<String> {
+        self.room_name_for_square(square).ok().flatten()
     }
 
     fn loot_tables(&self) -> Option<&LootTables> {
