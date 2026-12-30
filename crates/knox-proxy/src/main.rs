@@ -71,6 +71,15 @@ enum Command {
         /// List raw UDP datagrams prior to RakNet reassembly.
         #[arg(long)]
         raw_udp: bool,
+        /// Output a copy-pasteable Markdown protocol analysis report.
+        #[arg(long)]
+        report: bool,
+        /// Maximum number of initial significant events shown in `--report` sequence section.
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        /// Mask printable ASCII runs of length >= 4 in hex/ASCII previews.
+        #[arg(long)]
+        redact: bool,
     },
 }
 
@@ -125,11 +134,17 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             hex,
             max_hex_bytes,
             raw_udp,
+            report,
+            limit,
+            redact,
         } => {
             let options = InspectOptions {
                 summary,
                 timeline,
                 raw_udp,
+                report,
+                limit,
+                redact,
                 packet_id,
                 direction,
                 hex,
