@@ -2,7 +2,15 @@
 
 All notable changes in Barricade (workspace crates `knox-*`) are tracked here against actual `main` merges. Target game build: **Project Zomboid Build 42.23.0** (`bda9fe80f6`, `WorldVersion 253`).
 
-## Pre-Alpha v2 (2026-12-30)
+## Pre-Alpha v0.1-prealpha (2026-12-30)
+
+### TZ-SHIP-01: Pre-release polish, 5 surgical fixes, path sanitization, and live screenshots
+- Replaced raw `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders inside `IsoTree` (`class_id = 0x1C`) with deterministic Build `42.23.0` seasonal vanilla jumbo tree sprites (`SEASONAL_JUMBO_TREE_SPRITES`, verified against `1,122` `server-ref` chunks; `0` placeholder sprites remain across `169 / 169` Muldraugh chunks).
+- Handled inbound `C->S 0x00C5 SyncIsoObject` for `IsoStove` (`16`, clamping `maxTemperature` to `0.0..=500.0` and `secondsTimer >= 0`), `IsoLightSwitch` (`29`), and `IsoWindow` (`26`) with reach validation, `WorldState` updates, and chunk subscriber rebroadcasts.
+- Registered `0x0059 SmashWindow` (`13 B`, `NetObject + action`) and `0x0089 AddBrokenGlass` (`9 B`, `Tile`) in `knox-protocol` (`66 / 306` opcodes), wired authoritative window `destroyed` / `glass_removed` transitions and broadcasts (`0x00C5` + `0x0089` on smash, `0x00C5` on glass removal) in `knox-server`.
+- Wired `healthFromFoodTimer` into `PlayerStatsPacket` (`0x00A8`, exact `160 B`) and `ISEatFoodAction` so reducing hunger into the well-fed range (`<= 0.15`) emits positive `healthFromFoodTimer` ("Well Fed" moodle trigger).
+- Disabled ANSI color escapes by default on legacy Windows PowerShell 5.1 consoles in `knox-server/src/main.rs` (`WT_SESSION` / VT env / `NO_COLOR` / TTY detection).
+- Removed all hardcoded local drive paths from local smoke tests and all 7 `tools/dev/*.ps1` scripts (switching defaults to `$env:KNOX_SANDBOX_DIR` / `%LOCALAPPDATA%\barricade-pz-clean`), updated public GitHub links to `xhthc/Barricade`, and attached 3 cropped live multiplayer PNG screenshots to `README.md` and `README_RU.md`.
 
 ### TZ-14B (`c884cab`): Appliances, timed actions, chat, multi-part doors, and ground items
 - Blocked generic `other` loot fallback on 15 specialized appliance and storage container types (`stove`, `microwave`, `toaster`, `coffeemaker`, `fridge`, `freezer`, `medicine`, `washer`, `dryer`, `clothingwasher`, `clothingdryer`, `barbecue`, `fireplace`, `oven`, `bin`) and applied authentic `ItemPickerJava` roll modifiers (`VANILLA_LOOT_MODIFIER = 0.6`). Stoves now spawn empty and fridges/freezers spawn food only.

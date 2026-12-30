@@ -13,7 +13,7 @@ Status tags used across this matrix:
 | --- | --- | --- |
 | **M0** | 6-crate Rust workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
 | **M1** | Native Muldraugh v253 chunk synthesis, 2-client movement, shared doors, anti-dupe transfers, `world.knoxdb` | `[LIVE-VERIFIED]` |
-| **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[IN-PROGRESS]` (remaining M2 gaps) |
+| **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[E2E-VERIFIED]` (TZ-SHIP-01 fixes) / `[PLANNED]` (`0x0004`) |
 | **M3** | Steam auth, passwords, admin/roles, zombies, combat, health/wounds, player death | `[PLANNED]` |
 | **M4** | Vehicles, construction/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
 | **M5** | Workshop Lua mods, `mlua` server plugins, 32-player and 100-player load verification | `[PLANNED]` |
@@ -48,7 +48,7 @@ Status tags used across this matrix:
 | `WorldVersion 253` `IsoChunk` synthesis and 13x13 streaming | M1 | `[LIVE-VERIFIED]` | `14.08 ms` for 169 Muldraugh chunks in `--release` |
 | Exact per-square `.lotheader` room lookup | M2 | `[UNIT-VERIFIED]` | Verified across `243` Muldraugh spawn-grid containers |
 | Multi-region spawn selection (West Point, Rosewood, Riverside) | M2 | `[UNIT-VERIFIED]` | All 4 regions parsed; Muldraugh verified live |
-| Erosion tree species expansion (replacing `jumbo_tree_01_0` placeholder) | M2 | `[IN-PROGRESS]` | Trees currently render as flat green markers |
+| Erosion tree species expansion (replacing `jumbo_tree_01_0` placeholder) | M2 | `[UNIT-VERIFIED]` | Deterministic seasonal vanilla `IsoTree` sprites (`0` placeholders in `169` Muldraugh chunks); pending GUI sign-off |
 | Chunk blend/shadow seam audit (road boundary dark square) | M2 | `[IN-PROGRESS]` | Needs byte-level diff against `server-ref` |
 | Full `IsoRegion`, roofs/lighting, and dynamic `ClimateManager` weather | M4 | `[PLANNED]` | Currently static morning climate snapshot |
 
@@ -70,9 +70,9 @@ Status tags used across this matrix:
 | --- | --- | --- | --- |
 | Single `IsoDoor` open/close (`0x007A` -> `0x00C5`) and persistence | M1 | `[LIVE-VERIFIED]` | Synced across clients and restarts |
 | 4-part `DoubleDoor` and N-part `GarageDoor` (`65 B` / `77 B` `hasParts`) | M2 | `[E2E-VERIFIED]` | Verified in `verify_iso_chunk_42_23` and UDP E2E |
-| `IsoStove` toggle via inventory panel (`0x007A` `ISToggleStoveAction`) | M2 | `[LIVE-VERIFIED]` | Stove Settings dial (`C->S 0x00C5`) `[IN-PROGRESS]` |
-| `IsoLightSwitch` and `IsoWindow` open/close (`0x007A` -> `0x00C5`) | M2 | `[E2E-VERIFIED]` | State currently in-memory only |
-| Window smashing and broken glass (`0x0059 SmashWindow`, `0x0089 AddBrokenGlass`) | M2 | `[PLANNED]` | Packets documented in `PROTOCOL.md`, not yet wired |
+| `IsoStove` toggle via inventory panel (`0x007A`) and Settings dial (`C->S 0x00C5`) | M2 | `[LIVE-VERIFIED]` / `[E2E-VERIFIED]` | Inventory toggle `[LIVE-VERIFIED]`; Settings dial (`C->S 0x00C5`, clamped `0..=500`, `secondsTimer >= 0`) `[E2E-VERIFIED]` |
+| `IsoLightSwitch` and `IsoWindow` open/close (`0x007A` and `C->S 0x00C5`) | M2 | `[E2E-VERIFIED]` | State currently in-memory only |
+| Window smashing and broken glass (`0x0059 SmashWindow`, `0x0089 AddBrokenGlass`) | M2 | `[E2E-VERIFIED]` | Registered (`66 / 306` opcodes), broadcasts `0x00C5` + `0x0089` on smash and `0x00C5` on glass removal |
 | Barricades, carpentry/metalworking construction, world crafting (`0x012D GameEntity`) | M4 | `[PLANNED]` | Craft actions currently return `Reject` |
 
 ### 6. Player state, health, and chat
@@ -83,7 +83,7 @@ Status tags used across this matrix:
 | Weapon equip/unequip (`ISEquipWeaponAction`, `0x0013`) and clothing wear (`ISWearClothing`) | M2 | `[LIVE-VERIFIED]` | Fire Axe equip verified live; clothing relays `[E2E-VERIFIED]` |
 | Climb/vault state relays (`0x0010`..`0x0013`, `0x0057`) | M2 | `[E2E-VERIFIED]` | Wall climb exercised cleanly in live playtest |
 | Live chat (`General`, `Say` with floating overhead text) | M2 | `[LIVE-VERIFIED]` | `Shout` and `Whisper` PM (`0x010E`..`0x0116`) `[E2E-VERIFIED]` |
-| Eating food (`ISEatFoodAction`, `0x0080` / `0x0088` / `0x00A8`) | M2 | `[IN-PROGRESS]` | Hunger decay, negative/full hunger, and `healthFromFoodTimer` ("Well Fed") pending |
+| Eating food (`ISEatFoodAction`, `0x0080` / `0x0088` / `0x00A8`) | M2 | `[E2E-VERIFIED]` | Reduces hunger toward `0.0` and sets `healthFromFoodTimer > 0.0` ("Well Fed") in `160 B` `0x00A8`; passive decay `[PLANNED]` |
 | Returning profile full reload (`0x0004 LoadPlayerProfile`) | M2 | `[PLANNED]` | Position and items restore, but client recreates appearance |
 | BodyDamage wounds, bleeding, infection, XP/skills, moodles, player death | M3 | `[PLANNED]` | Default healthy stats only |
 
@@ -115,7 +115,7 @@ Status tags used across this matrix:
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
 | Clean-room bounded parser, `#![forbid(unsafe_code)]`, zero panics outside tests | M0-M2 | `[UNIT-VERIFIED]` | Enforced via workspace lints and `cargo clippy -D warnings` |
-| Windows PowerShell 5.1 ANSI log compatibility (`NO_COLOR` / VT init) | M2 | `[PLANNED]` | Fix raw `←[2m` escape sequences in `main.rs` |
+| Windows PowerShell 5.1 ANSI log compatibility (`NO_COLOR` / `WT_SESSION` / TTY) | M2 | `[UNIT-VERIFIED]` | Disables ANSI escapes on legacy Windows conhost/PowerShell 5.1 (`main.rs`) |
 | Workshop Lua mod loading and checksum verification | M5 | `[PLANNED]` | Vanilla `-nosteam` only today |
 | Server-side `mlua` plugin API and RP hooks (economy, logging, anti-cheat) | M5 | `[PLANNED]` | Target for RP server operators |
 | 32-player soak and 100-player load benchmarks | M5 | `[PLANNED]` | See [docs/BENCHMARKS.md](BENCHMARKS.md) |

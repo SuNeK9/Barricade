@@ -2776,6 +2776,10 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
     assert_eq!(pstats1.online_id, OnlineId(a));
     assert!(pstats1.stats[7] < 0.2, "eating must reduce hunger");
     assert!(pstats1.nutrition[0] > 1600.0, "eating must add calories");
+    assert!(
+        pstats1.health_from_food_timer > 0.0,
+        "eating when hunger drops low must set positive healthFromFoodTimer for Well Fed"
+    );
     alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
@@ -2800,9 +2804,19 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
         .await;
     let del = SyncItemDeletePacket::decode(&del_frame.payload).unwrap();
     assert_eq!(del.item_ids, vec![apple_id]);
-    alice
+    let pstats2_frame = alice
         .game_reply_skip_heartbeat(packet_id::PLAYER_STATS)
         .await;
+    assert_eq!(pstats2_frame.payload.len(), PlayerStatsPacket::PAYLOAD_LEN);
+    let pstats2 = PlayerStatsPacket::decode(&pstats2_frame.payload).unwrap();
+    assert!(
+        pstats2.stats[7] < pstats1.stats[7],
+        "finishing food must move hunger further toward 0.0"
+    );
+    assert!(
+        pstats2.health_from_food_timer > pstats1.health_from_food_timer,
+        "finishing food must extend healthFromFoodTimer"
+    );
     alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
@@ -3252,6 +3266,182 @@ async fn double_door_4part_and_garage_door_npart_00c5_sync_over_udp() {
     alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
+
+    let (_summary, _dir) = server.shutdown_and_save().await;
+}
+
+#[tokio::test]
+async fn sync_iso_object_stove_dial_and_window_smash_broken_glass_over_udp() {
+    let dir = common::TestDir::new();
+    let mut bound = BoundServer::bind(ServerConfig {
+        save_dir: dir.0.clone(),
+        bind_addr: LOCAL.parse().unwrap(),
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    bound.set_chunk_provider(InteractiveChunk);
+    let server = TestServer::launch(bound, dir);
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    let stove_sq = SquareCoord {
+        x: 10695,
+        y: 9384,
+        z: 0,
+    };
+    let light_sq = SquareCoord {
+        x: 10694,
+        y: 9384,
+        z: 0,
+    };
+    let win_sq = SquareCoord {
+        x: 10694,
+        y: 9383,
+        z: 0,
+    };
+
+    // 1. Inbound C->S 0x00C5 Stove Settings dialog clamps maxTemperature (0..=500) & secondsTimer (>=0).
+    let stove_dial = SyncIsoObject::Stove {
+        square: stove_sq,
+        object_index: 2,
+        activated: true,
+        seconds_timer: -15,
+        max_temperature: 999.0,
+    };
+    alice.send(&stove_dial.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(f.payload.len(), 24);
+        assert_eq!(
+            SyncIsoObject::decode(&f.payload).unwrap(),
+            SyncIsoObject::Stove {
+                square: stove_sq,
+                object_index: 2,
+                activated: true,
+                seconds_timer: 0,
+                max_temperature: 500.0,
+            }
+        );
+    }
+
+    // 2. Inbound C->S 0x00C5 IsoLightSwitch & IsoWindow rebroadcast to chunk subscribers.
+    let light_sync = SyncIsoObject::LightSwitch {
+        square: light_sq,
+        object_index: 3,
+        activated: true,
+    };
+    alice.send(&light_sync.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(SyncIsoObject::decode(&f.payload).unwrap(), light_sync);
+    }
+
+    let win_open = SyncIsoObject::Window {
+        square: win_sq,
+        object_index: 2,
+        open: true,
+        destroyed: false,
+        locked: false,
+        perma_locked: false,
+        glass_removed: false,
+        health: 50,
+    };
+    alice.send(&win_open.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(SyncIsoObject::decode(&f.payload).unwrap(), win_open);
+    }
+
+    // 3. Smash window (0x0059 action=0) -> broadcasts 0x00C5 (destroyed=true) + 0x0089 AddBrokenGlass.
+    let smash = SmashWindowPacket {
+        square: win_sq,
+        object_index: 2,
+        action: SMASH_WINDOW_ACTION_SMASH,
+    };
+    alice.send(&smash.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let win_f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(
+            SyncIsoObject::decode(&win_f.payload).unwrap(),
+            SyncIsoObject::Window {
+                square: win_sq,
+                object_index: 2,
+                open: false,
+                destroyed: true,
+                locked: false,
+                perma_locked: false,
+                glass_removed: false,
+                health: 0,
+            }
+        );
+        let glass_f = client
+            .game_reply_skip_heartbeat(packet_id::ADD_BROKEN_GLASS)
+            .await;
+        assert_eq!(glass_f.payload.len(), AddBrokenGlassPacket::PAYLOAD_LEN);
+        assert_eq!(
+            AddBrokenGlassPacket::decode(&glass_f.payload).unwrap(),
+            AddBrokenGlassPacket { square: win_sq }
+        );
+    }
+
+    // 4. Remove broken glass (0x0059 action=1) -> broadcasts 0x00C5 (destroyed=true, glass_removed=true).
+    let remove_glass = SmashWindowPacket {
+        square: win_sq,
+        object_index: 2,
+        action: SMASH_WINDOW_ACTION_REMOVE_GLASS,
+    };
+    alice.send(&remove_glass.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let win_f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(
+            SyncIsoObject::decode(&win_f.payload).unwrap(),
+            SyncIsoObject::Window {
+                square: win_sq,
+                object_index: 2,
+                open: false,
+                destroyed: true,
+                locked: false,
+                perma_locked: false,
+                glass_removed: true,
+                health: 0,
+            }
+        );
+    }
+
+    // 5. Direct C->S 0x0089 AddBrokenGlass on adjacent tile broadcasts to chunk subscribers.
+    let adj_sq = SquareCoord {
+        x: 10693,
+        y: 9383,
+        z: 0,
+    };
+    let adj_glass = AddBrokenGlassPacket { square: adj_sq };
+    alice.send(&adj_glass.encode().unwrap().encode()).await;
+    for client in [&mut alice, &mut bob] {
+        let glass_f = client
+            .game_reply_skip_heartbeat(packet_id::ADD_BROKEN_GLASS)
+            .await;
+        assert_eq!(
+            AddBrokenGlassPacket::decode(&glass_f.payload).unwrap(),
+            adj_glass
+        );
+    }
 
     let (_summary, _dir) = server.shutdown_and_save().await;
 }

@@ -64,6 +64,7 @@ pub struct PeerSession {
     pub(crate) carbohydrates: f32,
     pub(crate) unhappiness: f32,
     pub(crate) boredom: f32,
+    pub(crate) health_from_food_timer: f32,
     pub(crate) chat_window_start: Option<Instant>,
     pub(crate) chat_window_count: u8,
     pub username: Option<String>,
@@ -94,6 +95,7 @@ impl PeerSession {
             self.carbohydrates,
             80.0,
         ];
+        pkt.health_from_food_timer = self.health_from_food_timer.max(0.0);
         pkt
     }
 }
@@ -156,6 +158,7 @@ impl SessionManager {
             carbohydrates: 0.0,
             unhappiness: 0.0,
             boredom: 0.0,
+            health_from_food_timer: 0.0,
             chat_window_start: None,
             chat_window_count: 0,
             username: None,

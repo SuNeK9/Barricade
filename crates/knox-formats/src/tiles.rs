@@ -39,6 +39,40 @@ pub const JUMBO_TREE_SYNTHETIC_NAME: &str = "jumbo_tree_01_0";
 /// Verified `IsoSprite` ID for `jumbo_tree_01_0` (`7 * 262_144 + 6144 = 0x001C_1800`).
 pub const JUMBO_TREE_SYNTHETIC_ID: i32 = 7 * 262_144 + 6144;
 
+/// Verified Build `42.23.0` seasonal vanilla jumbo `IsoTree` sprites observed in `server-ref`
+/// Muldraugh chunks (`jumbo_trees.tiles` and `jumbo_trees_big.tiles`), used to replace raw
+/// `.lotheader` `jumbo_tree_01_0` placeholders deterministically per world square.
+pub const SEASONAL_JUMBO_TREE_SPRITES: &[&str] = &[
+    "e_riverbirchJUMBO_1_0",
+    "e_riverbirchJUMBO_1_1",
+    "e_riverbirchJUMBOXL_1_0",
+    "e_riverbirchJUMBOXXL_1_0",
+    "e_redmapleJUMBO_1_0",
+    "e_redmapleJUMBO_1_1",
+    "e_redmapleJUMBOXL_1_0",
+    "e_redmapleJUMBOXXL_1_0",
+    "e_dogwoodJUMBO_1_0",
+    "e_dogwoodJUMBO_1_1",
+    "e_dogwoodJUMBOXL_1_0",
+    "e_dogwoodJUMBOXXL_1_0",
+    "e_americanlindenJUMBO_1_0",
+    "e_americanlindenJUMBO_1_1",
+    "e_americanlindenJUMBOXL_1_0",
+    "e_americanlindenJUMBOXXL_1_0",
+    "e_carolinasilverbellJUMBO_1_0",
+    "e_carolinasilverbellJUMBO_1_1",
+    "e_carolinasilverbellJUMBOXL_1_0",
+    "e_carolinasilverbellJUMBOXXL_1_0",
+    "e_cockspurhawthornJUMBO_1_0",
+    "e_cockspurhawthornJUMBO_1_1",
+    "e_cockspurhawthornJUMBOXL_1_0",
+    "e_cockspurhawthornJUMBOXXL_1_0",
+    "e_easternredbudJUMBO_1_0",
+    "e_easternredbudJUMBO_1_1",
+    "e_easternredbudJUMBOXL_1_0",
+    "e_easternredbudJUMBOXXL_1_0",
+];
+
 /// West wall / edge bitmask flag for overlay attachment matching.
 pub const WALL_EDGE_WEST: u8 = 1;
 /// North wall / edge bitmask flag for overlay attachment matching.
@@ -495,6 +529,42 @@ impl TileDefinitions {
         self.sprites_by_name
             .get(sprite_name)
             .map(|def| def.sprite_id)
+    }
+
+    /// Deterministically resolves a valid vanilla seasonal `IsoTree` sprite to replace the raw
+    /// `.lotheader` `jumbo_tree_01_0` placeholder at `(world_x, world_y)`.
+    ///
+    /// Probes [`SEASONAL_JUMBO_TREE_SPRITES`] first (O(1) when vanilla `jumbo_trees*.tiles` are
+    /// loaded) and falls back to the lowest-ID loaded non-placeholder `tree` sprite in minimal
+    /// synthetic tile sets.
+    #[must_use]
+    pub fn resolve_seasonal_tree(&self, world_x: i32, world_y: i32) -> Option<&TileSpriteDef> {
+        let mut h = (u64::from(world_x as u32) << 32) | u64::from(world_y as u32);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+
+        let len = SEASONAL_JUMBO_TREE_SPRITES.len();
+        let start = (h as usize) % len;
+        for offset in 0..len {
+            let name = SEASONAL_JUMBO_TREE_SPRITES[(start + offset) % len];
+            if let Some(def) = self.sprites_by_name.get(name)
+                && def.tree_logs.is_some()
+            {
+                return Some(def);
+            }
+        }
+
+        self.sprites_by_name
+            .values()
+            .filter(|def| {
+                def.tree_logs.is_some()
+                    && def.sprite_id != JUMBO_TREE_SYNTHETIC_ID
+                    && def.name != JUMBO_TREE_SYNTHETIC_NAME
+            })
+            .min_by_key(|def| def.sprite_id)
     }
 
     /// Returns the total number of tileset sheets parsed across all loaded `.tiles` files.

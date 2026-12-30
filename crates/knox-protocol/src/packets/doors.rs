@@ -23,6 +23,11 @@ const CLASS_DOOR: u8 = 17;
 const CLASS_WINDOW: u8 = 26;
 const CLASS_LIGHT_SWITCH: u8 = 29;
 
+/// `0x0059 SmashWindow` action byte: smash an intact window.
+pub const SMASH_WINDOW_ACTION_SMASH: u8 = 0;
+/// `0x0059 SmashWindow` action byte: remove broken glass shards from a smashed window.
+pub const SMASH_WINDOW_ACTION_REMOVE_GLASS: u8 = 1;
+
 /// `0x0079 GeneralAction` (C->S, 4 B payload): `transaction_id: u8, state: u8 (0 = cancel), player_ref: i16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeneralActionPacket {
@@ -1014,6 +1019,91 @@ impl SyncIsoObject {
     }
 }
 
+/// `0x0059 SmashWindow` (Bidirectional, exact `13 B` payload):
+/// `NetObject` (`kind=1`, `object_index: i16 BE`, `x: i32 BE`, `y: i32 BE`, `z: i8`) + `action: u8`
+/// (`0` = smash window, `1` = remove broken glass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmashWindowPacket {
+    pub square: SquareCoord,
+    pub object_index: i16,
+    pub action: u8,
+}
+
+impl SmashWindowPacket {
+    pub const PAYLOAD_LEN: usize = 13;
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = PacketReader::new(payload);
+        require(r.read_u8()? == 1, "smash window net object kind")?;
+        let object_index = r.read_i16_be()?;
+        let square = SquareCoord {
+            x: r.read_i32_be()?,
+            y: r.read_i32_be()?,
+            z: r.read_i8()?,
+        };
+        validate_target(square, object_index)?;
+        let action = r.read_u8()?;
+        require(
+            action <= SMASH_WINDOW_ACTION_REMOVE_GLASS,
+            "smash window action",
+        )?;
+        r.ensure_eof()?;
+        Ok(Self {
+            square,
+            object_index,
+            action,
+        })
+    }
+
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        validate_target(self.square, self.object_index)?;
+        require(
+            self.action <= SMASH_WINDOW_ACTION_REMOVE_GLASS,
+            "smash window action",
+        )?;
+        let mut w = PacketWriter::with_capacity(Self::PAYLOAD_LEN);
+        w.write_u8(1);
+        w.write_i16_be(self.object_index);
+        w.write_i32_be(self.square.x);
+        w.write_i32_be(self.square.y);
+        w.write_i8(self.square.z);
+        w.write_u8(self.action);
+        Ok(frame(packet_id::SMASH_WINDOW, w))
+    }
+}
+
+/// `0x0089 AddBrokenGlass` (Bidirectional, exact `9 B` payload):
+/// `Tile` (`x: i32 BE`, `y: i32 BE`, `z: i8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddBrokenGlassPacket {
+    pub square: SquareCoord,
+}
+
+impl AddBrokenGlassPacket {
+    pub const PAYLOAD_LEN: usize = 9;
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = PacketReader::new(payload);
+        let square = SquareCoord {
+            x: r.read_i32_be()?,
+            y: r.read_i32_be()?,
+            z: r.read_i8()?,
+        };
+        require(SquareCoord::is_valid_z(square.z), "broken glass z")?;
+        r.ensure_eof()?;
+        Ok(Self { square })
+    }
+
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        require(SquareCoord::is_valid_z(self.square.z), "broken glass z")?;
+        let mut w = PacketWriter::with_capacity(Self::PAYLOAD_LEN);
+        w.write_i32_be(self.square.x);
+        w.write_i32_be(self.square.y);
+        w.write_i8(self.square.z);
+        Ok(frame(packet_id::ADD_BROKEN_GLASS, w))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1392,72 @@ mod tests {
         assert_eq!(lf.payload[14], 1);
         assert_eq!(lf.payload[15], 29);
         assert_eq!(SyncIsoObject::decode(&lf.payload).unwrap(), light);
+    }
+
+    #[test]
+    fn smash_window_and_add_broken_glass_match_build_42_23_wire_layout() {
+        // Exact 13 B payload captured in Build 42.23.0: NetObject(kind=1, idx=3, 10691, 9418, 0) + action=0.
+        let smash_raw = [
+            0x01, 0x00, 0x03, 0x00, 0x00, 0x29, 0xc3, 0x00, 0x00, 0x24, 0xca, 0x00, 0x00,
+        ];
+        let smash = SmashWindowPacket::decode(&smash_raw).unwrap();
+        assert_eq!(
+            smash,
+            SmashWindowPacket {
+                square: SquareCoord {
+                    x: 10691,
+                    y: 9418,
+                    z: 0,
+                },
+                object_index: 3,
+                action: SMASH_WINDOW_ACTION_SMASH,
+            }
+        );
+        let sf = smash.encode().unwrap();
+        assert_eq!(sf.id, packet_id::SMASH_WINDOW);
+        assert_eq!(sf.payload.as_ref(), smash_raw);
+        for n in 0..smash_raw.len() {
+            assert!(SmashWindowPacket::decode(&smash_raw[..n]).is_err());
+        }
+        assert!(SmashWindowPacket::decode(&[&smash_raw[..], &[0]].concat()).is_err());
+        let mut bad_kind = smash_raw;
+        bad_kind[0] = 0;
+        assert!(SmashWindowPacket::decode(&bad_kind).is_err());
+        let mut bad_action = smash_raw;
+        bad_action[12] = 2;
+        assert!(SmashWindowPacket::decode(&bad_action).is_err());
+
+        let remove_glass = SmashWindowPacket {
+            action: SMASH_WINDOW_ACTION_REMOVE_GLASS,
+            ..smash
+        };
+        assert_eq!(
+            SmashWindowPacket::decode(&remove_glass.encode().unwrap().payload).unwrap(),
+            remove_glass
+        );
+
+        // Exact 9 B payload captured in Build 42.23.0: Tile(10690, 9418, 0).
+        let glass_raw = [0x00, 0x00, 0x29, 0xc2, 0x00, 0x00, 0x24, 0xca, 0x00];
+        let glass = AddBrokenGlassPacket::decode(&glass_raw).unwrap();
+        assert_eq!(
+            glass,
+            AddBrokenGlassPacket {
+                square: SquareCoord {
+                    x: 10690,
+                    y: 9418,
+                    z: 0,
+                },
+            }
+        );
+        let gf = glass.encode().unwrap();
+        assert_eq!(gf.id, packet_id::ADD_BROKEN_GLASS);
+        assert_eq!(gf.payload.as_ref(), glass_raw);
+        for n in 0..glass_raw.len() {
+            assert!(AddBrokenGlassPacket::decode(&glass_raw[..n]).is_err());
+        }
+        assert!(AddBrokenGlassPacket::decode(&[&glass_raw[..], &[0]].concat()).is_err());
+        let mut bad_z = glass_raw;
+        bad_z[8] = 32;
+        assert!(AddBrokenGlassPacket::decode(&bad_z).is_err());
     }
 }

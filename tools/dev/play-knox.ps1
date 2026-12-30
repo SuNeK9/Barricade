@@ -14,12 +14,31 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 16261,
     [switch]$ResetWorld,
     [switch]$Release,
-    [string]$SandboxDir = 'G:\Projects\Knoxframe-pz-clean',
+    [string]$SandboxDir = '',
     [string]$LogLevel = 'info,knox_server=info'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
+        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    } else {
+        $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+        $repoParent = Split-Path -Parent $repoRootForSandbox
+        $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+            Join-Path $repoParent 'Knoxframe-pz-clean'
+        } else {
+            ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($legacySibling) -and (Test-Path -LiteralPath (Join-Path $legacySibling 'env.json'))) {
+            $SandboxDir = $legacySibling
+        } else {
+            $SandboxDir = Join-Path $env:LOCALAPPDATA 'barricade-pz-clean'
+        }
+    }
+}
 
 function Write-Utf8NoBom {
     param(

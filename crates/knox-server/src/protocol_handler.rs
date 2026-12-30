@@ -714,8 +714,14 @@ impl ProtocolHandler {
                     let Some(sess) = sessions.get_mut(action.peer) else {
                         return Ok(());
                     };
-                    sess.hunger =
-                        (sess.hunger + (stats.hunger_change / 100.0) * eaten_frac).clamp(0.0, 1.0);
+                    let hunger_delta = (stats.hunger_change / 100.0) * eaten_frac;
+                    sess.hunger = (sess.hunger + hunger_delta).clamp(0.0, 1.0);
+                    if hunger_delta < 0.0 && sess.hunger <= 0.15 {
+                        // Vanilla Build 42 drives the "Well Fed" moodle via BodyDamage.HealthFromFoodTimer.
+                        let fullness_bonus = (-hunger_delta * 12_000.0).max(600.0);
+                        sess.health_from_food_timer =
+                            (sess.health_from_food_timer + fullness_bonus).clamp(0.0, 4_800.0);
+                    }
                     sess.thirst =
                         (sess.thirst + (stats.thirst_change / 100.0) * eaten_frac).clamp(0.0, 1.0);
                     sess.calories =
@@ -1187,6 +1193,15 @@ impl ProtocolHandler {
             }
             NET_TIMED_ACTION => {
                 return self.handle_timed_action(sessions, world, peer, online_id, body);
+            }
+            SYNC_ISO_OBJECT => {
+                return self.handle_sync_iso_object(sessions, world, peer, online_id, body);
+            }
+            SMASH_WINDOW => {
+                return self.handle_smash_window(sessions, world, peer, online_id, body);
+            }
+            ADD_BROKEN_GLASS => {
+                return self.handle_add_broken_glass(sessions, world, online_id, body);
             }
             PLAYER_DATA_REQUEST => {
                 let mut r = frame.reader();
@@ -1990,6 +2005,216 @@ impl ProtocolHandler {
             due_at: Instant::now() + Duration::from_millis(duration_ms as u64),
         });
         Ok(vec![accept])
+    }
+
+    fn handle_sync_iso_object(
+        &self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        actor: OnlineId,
+        body: &[u8],
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let obj = match SyncIsoObject::decode(body) {
+            Ok(obj) => obj,
+            Err(ProtocolError::InvalidField("iso object class")) => {
+                debug!(peer_id = peer.0, "ignoring unsupported SyncIsoObject class");
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let (frame, notify) = match obj {
+            SyncIsoObject::Stove {
+                square,
+                object_index,
+                activated,
+                seconds_timer,
+                max_temperature,
+            } => {
+                let Ok(obj_idx) = u8::try_from(object_index) else {
+                    return Ok(Vec::new());
+                };
+                if !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return Ok(Vec::new());
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: obj_idx,
+                };
+                let Ok((stove, notify)) =
+                    world.sync_stove(key, actor, activated, seconds_timer, max_temperature)
+                else {
+                    return Ok(Vec::new());
+                };
+                let frame = SyncIsoObject::Stove {
+                    square,
+                    object_index,
+                    activated: stove.activated,
+                    seconds_timer: stove.seconds_timer,
+                    max_temperature: stove.max_temperature,
+                }
+                .encode()?;
+                (frame, notify)
+            }
+            SyncIsoObject::LightSwitch {
+                square,
+                object_index,
+                activated,
+            } => {
+                let Ok(obj_idx) = u8::try_from(object_index) else {
+                    return Ok(Vec::new());
+                };
+                if !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return Ok(Vec::new());
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: obj_idx,
+                };
+                let Ok((ls, notify)) = world.sync_light_switch(key, actor, activated) else {
+                    return Ok(Vec::new());
+                };
+                let frame = SyncIsoObject::LightSwitch {
+                    square,
+                    object_index,
+                    activated: ls.activated,
+                }
+                .encode()?;
+                (frame, notify)
+            }
+            SyncIsoObject::Window {
+                square,
+                object_index,
+                open,
+                destroyed,
+                locked,
+                glass_removed,
+                ..
+            } => {
+                let Ok(obj_idx) = u8::try_from(object_index) else {
+                    return Ok(Vec::new());
+                };
+                if !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return Ok(Vec::new());
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: obj_idx,
+                };
+                let Ok((win, notify)) =
+                    world.sync_window(key, actor, open, locked, destroyed, glass_removed)
+                else {
+                    return Ok(Vec::new());
+                };
+                let frame = SyncIsoObject::Window {
+                    square,
+                    object_index,
+                    open: win.is_open,
+                    destroyed: win.destroyed,
+                    locked: win.is_locked,
+                    perma_locked: win.perma_locked,
+                    glass_removed: win.glass_removed,
+                    health: win.health,
+                }
+                .encode()?;
+                (frame, notify)
+            }
+            SyncIsoObject::Door(_) => return Ok(Vec::new()),
+        };
+
+        let mut out = Vec::new();
+        for s in sessions.in_world() {
+            if notify.binary_search(&s.online_id).is_ok() {
+                out.push(game(s.peer_id, frame.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_smash_window(
+        &self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        actor: OnlineId,
+        body: &[u8],
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let pkt = SmashWindowPacket::decode(body)?;
+        let Ok(obj_idx) = u8::try_from(pkt.object_index) else {
+            return Ok(Vec::new());
+        };
+        if !can_access(world, actor, ContainerKey::GroundSquare(pkt.square))
+            || !within_reach(world, actor, ContainerKey::GroundSquare(pkt.square))
+        {
+            return Ok(Vec::new());
+        }
+        let key = ObjectKey {
+            square: pkt.square,
+            object_index: obj_idx,
+        };
+        let remove_glass = pkt.action == SMASH_WINDOW_ACTION_REMOVE_GLASS;
+        let Ok((win, notify)) = world.smash_window(key, actor, remove_glass) else {
+            debug!(peer_id = peer.0, ?key, remove_glass, "SmashWindow ignored");
+            return Ok(Vec::new());
+        };
+        let win_sync = SyncIsoObject::Window {
+            square: key.square,
+            object_index: pkt.object_index,
+            open: win.is_open,
+            destroyed: win.destroyed,
+            locked: win.is_locked,
+            perma_locked: win.perma_locked,
+            glass_removed: win.glass_removed,
+            health: win.health,
+        }
+        .encode()?;
+        let broken_glass = if remove_glass {
+            None
+        } else {
+            Some(AddBrokenGlassPacket { square: key.square }.encode()?)
+        };
+
+        let mut out = Vec::new();
+        for s in sessions.in_world() {
+            if notify.binary_search(&s.online_id).is_ok() {
+                out.push(game(s.peer_id, win_sync.clone()));
+                if let Some(ref glass) = broken_glass {
+                    out.push(game(s.peer_id, glass.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_add_broken_glass(
+        &self,
+        sessions: &SessionManager,
+        world: &WorldState,
+        actor: OnlineId,
+        body: &[u8],
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let pkt = AddBrokenGlassPacket::decode(body)?;
+        if !can_access(world, actor, ContainerKey::GroundSquare(pkt.square))
+            || !within_reach(world, actor, ContainerKey::GroundSquare(pkt.square))
+        {
+            return Ok(Vec::new());
+        }
+        let frame = pkt.encode()?;
+        let Some(subscribers) = world.subscribers_for_chunk(pkt.square.chunk_coord()) else {
+            return Ok(Vec::new());
+        };
+        Ok(sessions
+            .in_world()
+            .filter(|s| subscribers.contains(&s.online_id))
+            .map(|s| game(s.peer_id, frame.clone()))
+            .collect())
     }
 
     fn handle_start_pm_chat(

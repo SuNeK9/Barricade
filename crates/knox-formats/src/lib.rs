@@ -55,7 +55,7 @@ pub use spawnpoints::{
 pub use tiles::{
     JUMBO_TREE_SYNTHETIC_ID, JUMBO_TREE_SYNTHETIC_NAME, MAX_PROPS_PER_TILE,
     MAX_TILE_PROP_LINE_BYTES, MAX_TILES_FILE_BYTES, MAX_TILES_PER_TILESET, MAX_TILESETS_PER_FILE,
-    MAX_TOTAL_SPRITES, TILES_MAGIC, TileDefinitions, TileSpriteDef, WALL_EDGE_NORTH, WALL_EDGE_SE,
-    WALL_EDGE_WEST,
+    MAX_TOTAL_SPRITES, SEASONAL_JUMBO_TREE_SPRITES, TILES_MAGIC, TileDefinitions, TileSpriteDef,
+    WALL_EDGE_NORTH, WALL_EDGE_SE, WALL_EDGE_WEST,
 };
 pub use zlib::{adler32, crc32_ieee, decode_zlib_stored, encode_zlib_stored};

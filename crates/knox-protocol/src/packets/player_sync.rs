@@ -1115,6 +1115,8 @@ pub struct PlayerStatsPacket {
     /// `[calories, proteins, lipids, carbohydrates, weight]`.
     pub nutrition: [f32; 5],
     pub time_since_last_smoke: f32,
+    /// `BodyDamage.HealthFromFoodTimer` (triggers vanilla "Well Fed" moodle when `> 0.0`).
+    pub health_from_food_timer: f32,
 }
 
 impl PlayerStatsPacket {
@@ -1134,6 +1136,7 @@ impl PlayerStatsPacket {
             stats,
             nutrition: [1600.0, 0.0, 0.0, 0.0, 80.0],
             time_since_last_smoke: 0.0,
+            health_from_food_timer: 0.0,
         }
     }
 
@@ -1159,7 +1162,9 @@ impl PlayerStatsPacket {
         let _cold_str = r.read_f32_be()?;
         let _sneeze = r.read_i32_be()?;
         let _reduce_fake = r.read_bool()?;
-        for _ in 0..6 {
+        let health_from_food_timer = r.read_f32_be()?;
+        require(health_from_food_timer.is_finite(), "healthFromFoodTimer")?;
+        for _ in 0..5 {
             require(r.read_f32_be()?.is_finite(), "body main float")?;
         }
         r.ensure_eof()?;
@@ -1168,12 +1173,17 @@ impl PlayerStatsPacket {
             stats,
             nutrition,
             time_since_last_smoke,
+            health_from_food_timer,
         })
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
         require(self.online_id.0 >= 0, "player stats online ID")?;
         require(self.time_since_last_smoke.is_finite(), "timeSinceLastSmoke")?;
+        require(
+            self.health_from_food_timer.is_finite(),
+            "healthFromFoodTimer",
+        )?;
         let mut w = PacketWriter::with_capacity(Self::PAYLOAD_LEN);
         w.write_i16_be(self.online_id.0);
         for &v in &self.stats {
@@ -1191,7 +1201,7 @@ impl PlayerStatsPacket {
         w.write_f32_be(0.0); // coldStrength
         w.write_i32_be(0); // timeToSneezeOrCough
         w.write_bool(false); // reduceFakeInfection
-        w.write_f32_be(0.0); // healthFromFoodTimer
+        w.write_f32_be(self.health_from_food_timer); // healthFromFoodTimer
         w.write_f32_be(0.0); // painReduction
         w.write_f32_be(0.0); // coldReduction
         w.write_f32_be(-1.0); // infectionTime
@@ -1390,9 +1400,10 @@ mod tests {
         );
 
         let mut ps = PlayerStatsPacket::healthy_default(OnlineId(2));
-        ps.stats[7] = 0.25; // hunger
+        ps.stats[7] = 0.08; // hunger
         ps.stats[19] = 0.10; // thirst
         ps.nutrition[0] = 1850.0; // calories
+        ps.health_from_food_timer = 1200.0;
         let pf = ps.encode().unwrap();
         assert_eq!(pf.id, packet_id::PLAYER_STATS);
         assert_eq!(pf.payload.len(), PlayerStatsPacket::PAYLOAD_LEN);
@@ -1400,5 +1411,8 @@ mod tests {
             check_truncations(&pf.payload, PlayerStatsPacket::decode),
             ps
         );
+        let mut bad_timer = ps;
+        bad_timer.health_from_food_timer = f32::NAN;
+        assert!(bad_timer.encode().is_err());
     }
 }

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `knox-core` | `BuildVersion::PZ_42_23` (`42.23.0`), `PeerId`, `OnlineId`, `ServerTick`, `SquareCoord`, `ChunkCoord`, `CellCoord`, `WorldPos`, delivery modes | Pure Rust types; zero I/O, async, or network dependencies |
 | `knox-raknet` | RakNet 4 UDP server, handshake, 33-byte `UnconnectedPong`, reliability/ACK/NACK, split reassembly, per-peer rate and size caps | `tokio`, `bytes`, `knox-core` |
-| `knox-protocol` | Bounded wire reader/writer, `PacketRegistry` (`64 / 306` Build `42.23.0` `0x86` opcodes + `2` RakVoice frames), 16-class `InventoryItem` wire codec | Pure codecs; zero `knox-formats` or I/O dependencies |
+| `knox-protocol` | Bounded wire reader/writer, `PacketRegistry` (`66 / 306` Build `42.23.0` `0x86` opcodes + `2` RakVoice frames), 16-class `InventoryItem` wire codec | Pure codecs; zero `knox-formats` or I/O dependencies |
 | `knox-formats` | `.lotheader` / `.lotpack` / `.tiles` parsers, `WorldVersion 253` `IsoChunk` synthesizer and verifier, `ItemCatalog` (`5,093` items), `LootTables` (`1,420` procedural / `1,715` rooms), spawnpoints | File parsing and synthesis; zero networking |
 | `knox-proxy` | Development-only local MITM relay, `.knoxcap` recorder, offline inspector, capture diffing, and Milestone 1 auditor | Never required to run the server |
 | `knox-server` | Fixed-tick authoritative engine (`20 Hz` default), `SessionManager`, `ProtocolHandler`, timed transfer/action queues, `WorldState`, atomic `world.knoxdb` v4 storage | Orchestrates `knox-raknet`, `knox-protocol`, and `knox-formats` |
@@ -33,7 +33,7 @@ Stock PZ 42.23.0 Client (UDP)
          │
          ▼
 ┌───────────────────┐  PacketRegistry::validate_incoming (direction, auth stage, max bytes)
-│  knox-protocol    │  Bounded decode/encode (64 gameplay opcodes + 0x2C/0x2D RakVoice)
+│  knox-protocol    │  Bounded decode/encode (66 gameplay opcodes + 0x2C/0x2D RakVoice)
 └────────┬──────────┘
          │
          ▼
@@ -72,6 +72,6 @@ knox-formats  world.knoxdb v4
 
 ## Verification baseline
 
-- `226` default unit and headless UDP E2E tests pass via `cargo test --workspace --locked` without game files.
+- `231` default unit and headless UDP E2E tests pass via `cargo test --workspace --locked` without game files.
 - `4` `#[ignore]` local Build `42.23.0` tests verify all `5,092` non-`Animal` items, `5,093` `WorldDictionary` IDs, `169 / 169` Muldraugh chunks, and `1,122` real `server-ref` chunks against a local Steam installation.
 - See [PROTOCOL.md](PROTOCOL.md) for wire layouts and [STATUS.md](STATUS.md) for live playtest logs.

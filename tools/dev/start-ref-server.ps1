@@ -7,12 +7,31 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$SandboxDir = 'G:\Projects\Knoxframe-pz-clean',
+    [string]$SandboxDir = '',
     [ValidateRange(1, 64)][int]$RamGb = 4
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
+        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    } else {
+        $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+        $repoParent = Split-Path -Parent $repoRootForSandbox
+        $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+            Join-Path $repoParent 'Knoxframe-pz-clean'
+        } else {
+            ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($legacySibling) -and (Test-Path -LiteralPath (Join-Path $legacySibling 'env.json'))) {
+            $SandboxDir = $legacySibling
+        } else {
+            $SandboxDir = Join-Path $env:LOCALAPPDATA 'barricade-pz-clean'
+        }
+    }
+}
 
 $resolvedSandbox = [System.IO.Path]::GetFullPath($SandboxDir).TrimEnd('\')
 $envJsonPath = Join-Path $resolvedSandbox 'env.json'

@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Knoxframe UDP server for Project Zomboid Build 42.23"
+    about = "Barricade (knox-server) UDP server for Project Zomboid Build 42.23"
 )]
 struct Cli {
     /// Load settings from a TOML file.
@@ -33,10 +34,46 @@ struct Cli {
     log_level: String,
 }
 
+fn supports_ansi_for(
+    is_terminal: bool,
+    no_color: bool,
+    wt_session: bool,
+    vt_term_env: bool,
+    windows: bool,
+) -> bool {
+    if no_color || !is_terminal {
+        return false;
+    }
+    if windows {
+        wt_session || vt_term_env
+    } else {
+        true
+    }
+}
+
+fn supports_ansi() -> bool {
+    let is_terminal = std::io::stdout().is_terminal();
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let wt_session = std::env::var_os("WT_SESSION").is_some();
+    let vt_term_env = std::env::var_os("ANSICON").is_some()
+        || std::env::var_os("ConEmuANSI").is_some_and(|v| v == "ON")
+        || std::env::var_os("TERM").is_some_and(|v| v != "dumb")
+        || std::env::var_os("TERM_PROGRAM").is_some()
+        || std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| v != "0");
+    supports_ansi_for(
+        is_terminal,
+        no_color,
+        wt_session,
+        vt_term_env,
+        cfg!(windows),
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
+        .with_ansi(supports_ansi())
         .with_env_filter(EnvFilter::try_new(cli.log_level)?)
         .try_init()?;
 
@@ -66,4 +103,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     info!(?summary, "knox-server stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_ansi_for;
+
+    #[test]
+    fn windows_powershell_51_disables_ansi_unless_vt_terminal_detected() {
+        assert!(!supports_ansi_for(true, false, false, false, true));
+        assert!(supports_ansi_for(true, false, true, false, true));
+        assert!(supports_ansi_for(true, false, false, true, true));
+        assert!(!supports_ansi_for(true, true, true, true, true));
+        assert!(!supports_ansi_for(false, false, true, true, true));
+        assert!(supports_ansi_for(true, false, false, false, false));
+        assert!(!supports_ansi_for(true, true, false, false, false));
+    }
 }

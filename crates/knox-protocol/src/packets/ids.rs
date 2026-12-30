@@ -25,6 +25,7 @@ pub mod packet_id {
     pub const REQUEST_DATA: PacketId = PacketId(43);
     pub const ZOMBIE_REQUEST: PacketId = PacketId(51);
     pub const STATE: PacketId = PacketId(87);
+    pub const SMASH_WINDOW: PacketId = PacketId(89);
     pub const TIME_SYNC: PacketId = PacketId(100);
     pub const PLAYER_TIMEOUT: PacketId = PacketId(105);
     pub const SYNC_CLOCK: PacketId = PacketId(106);
@@ -42,6 +43,7 @@ pub mod packet_id {
     pub const REMOVE_ITEM_FROM_SQUARE: PacketId = PacketId(132);
     pub const REQUEST_ITEMS_FOR_CONTAINER: PacketId = PacketId(134);
     pub const ITEM_STATS: PacketId = PacketId(136);
+    pub const ADD_BROKEN_GLASS: PacketId = PacketId(137);
     pub const GLOBAL_OBJECTS: PacketId = PacketId(144);
     pub const PLAYER_STATS: PacketId = PacketId(168);
     pub const PLAY_SOUND: PacketId = PacketId(177);

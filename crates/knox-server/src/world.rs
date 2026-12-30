@@ -1110,6 +1110,135 @@ impl WorldState {
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
     }
 
+    /// Applies a client `0x00C5 SyncIsoObject` stove settings update (clamping `max_temperature`
+    /// to `0.0..=500.0` and `seconds_timer >= 0`).
+    pub fn sync_stove(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+        activated: bool,
+        seconds_timer: i32,
+        max_temperature: f32,
+    ) -> Result<(StoveState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let stove = self
+            .stoves
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        stove.activated = activated;
+        stove.seconds_timer = seconds_timer.max(0);
+        stove.max_temperature = if max_temperature.is_finite() {
+            max_temperature.clamp(0.0, 500.0)
+        } else {
+            0.0
+        };
+        stove.revision = stove
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *stove;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    /// Applies a client `0x00C5 SyncIsoObject` light switch state update.
+    pub fn sync_light_switch(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+        activated: bool,
+    ) -> Result<(LightSwitchState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let ls = self
+            .light_switches
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        ls.activated = activated;
+        ls.revision = ls
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *ls;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    /// Applies a client `0x00C5 SyncIsoObject` window state update while enforcing server-owned
+    /// invariants (`perma_locked` cannot be cleared; destroyed windows stay destroyed and closed).
+    pub fn sync_window(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+        open: bool,
+        locked: bool,
+        destroyed: bool,
+        glass_removed: bool,
+    ) -> Result<(WindowState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let win = self
+            .windows
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        if destroyed {
+            win.destroyed = true;
+            win.is_open = false;
+            win.is_locked = false;
+            win.health = 0;
+        }
+        if win.destroyed {
+            if glass_removed {
+                win.glass_removed = true;
+            }
+        } else if !win.perma_locked {
+            win.is_open = open;
+            win.is_locked = if open { false } else { locked };
+        }
+        win.revision = win
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *win;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    /// Smashes an intact window (`remove_glass = false`) or clears broken glass from an already
+    /// smashed window (`remove_glass = true`).
+    pub fn smash_window(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+        remove_glass: bool,
+    ) -> Result<(WindowState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let win = self
+            .windows
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        if remove_glass {
+            if !win.destroyed || win.glass_removed {
+                return Err(WorldError::InvalidSquare(key.square));
+            }
+            win.glass_removed = true;
+        } else {
+            if win.destroyed {
+                return Err(WorldError::InvalidSquare(key.square));
+            }
+            win.destroyed = true;
+            win.is_open = false;
+            win.is_locked = false;
+            win.glass_removed = false;
+            win.health = 0;
+        }
+        win.revision = win
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *win;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
     /// Toggles a single door, a 4-part `DoubleDoor` (syncing hinge 1 or 4, `has_parts = false`),
     /// or an N-part `GarageDoor` (syncing initiating part + ordered `NetObject` list).
     pub fn toggle_door_group(

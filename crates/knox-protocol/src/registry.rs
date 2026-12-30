@@ -234,6 +234,8 @@ impl PacketRegistry {
             ),
             (NET_TIMED_ACTION, "NetTimedAction", Bidirectional, 4096, 4),
             (SYNC_ISO_OBJECT, "SyncIsoObject", Bidirectional, 1024, 2),
+            (SMASH_WINDOW, "SmashWindow", Bidirectional, 13, 2),
+            (ADD_BROKEN_GLASS, "AddBrokenGlass", Bidirectional, 9, 2),
             (ITEM_TRANSACTION, "ItemTransaction", Bidirectional, 4096, 4),
             (
                 ADD_INVENTORY_ITEM_TO_CONTAINER,

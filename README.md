@@ -15,13 +15,13 @@
   <a href="#known-issues-and-missing-features">Known Issues</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="https://github.com/xhthc/Knoxframe/issues/new?template=bug_report.yml">Issues</a>
+  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Issues</a>
 </p>
 
 </div>
 
 > [!IMPORTANT]
-> **Early Pre-Alpha (`42.23.0 bda9fe80f6`, `WorldVersion 253`).** Barricade is under active development and is not ready for public production servers. Only a core slice of the Build 42.23.0 protocol is implemented (`64 / 306` opcodes registered).
+> **Early Pre-Alpha (`42.23.0 bda9fe80f6`, `WorldVersion 253`).** Barricade is under active development and is not ready for public production servers. Only a core slice of the Build 42.23.0 protocol is implemented (`66 / 306` opcodes registered).
 
 > [!WARNING]
 > **Local test network only (`127.0.0.1`, `-nosteam`).** Barricade does not implement Steam authentication, password verification, or admin roles and permissions yet. Do not expose this server to the public internet. Steam authentication is a hard blocker before any public release or The Indie Stone forum announcement.
@@ -61,20 +61,17 @@ Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with
 - **Live multiplayer chat `[LIVE-VERIFIED]`:** `General` and `Say` chat messages (`0x0110` / `0x0111`) relay between players with overhead floating text, range checks, and server-bound author names. `Shout` (`< 60` tiles) and `Whisper` PM lifecycle (`0x010E` / `0x010F` / `0x0112` / `0x0116`) are `[E2E-VERIFIED]`.
 - **Universal item codec and `WorldDictionary` parity `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** `5,092 / 5,092` non-`Animal` Build `42.23.0` items encode and roundtrip through `0x007D` with zero `ItemVisual` NPE traps and `5,093 / 5,093` `WorldDictionary` short-ID parity (`Base.Axe = 4360`, `Base.Bandage = 2689`). `Base.Animal` is excluded from loot minting and cleanly rejected without its 259-byte blob.
 - **Session lifecycle and heartbeat `[E2E-VERIFIED]`:** Graceful disconnect broadcasts `0x0069 PlayerTimeout` and `0x010F PlayerLeaveChat`, FIFO `OnlineId` recycling with a monotonic `session_generation` fence prevents stale-ID races, graceful shutdown broadcasts `0x006C ServerQuit`, and a 2-second idle `0x000D` heartbeat prevents ghost timeouts.
-- **Multi-part doors, windows, light switches, climbs, and 3D ground items `[E2E-VERIFIED]`:** 4-part double doors, N-part garage doors (`65 B` / `77 B` `hasParts` payloads), `IsoWindow` open/close, `IsoLightSwitch`, climb/vault state relays (`0x0010`..`0x0013`, `0x0057`), and 3D ground WorldItems (`0x0081` / `0x0084` with `ContainerId 0x09`) pass headless UDP E2E tests and `verify_iso_chunk_42_23` (`169 / 169` Muldraugh chunks and `1,122` real `server-ref` chunks at 100% sprite match).
+- **Multi-part doors, windows, light switches, stove settings, climbs, food stats, and 3D ground items `[E2E-VERIFIED]`:** 4-part double doors, N-part garage doors (`65 B` / `77 B` `hasParts` payloads), `IsoWindow` open/close and smashing/glass removal (`0x0059` / `0x0089`), inbound `C->S 0x00C5` sync for `IsoStove` settings (clamped `0..=500` temperature, `secondsTimer >= 0`), `IsoLightSwitch`, and `IsoWindow`, `ISEatFoodAction` hunger reduction with `healthFromFoodTimer` ("Well Fed") in `160 B` `0x00A8 PlayerStats`, climb/vault state relays (`0x0010`..`0x0013`, `0x0057`), and 3D ground WorldItems (`0x0081` / `0x0084` with `ContainerId 0x09`) pass headless UDP E2E tests.
+- **Seasonal vanilla trees and clean Windows logs `[UNIT-VERIFIED]`:** `knox-formats` replaces `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders with deterministic Build `42.23.0` seasonal `IsoTree` sprites verified against `1,122` `server-ref` chunks (`0` placeholders remain across `169 / 169` Muldraugh chunks), and `knox-server` disables ANSI color escapes automatically on legacy Windows PowerShell 5.1 consoles (`WT_SESSION` / `NO_COLOR` / TTY detection).
 
 ## Known issues and missing features
 
-### Confirmed live playtest issues (TZ-14B audit)
+### Open items from the TZ-14B playtest
 
-1. **Invisible trees (flat green floor blobs):** `knox-formats` emits Muldraugh's `.lotheader` placeholder sprite `jumbo_tree_01_0` (`0x001C1800`) verbatim as `IsoTree` and sets `erosion.init = 1` with `eHaveSpawned = 0`. Real vanilla chunks never send `jumbo_tree_01_0`; Erosion replaces it with seasonal tree species sprites first.
-2. **Dark square / chunk-boundary shadow seam near the cone-lined road:** Seen visually in the live playtest with zero client log errors or warnings. `chunk.rs` currently writes zero extra blend/room header entries and uninitialized square erosion alongside a static default `ClimateManagerPacket`. Byte-level diffing of that exact square against `server-ref` is still needed to isolate the exact visual cause.
-3. **Stove Settings dial does not toggle the stove:** Clicking Turn On/Off in the inventory panel works via `0x007A` (`ISToggleStoveAction`), but using the Stove Settings dialog sends `C->S 0x00C5` (`SyncIsoObject`), which has no match arm in `protocol_handler.rs::handle_frame` yet and is dropped.
-4. **Windows cannot be smashed:** `0x0059` (`SmashWindow`) and `0x0089` (`AddBrokenGlass`) are not registered in `knox-protocol` yet, so discovery mode ignores them.
-5. **Eating food does not fill hunger or show the "Well Fed" moodle:** `session.rs` starts `hunger` at `0.2` with no passive hunger decay tick, `protocol_handler.rs` clamps hunger to `0.0..=1.0`, and `PlayerStatsPacket::encode` (`0x00A8`) hardcodes `healthFromFoodTimer = 0.0`.
-6. **Crafting recipes (such as making meat patties) are rejected:** `NetTimedAction` only parses 8 core actions; craft recipes and Build 42 `0x012D` (`GameEntity`) are not implemented yet.
-7. **Raw ANSI escape codes (`←[2m`) in Windows PowerShell 5.1:** `knox-server` initializes `tracing_subscriber::fmt()` with ANSI colors enabled without enabling Windows console VT processing.
-8. **Partial persistence scope:** `world.knoxdb` v4 persists doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`, but toggled stove/light/window states and partially eaten food fractions currently live in memory only.
+1. **Dark square / chunk-boundary shadow seam near the cone-lined road:** Seen visually in the live playtest with zero client log errors or warnings. `chunk.rs` currently writes zero extra blend/room header entries and uninitialized square erosion alongside a static default `ClimateManagerPacket`. Byte-level diffing of that exact square against `server-ref` is still needed to isolate the exact visual cause.
+2. **Crafting recipes (such as making meat patties) are rejected:** `NetTimedAction` only parses 8 core actions; craft recipes and Build 42 `0x012D` (`GameEntity`) are not implemented yet.
+3. **Partial persistence scope:** `world.knoxdb` v4 persists doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`, but toggled stove/light/window states and partially eaten food fractions currently live in memory only.
+4. **Live re-verification pending for TZ-SHIP-01 fixes:** Seasonal tree replacement, inbound `C->S 0x00C5` stove settings dialog, window smashing (`0x0059` / `0x0089`), food `healthFromFoodTimer` ("Well Fed"), and clean PowerShell 5.1 logging are `[UNIT-VERIFIED]` / `[E2E-VERIFIED]` and awaiting a fresh GUI playtest for `[LIVE-VERIFIED]` sign-off.
 
 ### Major systems not implemented yet
 
@@ -86,27 +83,27 @@ Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with
 
 ## Screenshots
 
-Screenshots are being staged in [assets/screenshots/](assets/screenshots/README.md).
+Captured live with unmodified Project Zomboid Build `42.23.0 bda9fe80f6` clients connected directly to `knox-server` in native Muldraugh.
 
-<!--
-Drop the 4 cropped, privacy-safe PNGs into assets/screenshots/ and uncomment this block:
+| Two-client Muldraugh session with open shared door and live `Say` chat overhead |
+| :---: |
+| ![Two 42.23.0 clients outside the Muldraugh spawn house with open door and live Say chat](assets/screenshots/01-muldraugh-multiplayer.png) |
 
-| Native Muldraugh 2-player session | Timed anti-dupe transfer |
-| :---: | :---: |
-| ![Two players in Muldraugh](assets/screenshots/01-muldraugh-multiplayer.png) | ![Timed inventory transfer](assets/screenshots/02-inventory-timed-transfer.png) |
+| Two-client Fire Axe equip sync and live worn inventories |
+| :---: |
+| ![Two 42.23.0 clients outside the Muldraugh spawn house showing synced Fire Axe equip and inventories](assets/screenshots/03-equip-and-inventories.png) |
 
-| Stove toggle, weapon equip, and chat | Release server footprint |
-| :---: | :---: |
-| ![Stove, axe, and chat](assets/screenshots/03-stove-equip-chat.png) | ![Server startup and memory](assets/screenshots/04-server-footprint.png) |
--->
+| Timed anti-dupe container transfer inside the Muldraugh spawn kitchen |
+| :---: |
+| ![Timed container loot transfer inside the Muldraugh spawn kitchen with green progress bar](assets/screenshots/02-inventory-timed-transfer.png) |
 
 ## Quick start
 
 Requires Rust `1.101` or newer and a local Steam installation of Project Zomboid **Build 42.23.0** (`bda9fe80f6`). Unit and UDP E2E tests run without game files.
 
 ```sh
-git clone https://github.com/xhthc/Knoxframe.git
-cd Knoxframe
+git clone https://github.com/xhthc/Barricade.git
+cd Barricade
 cargo test --workspace --locked
 cargo build --release --locked -p knox-server
 ```
@@ -137,7 +134,7 @@ Full subsystem matrix: [docs/ROADMAP.md](docs/ROADMAP.md).
 | --- | --- | --- |
 | **M0** | Six-crate workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
 | **M1** | Native Muldraugh v253 chunks, 2-client movement, shared doors, anti-dupe transfers, `world.knoxdb` | `[LIVE-VERIFIED]` |
-| **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[IN-PROGRESS]` (stove dial, windows, hunger, trees, `0x0004`) |
+| **M2** | Universal 5,092-item codec, vanilla loot tables, appliances, timed actions, chat, ground items, lifecycle | `[LIVE-VERIFIED]` (core) / `[E2E-VERIFIED]` (stove dial, window smash, hunger, trees) / `[PLANNED]` (`0x0004`) |
 | **M3** | Steam auth, passwords, admin/roles, zombie simulation, combat, wounds, player death | `[PLANNED]` |
 | **M4** | Vehicles, building/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
 | **M5** | Workshop Lua mod loading, `mlua` server plugin API, 32-player and 100-player load verification | `[PLANNED]` |
@@ -155,7 +152,7 @@ The public project name is **Barricade**; the local Cargo workspace and crate na
 | [knox-proxy](crates/knox-proxy) | Local MITM capture, offline inspector, diffing, and Milestone 1 auditor (dev only) |
 | [knox-server](crates/knox-server) | Fixed-tick authoritative game loop, session lifecycle, timed action queues, `world.knoxdb` v4 |
 
-**Protocol coverage:** `64 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/knox-protocol/src/registry.rs](crates/knox-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
+**Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/knox-protocol/src/registry.rs](crates/knox-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
 More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributor rules](AGENTS.md).
 

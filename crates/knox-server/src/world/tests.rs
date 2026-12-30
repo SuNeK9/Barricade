@@ -366,3 +366,65 @@ fn rejected_transactions_preserve_ids_revision_and_indexes() {
     assert_eq!(world.get_item(item).unwrap().location, A);
     world.assert_invariants();
 }
+
+#[test]
+fn stove_light_and_window_sync_clamp_inputs_and_smash_window_tracks_glass() {
+    let mut world = two_players();
+    let stove_key = ObjectKey {
+        square: DOOR.square,
+        object_index: 2,
+    };
+    let light_key = ObjectKey {
+        square: DOOR.square,
+        object_index: 3,
+    };
+    let win_key = ObjectKey {
+        square: DOOR.square,
+        object_index: 4,
+    };
+    assert!(world.register_stove(stove_key));
+    assert!(world.register_light_switch(light_key, true, 10));
+    assert!(world.register_window(win_key, true, false));
+
+    let (stove, notify) = world
+        .sync_stove(stove_key, ALICE, true, -45, 999.0)
+        .unwrap();
+    assert!(stove.activated);
+    assert_eq!(stove.seconds_timer, 0);
+    assert!((stove.max_temperature - 500.0).abs() < f32::EPSILON);
+    assert_eq!(notify, [BOB, ALICE]);
+
+    let (stove_low, _) = world
+        .sync_stove(stove_key, ALICE, false, 120, -10.0)
+        .unwrap();
+    assert!(!stove_low.activated);
+    assert_eq!(stove_low.seconds_timer, 120);
+    assert!((stove_low.max_temperature - 0.0).abs() < f32::EPSILON);
+
+    let (ls, _) = world.sync_light_switch(light_key, ALICE, true).unwrap();
+    assert!(ls.activated);
+
+    // Removing broken glass before smashing is rejected.
+    assert!(world.smash_window(win_key, ALICE, true).is_err());
+
+    let (smashed, _) = world.smash_window(win_key, ALICE, false).unwrap();
+    assert!(smashed.destroyed);
+    assert!(!smashed.glass_removed);
+    assert!(!smashed.is_open);
+    assert_eq!(smashed.health, 0);
+
+    // Double smash is rejected.
+    assert!(world.smash_window(win_key, ALICE, false).is_err());
+
+    let (cleared, _) = world.smash_window(win_key, ALICE, true).unwrap();
+    assert!(cleared.destroyed);
+    assert!(cleared.glass_removed);
+
+    // Syncing a destroyed window cannot un-destroy or open it.
+    let (resynced, _) = world
+        .sync_window(win_key, ALICE, true, false, false, false)
+        .unwrap();
+    assert!(resynced.destroyed);
+    assert!(resynced.glass_removed);
+    assert!(!resynced.is_open);
+}

@@ -379,10 +379,12 @@ mod tests {
         use knox_formats::{
             decode_zlib_stored, parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
         };
-        let game = std::env::var_os("PZ_GAME_DIR").map_or_else(
-            || std::path::PathBuf::from(r"G:\SteamLibrary\steamapps\common\ProjectZomboid"),
-            std::path::PathBuf::from,
-        );
+        let game = std::env::var_os("PZ_GAME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                panic!("PZ_GAME_DIR is not set; run with PZ_GAME_DIR=\"<path-to-ProjectZomboid>\"")
+            });
         let native = NativeMapChunkProvider::from_game_dir(&game, "Muldraugh, KY").unwrap();
         let pos = native.spawn(&game).unwrap();
         assert_eq!((pos.x, pos.y, pos.z), (10695.5, 9383.5, 0));

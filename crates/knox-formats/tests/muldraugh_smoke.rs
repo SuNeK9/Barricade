@@ -7,33 +7,41 @@ use std::time::Instant;
 
 use knox_core::{ChunkCoord, SquareCoord};
 use knox_formats::{
-    ItemCatalog, LootTables, NativeMapLoader, TileDefinitions, VANILLA_MAP_REGIONS,
-    WORLD_VERSION_42_23, encode_zlib_stored, load_vanilla_regions, parse_chunk_bin_header,
-    parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
+    ItemCatalog, JUMBO_TREE_SYNTHETIC_ID, LootTables, NativeMapLoader, TileDefinitions,
+    VANILLA_MAP_REGIONS, WORLD_VERSION_42_23, encode_zlib_stored, load_vanilla_regions,
+    parse_chunk_bin_header, parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
 };
 
 fn game_root() -> PathBuf {
-    std::env::var_os("PZ_GAME_DIR").map_or_else(
-        || PathBuf::from(r"G:\SteamLibrary\steamapps\common\ProjectZomboid"),
-        PathBuf::from,
-    )
+    std::env::var_os("PZ_GAME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("PZ_GAME_DIR is not set; run with PZ_GAME_DIR=\"<path-to-ProjectZomboid>\"")
+        })
 }
 
 fn maps_root() -> PathBuf {
     std::env::var_os("PZ_MAPS_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| game_root().join("media").join("maps"))
 }
 
-fn server_ref_map_root() -> PathBuf {
-    std::env::var_os("PZ_SERVER_REF_MAP_DIR").map_or_else(
-        || {
-            PathBuf::from(
-                r"G:\Projects\Knoxframe-pz-clean\server-ref\Saves\Multiplayer\knox_ref\map",
-            )
-        },
-        PathBuf::from,
-    )
+fn server_ref_map_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PZ_SERVER_REF_MAP_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("KNOX_SANDBOX_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|sandbox| {
+            PathBuf::from(sandbox)
+                .join("server-ref")
+                .join("Saves")
+                .join("Multiplayer")
+                .join("knox_ref")
+                .join("map")
+        })
 }
 
 fn collect_bin_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -295,6 +303,8 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     let mut total_garage_or_double_doors = 0usize;
     let mut total_containers = 0usize;
     let mut total_trees = 0usize;
+    let mut synth_jumbo_placeholders = 0usize;
+    let mut synth_sprites: HashSet<i32> = HashSet::new();
     let mut spawn_house_stove_verified = false;
     let mut total_raw_bytes = 0usize;
     let mut total_wire_bytes = 0usize;
@@ -324,6 +334,13 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         assert_eq!(vstats.container_count, chunk.containers.len());
         assert_eq!(vstats.trailer_len, 28);
         verified_chunks += 1;
+
+        let mut chunk_sprites = HashSet::new();
+        collect_server_ref_sprite_ids(&chunk.raw_iso_chunk, &mut chunk_sprites);
+        if chunk_sprites.contains(&JUMBO_TREE_SYNTHETIC_ID) {
+            synth_jumbo_placeholders += 1;
+        }
+        synth_sprites.extend(chunk_sprites);
 
         total_garage_or_double_doors += chunk
             .doors
@@ -422,6 +439,21 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     assert!(total_light_switches > 0);
     assert!(spawn_house_stove_verified);
     assert!(total_containers > 0);
+    assert!(total_trees > 0);
+    assert_eq!(
+        synth_jumbo_placeholders, 0,
+        "synthesized Muldraugh chunks must contain 0 jumbo_tree_01_0 (0x001C1800) placeholders"
+    );
+    assert!(
+        synth_sprites
+            .iter()
+            .all(|&id| tile_defs.get_by_id(id).is_some()),
+        "every synthesized Muldraugh sprite ID must resolve in vanilla TileDefinitions"
+    );
+    println!(
+        "SYNTH_TREES_VERIFIED: total_trees={total_trees} jumbo_placeholders={synth_jumbo_placeholders} unique_synth_sprites={}",
+        synth_sprites.len()
+    );
     assert_eq!(loader.cached_cells(), 1);
 
     // 2b. Extract room metadata across all 169 Muldraugh spawn chunks for future procedural loot.
@@ -507,44 +539,57 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     );
 
     // 3. Cross-verify real server-ref WorldVersion 253 chunks and sprite_id match rate.
-    let ref_dir = server_ref_map_root();
-    if ref_dir.is_dir() {
-        let mut ref_files = Vec::new();
-        collect_bin_files(&ref_dir, &mut ref_files);
-        ref_files.sort();
-        let mut ref_verified = 0usize;
-        let mut ref_doors = 0usize;
-        let mut ref_windows = 0usize;
-        let mut ref_containers = 0usize;
-        let mut ref_trees = 0usize;
-        let mut ref_sprites: HashSet<i32> = HashSet::new();
+    match server_ref_map_root() {
+        Some(ref_dir) if ref_dir.is_dir() => {
+            let mut ref_files = Vec::new();
+            collect_bin_files(&ref_dir, &mut ref_files);
+            ref_files.sort();
+            let mut ref_verified = 0usize;
+            let mut ref_doors = 0usize;
+            let mut ref_windows = 0usize;
+            let mut ref_containers = 0usize;
+            let mut ref_trees = 0usize;
+            let mut ref_sprites: HashSet<i32> = HashSet::new();
 
-        for path in &ref_files {
-            let raw = std::fs::read(path).unwrap();
-            if let Ok(stats) = verify_iso_chunk_42_23(&raw) {
-                ref_verified += 1;
-                ref_doors += stats.door_count;
-                ref_windows += stats.window_count;
-                ref_containers += stats.container_count;
-                ref_trees += stats.tree_count;
-                collect_server_ref_sprite_ids(&raw, &mut ref_sprites);
+            for path in &ref_files {
+                let raw = std::fs::read(path).unwrap();
+                if let Ok(stats) = verify_iso_chunk_42_23(&raw) {
+                    ref_verified += 1;
+                    ref_doors += stats.door_count;
+                    ref_windows += stats.window_count;
+                    ref_containers += stats.container_count;
+                    ref_trees += stats.tree_count;
+                    collect_server_ref_sprite_ids(&raw, &mut ref_sprites);
+                }
             }
+            let matched_ref_sprites = ref_sprites
+                .iter()
+                .filter(|&&id| tile_defs.get_by_id(id).is_some())
+                .count();
+            let match_pct =
+                (matched_ref_sprites as f64) * 100.0 / (ref_sprites.len().max(1) as f64);
+            println!(
+                "SERVER_REF_VERIFY: verified={ref_verified}/{} doors={ref_doors} windows={ref_windows} containers={ref_containers} trees={ref_trees} unique_sprite_ids={matched_ref_sprites}/{} ({match_pct:.2}%)",
+                ref_files.len(),
+                ref_sprites.len(),
+            );
+            assert!(
+                ref_verified > 1000,
+                "expected >1000 real server-ref chunks to verify cleanly"
+            );
+            assert_eq!(matched_ref_sprites, ref_sprites.len());
         }
-        let matched_ref_sprites = ref_sprites
-            .iter()
-            .filter(|&&id| tile_defs.get_by_id(id).is_some())
-            .count();
-        let match_pct = (matched_ref_sprites as f64) * 100.0 / (ref_sprites.len().max(1) as f64);
-        println!(
-            "SERVER_REF_VERIFY: verified={ref_verified}/{} doors={ref_doors} windows={ref_windows} containers={ref_containers} trees={ref_trees} unique_sprite_ids={matched_ref_sprites}/{} ({match_pct:.2}%)",
-            ref_files.len(),
-            ref_sprites.len(),
-        );
-        assert!(
-            ref_verified > 1000,
-            "expected >1000 real server-ref chunks to verify cleanly"
-        );
-        assert_eq!(matched_ref_sprites, ref_sprites.len());
+        Some(ref_dir) => {
+            println!(
+                "SERVER_REF_VERIFY: skipped (directory not found: {}; set KNOX_SANDBOX_DIR or PZ_SERVER_REF_MAP_DIR)",
+                ref_dir.display()
+            );
+        }
+        None => {
+            println!(
+                "SERVER_REF_VERIFY: skipped (set KNOX_SANDBOX_DIR=\"<sandbox-dir>\" or PZ_SERVER_REF_MAP_DIR to enable)"
+            );
+        }
     }
 
     // 4. Load all 4 canonical vanilla regions via load_vanilla_regions(&game_dir).

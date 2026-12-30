@@ -18,7 +18,7 @@ use crate::map::{
     MAX_CHUNK_BIN_BYTES, cell_lotheader_path, cell_lotpack_path, parse_chunk_bin_header,
     save_chunk_path,
 };
-use crate::tiles::TileDefinitions;
+use crate::tiles::{JUMBO_TREE_SYNTHETIC_ID, JUMBO_TREE_SYNTHETIC_NAME, TileDefinitions};
 use crate::zlib::{crc32_ieee, encode_zlib_stored};
 
 /// Project Zomboid Build `42.23.0` world serialization version (`0x000000FD`).
@@ -345,6 +345,9 @@ pub fn synthesize_chunk_42_23_with_tiles(
             continue;
         }
 
+        let world_x = base_x.saturating_add(i32::from(sq.local_x));
+        let world_y = base_y.saturating_add(i32::from(sq.local_y));
+
         let mut objects: Vec<SerializedSquareObject> = Vec::with_capacity(sq.tile_indices.len());
         for &tid in &sq.tile_indices {
             let name = header
@@ -356,8 +359,19 @@ pub fn synthesize_chunk_42_23_with_tiles(
                 })?;
 
             if let Some(defs) = tile_defs
-                && let Some(def) = defs.get_by_name(name)
+                && let Some(raw_def) = defs.get_by_name(name)
             {
+                // Replace raw `.lotheader` jumbo_tree_01_0 placeholders with a deterministic
+                // vanilla seasonal IsoTree sprite (real Build 42.23.0 server-ref chunks never emit
+                // the invisible synthetic 0x001C1800 placeholder).
+                let def = if raw_def.sprite_id == JUMBO_TREE_SYNTHETIC_ID
+                    || raw_def.name == JUMBO_TREE_SYNTHETIC_NAME
+                {
+                    defs.resolve_seasonal_tree(world_x, world_y)
+                        .unwrap_or(raw_def)
+                } else {
+                    raw_def
+                };
                 if def.is_floor_overlay {
                     if let Some(parent) = objects.iter_mut().find(|o| o.is_solid_floor)
                         && parent.attachments.len() < usize::from(u8::MAX)
@@ -2198,6 +2212,115 @@ mod tests {
                 version: 251
             })
         ));
+    }
+
+    #[test]
+    fn replaces_jumbo_tree_placeholder_with_deterministic_seasonal_iso_tree() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "knox_formats_trees_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let td = root.join("media").join("tile_definitions");
+        fs::create_dir_all(&td).unwrap();
+
+        let base =
+            build_synthetic_tiles(&[("blends_natural_01", 1, 1, 125, &[&[("solidfloor", "")]])]);
+        let jumbo = build_synthetic_tiles(&[
+            (
+                "e_riverbirchJUMBO_1",
+                2,
+                1,
+                9,
+                &[&[("tree", "5")], &[("tree", "6")]],
+            ),
+            (
+                "e_redmapleJUMBO_1",
+                2,
+                1,
+                8,
+                &[&[("tree", "5")], &[("tree", "6")]],
+            ),
+        ]);
+        fs::write(td.join("newtiledefinitions.tiles"), base).unwrap();
+        fs::write(td.join("jumbo_trees.tiles"), jumbo).unwrap();
+
+        let defs = TileDefinitions::load_from_game_dir(&root).unwrap();
+        assert_eq!(
+            defs.sprite_id_by_name(JUMBO_TREE_SYNTHETIC_NAME),
+            Some(JUMBO_TREE_SYNTHETIC_ID)
+        );
+
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 0,
+            width: 8,
+            height: 8,
+            tile_names: vec![
+                "blends_natural_01_0".to_owned(),
+                JUMBO_TREE_SYNTHETIC_NAME.to_owned(),
+            ],
+            rooms: Vec::new(),
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+        let tiles = LotChunkTiles {
+            local_cx: 0,
+            local_cy: 0,
+            squares: vec![LotSquareTiles {
+                local_x: 3,
+                local_y: 4,
+                z: 0,
+                room_id: None,
+                tile_indices: vec![0, 1],
+            }],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+        let coord = ChunkCoord { x: 1336, y: 1172 };
+        let chunk_a =
+            synthesize_chunk_42_23_with_tiles(coord, &header, &tiles, Some(&defs)).unwrap();
+        let chunk_b =
+            synthesize_chunk_42_23_with_tiles(coord, &header, &tiles, Some(&defs)).unwrap();
+        assert_eq!(chunk_a.raw_iso_chunk, chunk_b.raw_iso_chunk);
+
+        let stats = verify_iso_chunk_42_23(&chunk_a.raw_iso_chunk).unwrap();
+        assert_eq!(stats.tree_count, 1);
+
+        let placeholder_bytes = JUMBO_TREE_SYNTHETIC_ID.to_be_bytes();
+        let mut tree_marker = [0u8; 7];
+        tree_marker[0] = ISO_OBJ_FLAG_NORMAL;
+        tree_marker[1] = 0x01;
+        tree_marker[2] = ISO_CLASS_TREE;
+        tree_marker[3..7].copy_from_slice(&placeholder_bytes);
+        assert!(
+            !chunk_a
+                .raw_iso_chunk
+                .windows(tree_marker.len())
+                .any(|w| w == tree_marker),
+            "synthesized IsoTree must never emit jumbo_tree_01_0 placeholder sprite"
+        );
+
+        let expected_def = defs
+            .resolve_seasonal_tree(1336 * 8 + 3, 1172 * 8 + 4)
+            .unwrap();
+        tree_marker[3..7].copy_from_slice(&expected_def.sprite_id.to_be_bytes());
+        assert!(
+            chunk_a
+                .raw_iso_chunk
+                .windows(tree_marker.len())
+                .any(|w| w == tree_marker),
+            "synthesized IsoTree must emit resolved seasonal sprite {}",
+            expected_def.name
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

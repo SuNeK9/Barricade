@@ -25,13 +25,13 @@ Other common modes:
 
 - **Connect in-game:** `JOIN -> IP: 127.0.0.1 | Port: 16261 | Username: dev1` (and `dev2` in Slot 2).
 - **Test restart persistence:** Press `Ctrl+C` in the `knox-server` window (flushes `world.knoxdb`), then re-run `.\tools\dev\play-knox.ps1 -Players 2` **without** `-ResetWorld` and reconnect.
-- If `G:\Projects\Knoxframe-pz-clean\env.json` does not exist yet, `play-knox.ps1` automatically runs `setup-clean-pz.ps1` first.
+- If `<SandboxDir>\env.json` does not exist yet, `play-knox.ps1` automatically runs `setup-clean-pz.ps1` first.
 
 ## Isolation & Safety Guarantee
 
-- **`%USERPROFILE%\Zomboid` is NEVER touched.** All clean profiles, configs, saves, logs, and `.knoxcap` captures live outside git in `G:\Projects\Knoxframe-pz-clean\` (configurable via `-SandboxDir`).
+- **`%USERPROFILE%\Zomboid` is NEVER touched.** All clean profiles, configs, saves, logs, and `.knoxcap` captures live outside git in `<SandboxDir>` (resolved from `-SandboxDir`, then `$env:KNOX_SANDBOX_DIR`, otherwise defaulting to `%LOCALAPPDATA%\barricade-pz-clean`).
 - **Steam Workshop and your Steam `ProjectZomboid` install are NEVER modified.**
-- If your Steam client `ProjectZomboid64.json` has injected mod VM arguments (such as `-agentlib:zbNative` or `-javaagent:`), `setup-clean-pz.ps1` generates a sanitized copy at `G:\Projects\Knoxframe-pz-clean\ProjectZomboid64.clean.json` and `start-client.ps1` passes it via `-pzexeconfig` while leaving your Steam install intact.
+- If your Steam client `ProjectZomboid64.json` has injected mod VM arguments (such as `-agentlib:zbNative` or `-javaagent:`), `setup-clean-pz.ps1` generates a sanitized copy at `<SandboxDir>\ProjectZomboid64.clean.json` and `start-client.ps1` passes it via `-pzexeconfig` while leaving your Steam install intact.
 
 ---
 
@@ -87,14 +87,14 @@ Open separate PowerShell terminals from the repository root:
 
 ## Scenario B: 1-Click Rust `knox-server` + 2 Clean Clients
 
-1. **Terminal 1 - Start `knox-server`** (binds `127.0.0.1:16261` and automatically reads `GameDir`/`clientDir` from `G:\Projects\Knoxframe-pz-clean\env.json` to pass `--game-dir`):
+1. **Terminal 1 - Start `knox-server`** (binds `127.0.0.1:16261` and automatically reads `GameDir`/`clientDir` from `<SandboxDir>\env.json` to pass `--game-dir`):
    ```powershell
    .\tools\dev\start-knox.ps1
    ```
    Optional overrides:
    ```powershell
    .\tools\dev\start-knox.ps1 -NoGameDir
-   .\tools\dev\start-knox.ps1 -SandboxDir D:\Knoxframe-pz-clean -Bind 127.0.0.1:16261
+   .\tools\dev\start-knox.ps1 -SandboxDir "<sandbox-dir>" -Bind 127.0.0.1:16261
    ```
 
 2. **Terminal 2 & Terminal 3 - Launch 2 Clean Vanilla Clients**:
@@ -126,8 +126,8 @@ Open separate PowerShell terminals from the repository root:
 3. **Compare Reference vs Candidate Captures (`knox-proxy diff`)**:
    ```powershell
    .\tools\dev\diff-captures.ps1 `
-       G:\Projects\Knoxframe-pz-clean\captures\<ref>_ref_2p_m1.knoxcap `
-       G:\Projects\Knoxframe-pz-clean\captures\<cand>_rust_2p_m1.knoxcap `
+       <SandboxDir>\captures\<ref>_ref_2p_m1.knoxcap `
+       <SandboxDir>\captures\<cand>_rust_2p_m1.knoxcap `
        -Direction both -Limit 50 -Redact
    ```
    The Markdown diff report highlights handshake parity (`protocol_version`, MTU, `0x2c`/`0x2d`), missing/extra `0x86` packet IDs, and the exact first sequence divergence step.

@@ -22,10 +22,12 @@ use knox_server::world::{
 };
 
 fn game_root() -> PathBuf {
-    std::env::var_os("PZ_GAME_DIR").map_or_else(
-        || PathBuf::from(r"G:\SteamLibrary\steamapps\common\ProjectZomboid"),
-        PathBuf::from,
-    )
+    std::env::var_os("PZ_GAME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("PZ_GAME_DIR is not set; run with PZ_GAME_DIR=\"<path-to-ProjectZomboid>\"")
+        })
 }
 
 #[test]

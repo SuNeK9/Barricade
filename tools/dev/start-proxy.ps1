@@ -8,7 +8,7 @@
 [CmdletBinding()]
 param(
     [string]$Name = 'b4223_capture',
-    [string]$SandboxDir = 'G:\Projects\Knoxframe-pz-clean',
+    [string]$SandboxDir = '',
     [string]$Listen = '127.0.0.1:16265',
     [string]$Upstream = '127.0.0.1:16261',
     [string]$AuxListen = '127.0.0.1:16266',
@@ -17,6 +17,25 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:KNOX_SANDBOX_DIR)) {
+        $SandboxDir = $env:KNOX_SANDBOX_DIR
+    } else {
+        $repoRootForSandbox = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+        $repoParent = Split-Path -Parent $repoRootForSandbox
+        $legacySibling = if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+            Join-Path $repoParent 'Knoxframe-pz-clean'
+        } else {
+            ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($legacySibling) -and (Test-Path -LiteralPath (Join-Path $legacySibling 'env.json'))) {
+            $SandboxDir = $legacySibling
+        } else {
+            $SandboxDir = Join-Path $env:LOCALAPPDATA 'barricade-pz-clean'
+        }
+    }
+}
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'cargo was not found in PATH. Install Rust or open a shell with cargo available.'
