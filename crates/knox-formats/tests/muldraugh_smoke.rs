@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use knox_core::ChunkCoord;
 use knox_formats::{
-    NativeMapLoader, TileDefinitions, VANILLA_MAP_REGIONS, WORLD_VERSION_42_23, encode_zlib_stored,
-    load_vanilla_regions, parse_chunk_bin_header, parse_lotheader_full, parse_lotpack_chunk,
-    verify_iso_chunk_42_23,
+    ItemCatalog, LootTables, NativeMapLoader, TileDefinitions, VANILLA_MAP_REGIONS,
+    WORLD_VERSION_42_23, encode_zlib_stored, load_vanilla_regions, parse_chunk_bin_header,
+    parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
 };
 
 fn game_root() -> PathBuf {
@@ -526,4 +526,94 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         "EXTERNAL_ZLIB: {}",
         String::from_utf8_lossy(&py_status.stdout).trim()
     );
+}
+
+#[test]
+#[ignore = "read-only smoke test against local Project Zomboid 42.23.0 installation"]
+fn smoke_build_42_23_item_schema_and_loot_tables() {
+    let game_dir = game_root();
+    let scripts_dir = game_dir.join("media").join("scripts");
+    assert!(
+        scripts_dir.is_dir(),
+        "scripts directory not found: {}",
+        scripts_dir.display()
+    );
+
+    let report = ItemCatalog::load_dir(&scripts_dir).unwrap();
+    println!(
+        "ITEM_CATALOG: files={} items_loaded={} unique={} warnings={}",
+        report.files_scanned,
+        report.items_loaded,
+        report.catalog.len(),
+        report.warnings.len()
+    );
+    assert!(
+        report.catalog.len() >= 5_093,
+        "expected >= 5093 unique items, got {}",
+        report.catalog.len()
+    );
+
+    let histogram = report.catalog.class_histogram();
+    let mut hist_total = 0usize;
+    for (class, count) in &histogram {
+        println!("ITEM_CLASS: {class}={count}");
+        hist_total += *count;
+    }
+    assert_eq!(hist_total, report.catalog.len());
+    let unmapped: Vec<&String> = histogram
+        .keys()
+        .filter(|k| k.starts_with("Other("))
+        .collect();
+    assert!(
+        unmapped.is_empty(),
+        "found unmapped vanilla ItemTypes: {unmapped:?}"
+    );
+
+    let sorted = report.catalog.sorted_full_types();
+    assert_eq!(sorted.len(), report.catalog.len());
+    assert!(sorted.windows(2).all(|w| w[0] < w[1]));
+
+    let tables = LootTables::load_from_game_dir(&game_dir).unwrap();
+    println!(
+        "LOOT_TABLES: procedural={} rooms={}",
+        tables.procedural.len(),
+        tables.rooms.len()
+    );
+    assert!(
+        tables.procedural.len() >= 1_400,
+        "expected >= 1400 procedural tables, got {}",
+        tables.procedural.len()
+    );
+    assert!(
+        tables.rooms.len() >= 1_500,
+        "expected >= 1500 room/container mappings, got {}",
+        tables.rooms.len()
+    );
+
+    let samples = [
+        ("kitchen", "fridge", 0x1001_u64),
+        ("kitchen", "counter", 0x1002_u64),
+        ("bedroom", "wardrobe", 0x1003_u64),
+        ("bathroom", "medicine", 0x1004_u64),
+        ("garagestorage", "crate", 0x1005_u64),
+    ];
+    for (room, container, seed) in samples {
+        let roll_a = tables.roll_container_loot(room, container, seed, 6, &report.catalog);
+        let roll_b = tables.roll_container_loot(room, container, seed, 6, &report.catalog);
+        assert_eq!(
+            roll_a, roll_b,
+            "non-deterministic roll for {room}/{container}"
+        );
+        assert!(
+            !roll_a.is_empty(),
+            "expected non-empty loot roll for {room}/{container}"
+        );
+        for full_type in &roll_a {
+            assert!(
+                report.catalog.get(full_type).is_some(),
+                "rolled unknown item `{full_type}` for {room}/{container}"
+            );
+        }
+        println!("SAMPLE_LOOT {room}/{container}: {roll_a:?}");
+    }
 }

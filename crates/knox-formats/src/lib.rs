@@ -4,6 +4,8 @@ pub mod catalog;
 pub mod chunk;
 pub mod error;
 pub mod ini;
+pub mod item_schema;
+pub mod loot;
 pub mod lotpack;
 pub mod map;
 pub mod script;
@@ -19,6 +21,12 @@ pub use chunk::{
 };
 pub use error::FormatError;
 pub use ini::{MAX_INI_BYTES, PzServerIni};
+pub use item_schema::{ItemClass, ItemTypedStats};
+pub use loot::{
+    DEFAULT_PROC_WEIGHT_CHANCE, LootEntry, LootTables, MAX_LOOT_ENTRIES_PER_TABLE,
+    MAX_LOOT_LUA_BYTES, MAX_LOOT_TABLES, MAX_LUA_NESTING_DEPTH, ProceduralTable, RoomContainerLoot,
+    parse_distributions, parse_procedural_distributions,
+};
 pub use lotpack::{
     ExtractedContainer, ExtractedDoor, ExtractedRoom, LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL,
     LotBuilding, LotChunkTiles, LotHeaderFull, LotMetaObject, LotPackIndex, LotRoom, LotRoomRect,

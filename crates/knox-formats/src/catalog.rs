@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::FormatError;
+use crate::item_schema::ItemTypedStats;
 use crate::script::{MAX_SCRIPT_BYTES, parse_script};
 
 const MAX_DIR_WALK_DEPTH: usize = 32;
@@ -21,6 +22,14 @@ pub struct ItemDef {
     pub item_type: Option<String>,
     pub weight: Option<f32>,
     pub properties: BTreeMap<String, String>,
+}
+
+impl ItemDef {
+    /// Extracts strongly-typed Build 42.23.0 stats from this item definition's properties.
+    #[must_use]
+    pub fn typed_stats(&self) -> ItemTypedStats {
+        ItemTypedStats::from_item_def(self)
+    }
 }
 
 /// Non-fatal per-file warning recorded while walking a script directory.
@@ -241,6 +250,24 @@ impl ItemCatalog {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &ItemDef)> {
         self.items.iter().map(|(k, v)| (k.as_str(), v))
     }
+
+    /// Returns a histogram of canonical `ItemClass` names (unknown types wrapped as `Other(...)`).
+    #[must_use]
+    pub fn class_histogram(&self) -> BTreeMap<String, usize> {
+        let mut histogram = BTreeMap::new();
+        for def in self.items.values() {
+            let key = def.typed_stats().class.histogram_key();
+            *histogram.entry(key).or_insert(0) += 1;
+        }
+        histogram
+    }
+
+    /// Returns every loaded `full_type` in deterministic lexicographical order for
+    /// `WorldDictionary` ID assignment.
+    #[must_use]
+    pub fn sorted_full_types(&self) -> Vec<&str> {
+        self.items.keys().map(String::as_str).collect()
+    }
 }
 
 fn is_txt_file(path: &Path) -> bool {
@@ -249,7 +276,7 @@ fn is_txt_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
 }
 
-fn get_prop_ci<'a>(props: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+pub(crate) fn get_prop_ci<'a>(props: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     if let Some(exact) = props.get(key) {
         return Some(exact.as_str());
     }
