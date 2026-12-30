@@ -1,22 +1,77 @@
-# Build 42.23 architecture
+# Barricade Architecture (Build 42.23.0)
 
-`knox-core` supplies the shared domain types. It has no I/O or async runtime. `BuildVersion::PZ_42_23` displays as `42.23.0`, and `knox-protocol::TARGET_BUILD` selects it for this workspace.
+**Barricade** is the public name of this project. Inside the Cargo workspace, the six crates keep their original `knox-*` names from `Knoxframe`. Every crate forbids `unsafe` (`unsafe_code = "forbid"`), and non-test code denies `unwrap`, `expect`, and `panic!`.
+
+## Workspace crates
+
+| Crate | Scope | Dependencies boundary |
+| --- | --- | --- |
+| `knox-core` | `BuildVersion::PZ_42_23` (`42.23.0`), `PeerId`, `OnlineId`, `ServerTick`, `SquareCoord`, `ChunkCoord`, `CellCoord`, `WorldPos`, delivery modes | Pure Rust types; zero I/O, async, or network dependencies |
+| `knox-raknet` | RakNet 4 UDP server, handshake, 33-byte `UnconnectedPong`, reliability/ACK/NACK, split reassembly, per-peer rate and size caps | `tokio`, `bytes`, `knox-core` |
+| `knox-protocol` | Bounded wire reader/writer, `PacketRegistry` (`64 / 306` Build `42.23.0` `0x86` opcodes + `2` RakVoice frames), 16-class `InventoryItem` wire codec | Pure codecs; zero `knox-formats` or I/O dependencies |
+| `knox-formats` | `.lotheader` / `.lotpack` / `.tiles` parsers, `WorldVersion 253` `IsoChunk` synthesizer and verifier, `ItemCatalog` (`5,093` items), `LootTables` (`1,420` procedural / `1,715` rooms), spawnpoints | File parsing and synthesis; zero networking |
+| `knox-proxy` | Development-only local MITM relay, `.knoxcap` recorder, offline inspector, capture diffing, and Milestone 1 auditor | Never required to run the server |
+| `knox-server` | Fixed-tick authoritative engine (`20 Hz` default), `SessionManager`, `ProtocolHandler`, timed transfer/action queues, `WorldState`, atomic `world.knoxdb` v4 storage | Orchestrates `knox-raknet`, `knox-protocol`, and `knox-formats` |
 
 ## World coordinates
 
-A chunk covers 8×8 squares. A cell spans 32×32 chunks, or 256×256 squares. Z ranges from −32 through 31. Use the `SquareCoord` and `ChunkCoord` conversions for both axes. They use Euclidean division: square `(-1, 256)` belongs to chunk `(-1, 32)` and cell `(-1, 1)`.
+- **Chunk:** 8x8 squares (`CHUNK_SIZE_SQUARES = 8`).
+- **Cell:** 32x32 chunks, or 256x256 squares (`CHUNKS_PER_CELL = 32`).
+- **Z levels:** `-32` through `31` (Build 42 extended height range).
+- Coordinate conversions in `SquareCoord` and `ChunkCoord` use Euclidean division: square `(-1, 256)` belongs to chunk `(-1, 32)` and cell `(-1, 1)`.
+- Each connected player maintains a 13x13 chunk interest window (`169` chunks) refreshed as they cross chunk boundaries.
 
-## Planned data flow
+## Runtime data flow
 
-1. `knox-raknet` will own UDP framing, reliability and peer sessions. `PeerEvent` describes incoming events. `OutboundPacket` describes a send request. Both payloads use `bytes::Bytes` with a reliability mode and ordering channel.
-2. `knox-protocol` will decode bounded payloads into client requests and encode server responses. Keep transport framing out of the gameplay codecs.
-3. `knox-server` will validate requests against authoritative world state, apply accepted actions on server ticks and send results through the codec and transport. `knox-formats` will read the map, chunk and script files that supply world data.
-4. For authorized local tests, `knox-proxy` will sit between a stock client and the reference server. It will record both directions for inspection and [protocol notes](PROTOCOL.md). Normal server operation will not require the proxy.
+```text
+Stock PZ 42.23.0 Client (UDP)
+        │
+        ▼
+┌───────────────────┐  PeerEvent / OutboundPacket (bytes::Bytes + reliability)
+│   knox-raknet     │  UDP framing, MTU 1400, ACK/NACK, split reassembly, rate limits
+└────────┬──────────┘
+         │
+         ▼
+┌───────────────────┐  PacketRegistry::validate_incoming (direction, auth stage, max bytes)
+│  knox-protocol    │  Bounded decode/encode (64 gameplay opcodes + 0x2C/0x2D RakVoice)
+└────────┬──────────┘
+         │
+         ▼
+┌───────────────────┐  Fixed-tick authoritative loop (20 Hz default)
+│   knox-server     │  Sessions · Timed transfer/action queues · Chat · WorldState
+└───┬──────────┬────┘
+    │          │
+    ▼          ▼
+knox-formats  world.knoxdb v4
+(Muldraugh    (atomic lock + temp + rename,
+ .lotpack,     CRC-32, WorldDictionary,
+ .tiles,       doors, items, profiles,
+ scripts,      seeded_loot_chunks)
+ Lua loot)
+```
 
-## Server authority and limits
+1. **Startup:** `knox-server` loads `ServerConfig` (CLI flags + optional TOML). When `--game-dir` is supplied, `knox-formats` parses `516` `.tiles` sheets (`60,779` sprites), `1,420` procedural + `1,715` room Lua loot tables, `1,004` item script files (`5,093` items in stock Build `42.23.0` Java `HashMap` bucket order), and Muldraugh spawnpoints once into memory.
+2. **Ingress validation:** `knox-raknet` enforces per-peer MTU, split limits (`1 MiB` max), connection caps, and idle timeouts before delivering reassembled payloads. `knox-server` applies per-peer token-bucket rate limiting (`512` pkt/s default, burst `512`, `20` strikes disconnect) and `PacketRegistry::validate_incoming` checks direction, payload size, and auth stage (`PreAuthAllowed` -> `AuthenticatedOnly` -> `InWorldOnly`).
+3. **Chunk synthesis and loot:** On `0x0029 RequestZipList`, `NativeMapChunkProvider` synthesizes `WorldVersion 253` `IsoChunk` payloads from cached cells (LRU capacity `16`), extracts doors, windows, stoves, light switches, containers, and per-square rooms, and rolls deterministic vanilla `ItemPickerJava` loot once per chunk.
+4. **Timed actions and anti-dupe:** `0x0078` item transfers and `0x007A` timed actions enter per-tick server queues. Transfers acquire a `reserved_items` lock while the progress bar runs so competing pickups receive `Reject`, and cancellation (`0x0079 GeneralAction`) or disconnect releases every lock cleanly.
+5. **Session lifecycle:** Disconnecting `InWorld` peers trigger `0x0069 PlayerTimeout` and `0x010F PlayerLeaveChat`. `SessionManager` recycles `OnlineId`s via a FIFO queue paired with a monotonic `session_generation` fence. Silent players receive a 2-second `0x000D` heartbeat. Graceful shutdown broadcasts `0x006C ServerQuit` and flushes `world.knoxdb`.
 
-For anti-cheat checks, the server must validate movement, interaction distance and item ownership before changing state. Reject duplicate transfers. Enforce per-peer packet rates and size limits before expensive processing.
+## Persistence (`world.knoxdb` v4)
 
-`RakNetConfig` defaults to `127.0.0.1:16261`, 32 connections, 300 packets per second per peer, a 1,400-byte MTU, 1 MiB per split packet and a 10-second idle timeout. GUID `0` is a placeholder for TZ-02.
+- Binary file header (`24` bytes): magic `KNOXDB01`, format version `4`, target `BuildVersion` (`42.23.0`), payload length, and IEEE CRC-32.
+- Atomic writes use an OS file lock (`world.knoxdb.lock`), write to `world.knoxdb.tmp`, and replace `world.knoxdb`. Corrupt snapshots or mismatched `world_name` halt startup instead of silently wiping state.
+- Persists `world_name`, `world_seed`, `tick`, `doors`, `profiles` (username -> last position + offline inventory key), `items`, `seeded_loot_chunks`, and `WorldDictionary` (`full_type -> i16`, `next_dict_info_id`, tombstones). Backward-compatible reader loads v1, v2, and v3 snapshots.
+- Default autosave runs every 60 seconds (`autosave_interval_secs = 0` limits saves to graceful shutdown).
+- Toggled stove, light switch, and window states plus partial food consumption fractions are currently in-memory only and not yet included in the v4 schema.
 
-TZ-01 implements the domain types and the server process lifecycle. Transport, file readers, codecs and recording remain contracts or CLI stubs. The configured limits take effect when the transport is implemented.
+## Security invariants and current gaps
+
+- All network input is untrusted: lengths, collection counts, float finiteness, coordinates (`z` in `-32..=31`), container ownership, interaction range, and chat author binding are checked server-side.
+- `strict_unknown_packets` defaults to `false` (discovery mode logs unknown `0x86` opcodes without dispatching them).
+- **Not implemented yet:** Steam authentication, password verification, admin permissions, and `0x0004 LoadPlayerProfile` full character reload. Keep `bind_addr` on loopback (`127.0.0.1`) until M3 authentication lands.
+
+## Verification baseline
+
+- `226` default unit and headless UDP E2E tests pass via `cargo test --workspace --locked` without game files.
+- `4` `#[ignore]` local Build `42.23.0` tests verify all `5,092` non-`Animal` items, `5,093` `WorldDictionary` IDs, `169 / 169` Muldraugh chunks, and `1,122` real `server-ref` chunks against a local Steam installation.
+- See [PROTOCOL.md](PROTOCOL.md) for wire layouts and [STATUS.md](STATUS.md) for live playtest logs.
