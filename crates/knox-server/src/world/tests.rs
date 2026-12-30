@@ -1,0 +1,268 @@
+use super::*;
+use crate::common::TestDir;
+use crate::storage::WorldStore;
+
+const ALICE: OnlineId = OnlineId(3);
+const BOB: OnlineId = OnlineId(1);
+const POS: WorldPos = WorldPos {
+    x: -8.5,
+    y: 17.0,
+    z: 1,
+};
+const MOVED: WorldPos = WorldPos { x: -9.25, ..POS };
+const DOOR: DoorKey = DoorKey {
+    square: SquareCoord { x: -9, y: 17, z: 1 },
+    north: true,
+};
+const CHEST: ContainerKey = ContainerKey::WorldContainer {
+    square: DOOR.square,
+    index: 4,
+};
+const GROUND: ContainerKey = ContainerKey::GroundSquare(DOOR.square);
+const A: ContainerKey = ContainerKey::PlayerInventory(ALICE);
+const B: ContainerKey = ContainerKey::PlayerInventory(BOB);
+
+fn two_players() -> WorldState {
+    let mut world = WorldState::default();
+    for (id, peer, name) in [(ALICE, 1, "alice"), (BOB, 2, "bob")] {
+        assert!(world.spawn_player(id, PeerId(peer), name.into(), POS));
+        assert!(world.set_chunk_interest(id, DOOR.square.chunk_coord(), true));
+    }
+    assert!(world.update_player_pos(BOB, MOVED));
+    world
+}
+
+fn play_one_tick() -> WorldState {
+    let mut world = two_players();
+    world.advance_tick();
+    let opened = world.toggle_door(DOOR, ALICE).unwrap();
+    assert_eq!(opened.key, DOOR);
+    assert!(opened.is_open);
+    assert_eq!(opened.revision, 1);
+    assert_eq!(opened.notify_players, [BOB, ALICE]);
+    assert_eq!(world.door_state(DOOR).unwrap().last_actor, Some(ALICE));
+
+    let axe = world.mint_item("Base.Axe", 87, CHEST).unwrap();
+    assert_eq!(axe, ItemId(1));
+    let revision = world.world_revision();
+    let taken = world.transfer_item(axe, CHEST, A, ALICE).unwrap();
+    assert_eq!(taken.world_revision, revision + 1);
+    assert_eq!(
+        world.transfer_item(axe, CHEST, B, BOB),
+        Err(WorldError::ItemLocationMismatch {
+            item_id: axe,
+            expected: CHEST,
+            actual: A,
+        })
+    );
+    assert_eq!(world.world_revision(), taken.world_revision);
+    world.assert_invariants();
+    world.transfer_item(axe, A, GROUND, ALICE).unwrap();
+    world.transfer_item(axe, GROUND, B, BOB).unwrap();
+    world.assert_invariants();
+    assert_eq!(world.items_in_container(B), [world.get_item(axe).unwrap()]);
+    for empty in [CHEST, A, GROUND] {
+        assert!(world.items_in_container(empty).is_empty());
+    }
+    world
+}
+
+#[test]
+fn same_tick_pickup_has_one_winner_and_one_final_owner() {
+    let world = play_one_tick();
+    assert!(world.is_dirty());
+    assert!(world.profile("alice").unwrap().inventory_items.is_empty());
+    assert_eq!(
+        world.profile("bob").unwrap().inventory_items,
+        [ItemId(1)].into()
+    );
+}
+
+#[test]
+fn restart_restores_both_positions_and_one_axe_even_with_swapped_ids() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(dir.0.join("world"));
+    assert!(store.load().unwrap().is_none());
+    let world = play_one_tick();
+    let revision = world.world_revision();
+    let stats = store.save(&world, "Muldraugh").unwrap();
+    assert_eq!((stats.doors, stats.profiles, stats.items), (1, 2, 1));
+    drop(world);
+
+    let loaded = store.load().unwrap().unwrap();
+    assert_eq!(loaded.world_name, "Muldraugh");
+    let mut world = loaded.world;
+    assert_eq!(world.tick(), ServerTick(1));
+    assert_eq!(world.world_revision(), revision);
+    assert!(!world.is_dirty());
+    assert!(world.player(ALICE).is_none());
+    assert!(
+        world
+            .subscribers_for_chunk(DOOR.square.chunk_coord())
+            .is_none()
+    );
+    world.register_door(DOOR, false, false);
+    let door = world.door_state(DOOR).unwrap();
+    assert!(door.is_open);
+    assert_eq!((door.revision, door.last_actor), (1, None));
+    assert_eq!(
+        world.profile("bob").unwrap().inventory_items,
+        [ItemId(1)].into()
+    );
+    world.assert_invariants();
+    let bytes = std::fs::read(store.snapshot_path()).unwrap();
+    store.save(&world, "Muldraugh").unwrap();
+    assert_eq!(std::fs::read(store.snapshot_path()).unwrap(), bytes);
+
+    assert!(world.spawn_player(ALICE, PeerId(8), "bob".into(), POS));
+    assert!(world.spawn_player(BOB, PeerId(9), "alice".into(), MOVED));
+    assert_eq!(world.player(ALICE).unwrap().pos, MOVED);
+    assert_eq!(world.player(BOB).unwrap().pos, POS);
+    assert_eq!(world.items_in_container(A).len(), 1);
+    assert!(world.items_in_container(B).is_empty());
+    let axe = world.get_item(ItemId(1)).unwrap();
+    assert_eq!(
+        (axe.full_type.as_str(), axe.condition, axe.location),
+        ("Base.Axe", 87, A)
+    );
+    assert_eq!(
+        world.mint_item("Base.Hammer", 100, CHEST).unwrap(),
+        ItemId(2)
+    );
+    world.assert_invariants();
+}
+
+#[test]
+fn disconnected_owner_keeps_items_when_another_player_reuses_the_slot() {
+    let mut world = play_one_tick();
+    assert!(!world.spawn_player(OnlineId(4), PeerId(3), "bob".into(), POS));
+    world.despawn_player(BOB).unwrap();
+    world.assert_invariants();
+    assert!(world.spawn_player(BOB, PeerId(4), "eve".into(), POS));
+    assert!(world.items_in_container(B).is_empty());
+    let offline = world.get_item(ItemId(1)).unwrap().location;
+    assert!(world.transfer_item(ItemId(1), offline, B, BOB).is_err());
+    let id = OnlineId(7);
+    assert!(world.spawn_player(id, PeerId(5), "bob".into(), POS));
+    assert_eq!(world.player(id).unwrap().pos, MOVED);
+    assert_eq!(
+        world.get_item(ItemId(1)).unwrap().location,
+        ContainerKey::PlayerInventory(id)
+    );
+    world.assert_invariants();
+}
+
+#[test]
+fn mixed_online_and_offline_inventories_round_trip_in_profile_name_order() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    assert!(world.spawn_player(BOB, PeerId(1), "bob".into(), POS));
+    let axe = world
+        .mint_item("Base.Axe", ItemRecord::DEFAULT_CONDITION, B)
+        .unwrap();
+    let hammer = world.mint_item("Base.Hammer", 50, B).unwrap();
+    world.despawn_player(BOB).unwrap();
+    assert!(world.spawn_player(BOB, PeerId(2), "alice".into(), MOVED));
+    let saw = world.mint_item("Base.Saw", 25, B).unwrap();
+    store.save(&world, "test").unwrap();
+    let mut world = store.load().unwrap().unwrap().world;
+    world.assert_invariants();
+    assert!(world.spawn_player(BOB, PeerId(3), "bob".into(), POS));
+    assert!(world.spawn_player(ALICE, PeerId(4), "alice".into(), POS));
+    assert_eq!(world.get_item(axe).unwrap().condition, 100);
+    assert_eq!(
+        world
+            .items_in_container(B)
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        [axe, hammer]
+    );
+    assert_eq!(world.get_item(saw).unwrap().location, A);
+    world.transfer_item(hammer, B, A, BOB).unwrap();
+    world.assert_invariants();
+}
+
+#[test]
+fn exhausted_counters_do_not_wrap_or_partially_update_state() {
+    let mut world = two_players();
+    world.next_item_id = u64::MAX;
+    assert_eq!(
+        world.mint_item("Base.Axe", 100, A),
+        Err(WorldError::CounterExhausted)
+    );
+    world.register_door(DOOR, false, false);
+    world.doors.get_mut(&DOOR).unwrap().revision = u64::MAX;
+    world.dirty = false;
+    assert_eq!(
+        world.toggle_door(DOOR, BOB),
+        Err(WorldError::CounterExhausted)
+    );
+    assert!(!world.door_state(DOOR).unwrap().is_open);
+    assert!(!world.is_dirty());
+    world.assert_invariants();
+}
+
+#[test]
+fn locked_door_and_unknown_actor_cannot_mutate_either_edge() {
+    let mut world = two_players();
+    let west = DoorKey {
+        north: false,
+        ..DOOR
+    };
+    world.register_door(DOOR, false, true);
+    assert_eq!(
+        world.toggle_door(DOOR, ALICE),
+        Err(WorldError::DoorLocked(DOOR))
+    );
+    let absent = OnlineId(10);
+    assert_eq!(
+        world.toggle_door(west, absent),
+        Err(WorldError::UnknownPlayer(absent))
+    );
+    assert!(world.door_state(west).is_none());
+    assert_eq!(world.door_state(DOOR).unwrap().revision, 0);
+    world.register_door(west, true, false);
+    world.set_chunk_interest(ALICE, west.square.chunk_coord(), false);
+    let closed = world.toggle_door(west, BOB).unwrap();
+    assert!(!closed.is_open);
+    assert_eq!(closed.notify_players, [BOB]);
+    assert_eq!(world.toggle_door(west, ALICE).unwrap().revision, 2);
+    assert!(world.door_state(DOOR).unwrap().is_locked);
+}
+
+#[test]
+fn rejected_transactions_preserve_ids_revision_and_indexes() {
+    let mut world = two_players();
+    let absent = OnlineId(100);
+    let missing = ContainerKey::PlayerInventory(absent);
+    assert!(world.mint_item("  ", 100, A).is_err());
+    assert_eq!(
+        world.mint_item("Base.Axe", 100, missing),
+        Err(WorldError::UnknownPlayer(absent))
+    );
+    let item = world.mint_item("Base.Axe", 100, A).unwrap();
+    assert_eq!(item, ItemId(1));
+    let revision = world.world_revision();
+    assert_eq!(
+        world.transfer_item(item, A, GROUND, absent),
+        Err(WorldError::UnknownPlayer(absent))
+    );
+    assert_eq!(
+        world.transfer_item(ItemId(2), A, GROUND, ALICE),
+        Err(WorldError::ItemNotFound(ItemId(2)))
+    );
+    assert_eq!(
+        world.transfer_item(item, A, A, ALICE),
+        Err(WorldError::SameContainer)
+    );
+    assert_eq!(
+        world.transfer_item(item, A, missing, ALICE),
+        Err(WorldError::UnknownPlayer(absent))
+    );
+    assert!(world.transfer_item(item, A, B, BOB).is_err());
+    assert_eq!(world.world_revision(), revision);
+    assert_eq!(world.get_item(item).unwrap().location, A);
+    world.assert_invariants();
+}

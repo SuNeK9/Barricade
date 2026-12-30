@@ -8,12 +8,15 @@ use knox_protocol::{
 };
 use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
-use crate::config::{ConfigError, ServerConfig};
+use crate::ServerError;
+use crate::config::ServerConfig;
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
 use crate::session::{PeerSession, SessionManager, SessionState};
+use crate::storage::{self, StorageError, WorldStore};
 use crate::world::{ServerClock, WorldState};
 
 const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
@@ -45,6 +48,7 @@ pub struct EngineSummary {
     pub final_tick: ServerTick,
     pub peers_at_shutdown: HashMap<PeerId, OnlineId>,
     pub unsent_commands: usize,
+    pub save_error: Option<StorageError>,
 }
 
 pub struct ServerEngine {
@@ -56,19 +60,59 @@ pub struct ServerEngine {
 }
 
 impl ServerEngine {
-    pub fn new(config: ServerConfig) -> Result<Self, ConfigError> {
+    pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
+        let world = match WorldStore::new(&config.save_dir).load()? {
+            Some(loaded) => {
+                if loaded.world_name != config.world_name {
+                    return Err(StorageError::InvalidData(
+                        "configured world name differs from snapshot",
+                    )
+                    .into());
+                }
+                let world = loaded.world;
+                info!(world = %loaded.world_name, tick = world.tick().0, doors = world.doors.len(),
+                    items = world.items().len(), profiles = world.profiles.len(), "loaded world");
+                world
+            }
+            None => WorldState::default(),
+        };
         Ok(Self {
             registry: PacketRegistry::new(!config.strict_unknown_packets),
             sessions: SessionManager::new(config.max_players)?,
             config,
-            world: WorldState::default(),
+            world,
             stats: EngineStats::default(),
         })
     }
 
     pub fn registry_mut(&mut self) -> &mut PacketRegistry {
         &mut self.registry
+    }
+
+    pub fn world_mut(&mut self) -> &mut WorldState {
+        &mut self.world
+    }
+
+    fn save_if_dirty(
+        &mut self,
+        saves: &mut JoinSet<Result<(), StorageError>>,
+    ) -> Result<(), StorageError> {
+        if self.world.is_dirty() {
+            // Freeze the authoritative state between ticks; checksum and sync off the runtime thread.
+            let payload = storage::encode(&self.world, &self.config.world_name)?;
+            let store = WorldStore::new(&self.config.save_dir);
+            saves.spawn_blocking(move || store.write_snapshot(payload.as_slice()));
+            self.world.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn autosave_result(&mut self, result: Result<(), StorageError>) {
+        if let Err(error) = result {
+            self.world.dirty = true;
+            error!(%error, "autosave failed; will retry");
+        }
     }
 
     pub async fn run(
@@ -78,6 +122,9 @@ impl ServerEngine {
         mut shutdown: watch::Receiver<bool>,
     ) -> EngineSummary {
         let mut clock = ServerClock::new(self.config.tick_rate_hz);
+        let autosave = Duration::from_secs(self.config.autosave_interval_secs);
+        let mut last_save = Instant::now();
+        let mut saves = JoinSet::new();
         // Keep at most one pending command so backpressure cannot block ticks or shutdown.
         let mut pending = None;
         while !*shutdown.borrow_and_update() {
@@ -87,8 +134,15 @@ impl ServerEngine {
                     if changed.is_err() { break; }
                 }
                 _ = tx_commands.closed() => break,
+                result = finish_save(&mut saves), if !saves.is_empty() => self.autosave_result(result),
                 _ = clock.tick() => {
-                    self.stats.ticks_executed = self.world.advance_tick().0;
+                    self.world.advance_tick();
+                    self.stats.ticks_executed += 1;
+                    if !autosave.is_zero() && saves.is_empty() && last_save.elapsed() >= autosave {
+                        last_save = Instant::now();
+                        let result = self.save_if_dirty(&mut saves);
+                        self.autosave_result(result);
+                    }
                 }
                 permit = tx_commands.reserve(), if pending.is_some() => {
                     let Ok(permit) = permit else { break };
@@ -103,7 +157,8 @@ impl ServerEngine {
             }
         }
         drop(rx_events);
-        self.drain(tx_commands, pending).await
+        self.autosave_result(finish_save(&mut saves).await);
+        self.drain(tx_commands, pending, saves).await
     }
 
     fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<ServerCommand> {
@@ -226,6 +281,7 @@ impl ServerEngine {
         mut self,
         tx: mpsc::Sender<ServerCommand>,
         pending: Option<ServerCommand>,
+        mut saves: JoinSet<Result<(), StorageError>>,
     ) -> EngineSummary {
         let peers_at_shutdown: HashMap<_, _> = self
             .sessions
@@ -254,13 +310,26 @@ impl ServerEngine {
             }
             unsent_commands -= 1;
         }
+        drop(tx);
+        let save_error = match self.save_if_dirty(&mut saves) {
+            Ok(()) => finish_save(&mut saves).await.err(),
+            Err(error) => Some(error),
+        };
         EngineSummary {
+            save_error,
             stats: self.stats,
             final_tick: self.world.tick(),
             peers_at_shutdown,
             unsent_commands,
         }
     }
+}
+
+async fn finish_save(saves: &mut JoinSet<Result<(), StorageError>>) -> Result<(), StorageError> {
+    if let Some(result) = saves.join_next().await {
+        result??;
+    }
+    Ok(())
 }
 
 fn hex_preview(payload: &[u8]) -> impl fmt::Display {
@@ -317,7 +386,12 @@ mod tests {
 
     #[test]
     fn session_phase_gates_packets_and_disconnect_removes_world_membership() {
-        let mut engine = ServerEngine::new(ServerConfig::default()).unwrap();
+        let dir = crate::common::TestDir::new();
+        let mut engine = ServerEngine::new(ServerConfig {
+            save_dir: dir.0.clone(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
         engine
             .registry_mut()
             .register(PacketDescriptor::new(

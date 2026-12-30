@@ -8,11 +8,14 @@ use tracing::{debug, warn};
 
 use crate::config::{ConfigError, ServerConfig};
 use crate::engine::{EngineSummary, SHUTDOWN_GRACE, ServerCommand, ServerEngine};
+use crate::storage::StorageError;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     #[error(transparent)]
     Transport(#[from] RakNetError),
 }

@@ -51,6 +51,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             summary
         }
     };
+    if let Some(error) = summary.save_error {
+        return Err(error.into());
+    }
     info!(?summary, "knox-server stopped");
     Ok(())
 }

@@ -1,5 +1,7 @@
 #![cfg(test)]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ const SMALL: PacketId = PacketId(0xfe01);
 const LARGE: PacketId = PacketId(0xfe02);
 
 struct TestServer {
+    _dir: common::TestDir,
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<EngineSummary>,
@@ -37,6 +40,8 @@ struct TestServer {
 
 impl TestServer {
     async fn start(mut config: ServerConfig) -> Self {
+        let dir = common::TestDir::new();
+        config.save_dir = dir.0.clone();
         config.bind_addr = LOCAL.parse().unwrap();
         let server = BoundServer::bind(config).await.unwrap();
         let addr = server.local_addr();
@@ -44,6 +49,7 @@ impl TestServer {
         let (shutdown, rx) = watch::channel(false);
         let task = tokio::spawn(server.run(rx));
         Self {
+            _dir: dir,
             addr,
             shutdown,
             task,
@@ -60,6 +66,7 @@ impl TestServer {
         self.shutdown.send(true).unwrap();
         let summary = timeout(DEADLINE, self.task).await.unwrap().unwrap();
         assert_eq!(summary.unsent_commands, 0);
+        assert!(summary.save_error.is_none());
         assert_eq!(summary.stats.malformed_packets, 0);
         summary
     }
@@ -265,9 +272,11 @@ fn transport_limits_leave_headroom_and_saturate() {
 
 #[tokio::test]
 async fn bind_reports_invalid_config_and_occupied_socket() {
+    let dir = common::TestDir::new();
     let socket = UdpSocket::bind(LOCAL).await.unwrap();
     let bind_addr = socket.local_addr().unwrap();
     let invalid = ServerConfig {
+        save_dir: dir.0.clone(),
         bind_addr,
         max_players: 0,
         ..ServerConfig::default()
@@ -277,6 +286,7 @@ async fn bind_reports_invalid_config_and_occupied_socket() {
         Err(ServerError::Config(_))
     ));
     let valid = ServerConfig {
+        save_dir: dir.0.clone(),
         bind_addr,
         ..ServerConfig::default()
     };

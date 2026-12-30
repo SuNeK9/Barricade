@@ -30,6 +30,8 @@ pub struct ServerConfig {
     pub tick_rate_hz: u32,
     pub world_name: String,
     pub save_dir: PathBuf,
+    /// Zero disables periodic saves. Shutdown still flushes dirty state.
+    pub autosave_interval_secs: u64,
     pub server_name: String,
     pub max_packets_per_sec: u32,
     pub strict_unknown_packets: bool,
@@ -46,6 +48,7 @@ impl Default for ServerConfig {
             tick_rate_hz: 20,
             world_name: "knoxframe".into(),
             save_dir: "data/world".into(),
+            autosave_interval_secs: 60,
             server_name: "Knoxframe".into(),
             max_packets_per_sec: transport.max_packets_per_sec_per_peer,
             strict_unknown_packets: false,
@@ -92,6 +95,9 @@ impl ServerConfig {
         }
         if self.world_name.trim().is_empty() {
             return Err(ConfigError::Invalid("world_name must not be empty"));
+        }
+        if self.world_name.len() > u16::MAX as usize {
+            return Err(ConfigError::Invalid("world_name exceeds 65535 bytes"));
         }
         Ok(())
     }

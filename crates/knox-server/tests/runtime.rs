@@ -1,13 +1,19 @@
 #![cfg(test)]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use knox_core::{ChannelId, OnlineId, PeerId, Reliability};
+use common::TestDir;
+use knox_core::{ChannelId, OnlineId, PeerId, Reliability, SquareCoord, WorldPos};
 use knox_protocol::{AuthPolicy, DirectionPolicy, PacketDescriptor, PacketId};
 use knox_raknet::{DisconnectReason, PeerEvent};
 use knox_server::config::ServerConfig;
 use knox_server::engine::{EngineSummary, ServerCommand, ServerEngine};
+use knox_server::storage::{StorageError, WorldStore};
+use knox_server::world::{ContainerKey, DoorKey};
+use knox_server::{BoundServer, ServerError};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -69,6 +75,7 @@ async fn replay(
         .await
         .unwrap();
     assert_eq!(summary.unsent_commands, 0);
+    assert!(summary.save_error.is_none());
     (summary, rx_commands)
 }
 
@@ -86,7 +93,9 @@ async fn assert_disconnect(
 
 #[tokio::test]
 async fn two_peers_exchange_frames_and_reuse_both_ids() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         max_players: 2,
         strict_unknown_packets: true,
         ..ServerConfig::default()
@@ -116,7 +125,9 @@ async fn two_peers_exchange_frames_and_reuse_both_ids() {
 
 #[tokio::test]
 async fn third_peer_is_kicked_and_never_owns_a_slot() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         max_players: 2,
         ..ServerConfig::default()
     };
@@ -142,7 +153,9 @@ async fn third_peer_is_kicked_and_never_owns_a_slot() {
 
 #[tokio::test]
 async fn rate_limited_peer_cannot_starve_a_healthy_peer() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         max_packets_per_sec: 1,
         rate_limit_burst: 1,
         rate_limit_disconnect_strikes: 2,
@@ -174,7 +187,9 @@ async fn rate_limited_peer_cannot_starve_a_healthy_peer() {
 
 #[tokio::test]
 async fn packet_cost_is_charged_before_acceptance() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         rate_limit_burst: 2,
         rate_limit_disconnect_strikes: 1,
         ..ServerConfig::default()
@@ -193,7 +208,9 @@ async fn packet_cost_is_charged_before_acceptance() {
 #[tokio::test]
 async fn unknown_packets_are_counted_in_both_modes_and_never_dispatched() {
     for strict_unknown_packets in [false, true] {
+        let dir = TestDir::new();
         let config = ServerConfig {
+            save_dir: dir.0.clone(),
             strict_unknown_packets,
             ..ServerConfig::default()
         };
@@ -223,12 +240,17 @@ async fn unknown_packets_are_counted_in_both_modes_and_never_dispatched() {
 
 #[tokio::test]
 async fn invalid_channel_bad_frame_and_oversize_payload_trigger_one_disconnect() {
+    let dir = TestDir::new();
+    let config = ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    };
     let mut bad_channel = payload(1, FRAME);
     if let PeerEvent::Payload { channel, .. } = &mut bad_channel {
         *channel = ChannelId(32);
     }
     let (summary, mut commands) = replay(
-        engine_with_packet(ServerConfig::default(), 1),
+        engine_with_packet(config, 1),
         vec![
             connect(1),
             bad_channel,
@@ -246,7 +268,9 @@ async fn invalid_channel_bad_frame_and_oversize_payload_trigger_one_disconnect()
 
 #[tokio::test]
 async fn watch_shutdown_drains_sessions_and_reports_ticks() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         max_players: 1,
         tick_rate_hz: 120,
         ..ServerConfig::default()
@@ -275,7 +299,9 @@ async fn watch_shutdown_drains_sessions_and_reports_ticks() {
 
 #[tokio::test]
 async fn full_command_queue_does_not_block_shutdown() {
+    let dir = TestDir::new();
     let config = ServerConfig {
+        save_dir: dir.0.clone(),
         max_players: 1,
         ..ServerConfig::default()
     };
@@ -295,4 +321,154 @@ async fn full_command_queue_does_not_block_shutdown() {
     assert_disconnect(&mut commands, 2, DisconnectReason::Kicked).await;
     assert_eq!(summary.stats.rejected_peers, 2);
     assert_eq!(summary.unsent_commands, 2);
+}
+
+#[tokio::test]
+async fn watch_shutdown_saves_and_startup_restores_the_authoritative_world() {
+    let dir = TestDir::new();
+    let config = || ServerConfig {
+        save_dir: dir.0.clone(),
+        autosave_interval_secs: 0,
+        max_players: 1,
+        ..ServerConfig::default()
+    };
+    let store = WorldStore::new(&dir.0);
+    let mut engine = ServerEngine::new(config()).unwrap();
+    let world = engine.world_mut();
+    let actor = OnlineId(0);
+    let pos = WorldPos {
+        x: 1.25,
+        y: -2.0,
+        z: 0,
+    };
+    let door = DoorKey {
+        square: SquareCoord { x: 1, y: -2, z: 0 },
+        north: false,
+    };
+    assert!(world.spawn_player(actor, PeerId(1), "alice".into(), pos));
+    world.toggle_door(door, actor).unwrap();
+    let item = world
+        .mint_item("Base.Axe", 100, ContainerKey::PlayerInventory(actor))
+        .unwrap();
+    let revision = world.world_revision();
+    world.advance_tick();
+    let (events, rx) = mpsc::channel(2);
+    let (tx, mut commands) = mpsc::channel(2);
+    let (shutdown, signal) = watch::channel(false);
+    let task = tokio::spawn(engine.run(rx, tx, signal));
+    events.send(connect(1)).await.unwrap();
+    events.send(connect(2)).await.unwrap();
+    assert_disconnect(&mut commands, 2, DisconnectReason::Kicked).await;
+    assert!(!store.snapshot_path().exists());
+    shutdown.send(true).unwrap();
+    assert_disconnect(&mut commands, 1, DisconnectReason::Kicked).await;
+    let summary = timeout(DEADLINE, task).await.unwrap().unwrap();
+    assert!(summary.save_error.is_none());
+    assert!(commands.recv().await.is_none());
+    let loaded = store.load().unwrap().unwrap().world;
+    assert_eq!(loaded.tick(), summary.final_tick);
+    assert_eq!(loaded.world_revision(), revision);
+    assert!(loaded.door_state(door).unwrap().is_open);
+    assert_eq!(
+        loaded.profile("alice").unwrap().inventory_items,
+        [item].into()
+    );
+    let mut restarted = ServerEngine::new(config()).unwrap();
+    let world = restarted.world_mut();
+    assert_eq!(world.tick(), summary.final_tick);
+    let id = OnlineId(42);
+    assert!(world.spawn_player(id, PeerId(3), "alice".into(), WorldPos { x: 0.0, ..pos }));
+    assert_eq!(world.player(id).unwrap().pos, pos);
+    assert_eq!(
+        world.get_item(item).unwrap().location,
+        ContainerKey::PlayerInventory(id)
+    );
+}
+
+#[tokio::test]
+async fn autosave_commits_while_running_and_shutdown_never_rolls_back() {
+    let dir = TestDir::new();
+    let config = ServerConfig {
+        save_dir: dir.0.clone(),
+        autosave_interval_secs: 1,
+        ..ServerConfig::default()
+    };
+    let store = WorldStore::new(&dir.0);
+    let mut engine = ServerEngine::new(config).unwrap();
+    engine.world_mut().advance_tick();
+    let (_events, rx) = mpsc::channel(1);
+    let (tx, _commands) = mpsc::channel(1);
+    let (shutdown, signal) = watch::channel(false);
+    let task = tokio::spawn(engine.run(rx, tx, signal));
+    timeout(DEADLINE, async {
+        while !store.snapshot_path().exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let first = store.load().unwrap().unwrap().world.tick();
+    assert!(first.0 > 1);
+    shutdown.send(true).unwrap();
+    let summary = timeout(DEADLINE, task).await.unwrap().unwrap();
+    assert!(summary.save_error.is_none());
+    assert_eq!(summary.final_tick.0, summary.stats.ticks_executed + 1);
+    assert!(summary.final_tick >= first);
+    assert_eq!(
+        store.load().unwrap().unwrap().world.tick(),
+        summary.final_tick
+    );
+}
+
+#[tokio::test]
+async fn corrupt_snapshot_blocks_engine_and_udp_startup_without_overwrite() {
+    let dir = TestDir::new();
+    let path = WorldStore::new(&dir.0).snapshot_path();
+    std::fs::write(&path, b"corrupt").unwrap();
+    let config = || ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    };
+    assert!(matches!(
+        ServerEngine::new(config()),
+        Err(ServerError::Storage(StorageError::InvalidLength))
+    ));
+    assert!(matches!(
+        BoundServer::bind(config()).await,
+        Err(ServerError::Storage(StorageError::InvalidLength))
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), b"corrupt");
+}
+
+#[test]
+fn startup_rejects_a_save_directory_belonging_to_another_world() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    store.save(&Default::default(), "another world").unwrap();
+    let config = ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    };
+    assert!(matches!(
+        ServerEngine::new(config),
+        Err(ServerError::Storage(StorageError::InvalidData(_)))
+    ));
+    assert_eq!(store.load().unwrap().unwrap().world_name, "another world");
+}
+
+#[tokio::test]
+async fn shutdown_reports_failed_save() {
+    let dir = TestDir::new();
+    let mut engine = ServerEngine::new(ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    engine.world_mut().advance_tick();
+    std::fs::create_dir(dir.0.join("world.knoxdb.tmp")).unwrap();
+    let (_events, rx) = mpsc::channel(1);
+    let (tx, _commands) = mpsc::channel(1);
+    let (_shutdown, signal) = watch::channel(true);
+    let summary = engine.run(rx, tx, signal).await;
+    assert!(matches!(summary.save_error, Some(StorageError::Io(_))));
 }

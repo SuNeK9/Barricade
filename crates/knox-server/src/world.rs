@@ -1,8 +1,13 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use knox_core::{ChunkCoord, OnlineId, PeerId, ServerTick, SquareCoord, WorldPos};
+use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
+
+#[cfg(test)]
+mod tests;
 
 pub struct ServerClock {
     interval: Interval,
@@ -32,39 +37,233 @@ pub struct PlayerEntity {
     pub loaded_chunks: ChunkInterest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DoorKey {
+    pub square: SquareCoord,
+    pub north: bool,
+}
+
+impl Ord for DoorKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |d: &Self| (d.square.x, d.square.y, d.square.z, d.north);
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for DoorKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DoorState {
+    pub is_open: bool,
+    pub is_locked: bool,
+    pub revision: u64,
+    pub last_actor: Option<OnlineId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DoorToggleResult {
+    pub key: DoorKey,
+    pub is_open: bool,
+    pub revision: u64,
+    pub notify_players: Vec<OnlineId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContainerKey {
+    PlayerInventory(OnlineId),
+    WorldContainer {
+        square: SquareCoord,
+        index: u16,
+    },
+    GroundSquare(SquareCoord),
+    /// Local profile slot. Snapshots always encode the username instead.
+    OfflinePlayer(usize),
+}
+
+impl Ord for ContainerKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |container: Self| match container {
+            Self::PlayerInventory(id) => (0, i32::from(id.0), 0, 0, 0),
+            Self::WorldContainer { square, index } => {
+                (1, square.x, square.y, square.z, usize::from(index))
+            }
+            Self::GroundSquare(square) => (2, square.x, square.y, square.z, 0),
+            Self::OfflinePlayer(slot) => (3, 0, 0, 0, slot),
+        };
+        key(*self).cmp(&key(*other))
+    }
+}
+
+impl PartialOrd for ContainerKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl ContainerKey {
+    fn validate_destination(
+        self,
+        players: &HashMap<OnlineId, PlayerEntity>,
+    ) -> Result<(), WorldError> {
+        match self {
+            Self::PlayerInventory(id) if !players.contains_key(&id) => {
+                Err(WorldError::UnknownPlayer(id))
+            }
+            Self::OfflinePlayer(_) => Err(WorldError::InventoryUnavailable),
+            Self::GroundSquare(square) | Self::WorldContainer { square, .. }
+                if !SquareCoord::is_valid_z(square.z) =>
+            {
+                Err(WorldError::InvalidSquare(square))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ItemRecord {
+    pub id: ItemId,
+    pub full_type: String,
+    pub condition: u16,
+    pub location: ContainerKey,
+}
+
+impl ItemRecord {
+    pub const DEFAULT_CONDITION: u16 = 100;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ItemTransferResult {
+    pub item_id: ItemId,
+    pub from: ContainerKey,
+    pub to: ContainerKey,
+    pub world_revision: u64,
+}
+
+#[derive(Debug)]
+pub struct PlayerProfile {
+    pub username: String,
+    pub last_pos: WorldPos,
+    pub inventory_items: BTreeSet<ItemId>,
+    pub(crate) offline_key: ContainerKey,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WorldError {
+    #[error("unknown player: {0:?}")]
+    UnknownPlayer(OnlineId),
+    #[error("locked door: {0:?}")]
+    DoorLocked(DoorKey),
+    #[error("invalid square: {0:?}")]
+    InvalidSquare(SquareCoord),
+    #[error("invalid item type")]
+    InvalidItemType,
+    #[error("zero or duplicate item ID: {0:?}")]
+    InvalidItemId(ItemId),
+    #[error("item not found: {0:?}")]
+    ItemNotFound(ItemId),
+    #[error("{item_id:?} is in {actual:?}, expected {expected:?}")]
+    ItemLocationMismatch {
+        item_id: ItemId,
+        expected: ContainerKey,
+        actual: ContainerKey,
+    },
+    #[error("source and destination are the same")]
+    SameContainer,
+    #[error("inventory is offline or belongs to another player")]
+    InventoryUnavailable,
+    #[error("item ID or revision exhausted")]
+    CounterExhausted,
+}
+
 #[derive(Debug)]
 pub struct WorldState {
-    tick: ServerTick,
+    pub(crate) tick: ServerTick,
+    pub(crate) world_revision: u64,
+    pub(crate) next_item_id: u64,
+    pub(crate) dirty: bool,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
+    pub(crate) doors: BTreeMap<DoorKey, DoorState>,
+    pub(crate) profiles: BTreeMap<String, PlayerProfile>,
+    profile_names: Vec<String>,
+    items: BTreeMap<ItemId, ItemRecord>,
+    container_index: BTreeMap<ContainerKey, BTreeSet<ItemId>>,
 }
 
 impl Default for WorldState {
     fn default() -> Self {
         Self {
             tick: ServerTick(0),
+            world_revision: 0,
+            next_item_id: 1,
+            dirty: false,
             players: HashMap::new(),
             chunk_subscribers: HashMap::new(),
+            doors: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            profile_names: Vec::new(),
+            items: BTreeMap::new(),
+            container_index: BTreeMap::new(),
         }
     }
 }
 
-fn valid_pos(pos: WorldPos) -> bool {
+pub(crate) fn valid_pos(pos: WorldPos) -> bool {
     pos.x.is_finite() && pos.y.is_finite() && SquareCoord::is_valid_z(pos.z)
 }
 
 impl WorldState {
+    pub fn world_revision(&self) -> u64 {
+        self.world_revision
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn changed(&mut self) {
+        self.world_revision = self.world_revision.saturating_add(1);
+        self.dirty = true;
+    }
+
     pub fn tick(&self) -> ServerTick {
         self.tick
     }
 
     pub fn advance_tick(&mut self) -> ServerTick {
         self.tick = self.tick.next();
+        self.dirty = true;
         self.tick
     }
 
     pub fn player(&self, id: OnlineId) -> Option<&PlayerEntity> {
         self.players.get(&id)
+    }
+
+    pub fn profile(&self, username: &str) -> Option<&PlayerProfile> {
+        self.profiles.get(username)
+    }
+
+    pub(crate) fn add_profile(&mut self, username: String, last_pos: WorldPos) {
+        let offline_key = ContainerKey::OfflinePlayer(self.profile_names.len());
+        self.profile_names.push(username.clone());
+        self.profiles.insert(
+            username.clone(),
+            PlayerProfile {
+                username,
+                last_pos,
+                inventory_items: BTreeSet::new(),
+                offline_key,
+            },
+        );
     }
 
     pub fn spawn_player(
@@ -74,28 +273,62 @@ impl WorldState {
         username: String,
         pos: WorldPos,
     ) -> bool {
-        if !valid_pos(pos) {
+        if !valid_pos(pos)
+            || username.trim().is_empty()
+            || username.len() > u16::MAX as usize
+            || self.players.contains_key(&online_id)
+            || self
+                .players
+                .values()
+                .any(|player| player.username == username)
+        {
             return false;
         }
-        let Entry::Vacant(slot) = self.players.entry(online_id) else {
-            return false;
+        let pos = if let Some(profile) = self.profile(&username) {
+            let pos = profile.last_pos;
+            self.rebind_inventory(
+                profile.offline_key,
+                ContainerKey::PlayerInventory(online_id),
+            );
+            pos
+        } else {
+            self.add_profile(username.clone(), pos);
+            self.changed();
+            pos
         };
-        slot.insert(PlayerEntity {
+        self.players.insert(
             online_id,
-            peer_id,
-            username,
-            pos,
-            loaded_chunks: HashSet::new(),
-        });
+            PlayerEntity {
+                online_id,
+                peer_id,
+                username,
+                pos,
+                loaded_chunks: HashSet::new(),
+            },
+        );
         true
     }
 
     pub fn despawn_player(&mut self, id: OnlineId) -> Option<PlayerEntity> {
         let player = self.players.remove(&id)?;
+        if let Some(profile) = self.profile(&player.username) {
+            self.rebind_inventory(ContainerKey::PlayerInventory(id), profile.offline_key);
+        }
         for &chunk in &player.loaded_chunks {
             self.unsubscribe(id, chunk);
         }
         Some(player)
+    }
+
+    fn rebind_inventory(&mut self, from: ContainerKey, to: ContainerKey) {
+        if let Some(ids) = self.container_index.remove(&from) {
+            for id in &ids {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.location = to;
+                }
+            }
+            self.container_index.insert(to, ids);
+        }
     }
 
     pub fn update_player_pos(&mut self, id: OnlineId, pos: WorldPos) -> bool {
@@ -105,7 +338,14 @@ impl WorldState {
         if !valid_pos(pos) {
             return false;
         }
-        player.pos = pos;
+        if pos != player.pos {
+            let Some(profile) = self.profiles.get_mut(&player.username) else {
+                return false;
+            };
+            profile.last_pos = pos;
+            player.pos = pos;
+            self.changed();
+        }
         true
     }
 
@@ -140,5 +380,221 @@ impl WorldState {
 
     pub fn subscribers_for_chunk(&self, chunk: ChunkCoord) -> Option<&HashSet<OnlineId>> {
         self.chunk_subscribers.get(&chunk)
+    }
+
+    /// Map registration must not reset a door restored from a snapshot.
+    pub fn register_door(&mut self, key: DoorKey, is_open: bool, is_locked: bool) {
+        if SquareCoord::is_valid_z(key.square.z)
+            && let std::collections::btree_map::Entry::Vacant(slot) = self.doors.entry(key)
+        {
+            slot.insert(DoorState {
+                is_open,
+                is_locked,
+                ..DoorState::default()
+            });
+            self.changed();
+        }
+    }
+
+    pub fn door_state(&self, key: DoorKey) -> Option<&DoorState> {
+        self.doors.get(&key)
+    }
+
+    pub fn toggle_door(
+        &mut self,
+        key: DoorKey,
+        actor: OnlineId,
+    ) -> Result<DoorToggleResult, WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        if !SquareCoord::is_valid_z(key.square.z) {
+            return Err(WorldError::InvalidSquare(key.square));
+        }
+        let mut door = self.door_state(key).copied().unwrap_or_default();
+        if door.is_locked {
+            return Err(WorldError::DoorLocked(key));
+        }
+        door.revision = door
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        door.is_open = !door.is_open;
+        door.last_actor = Some(actor);
+        self.doors.insert(key, door);
+        self.changed();
+        let mut notify_players: Vec<_> = self
+            .subscribers_for_chunk(key.square.chunk_coord())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        notify_players.sort_unstable();
+        Ok(DoorToggleResult {
+            key,
+            is_open: door.is_open,
+            revision: door.revision,
+            notify_players,
+        })
+    }
+
+    pub fn get_item(&self, item_id: ItemId) -> Option<&ItemRecord> {
+        self.items.get(&item_id)
+    }
+
+    pub(crate) fn items(&self) -> impl ExactSizeIterator<Item = &ItemRecord> {
+        self.items.values()
+    }
+
+    pub fn items_in_container(&self, container: ContainerKey) -> Vec<&ItemRecord> {
+        self.container_index
+            .get(&container)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.get_item(*id))
+            .collect()
+    }
+
+    pub(crate) fn inventory_owner(&self, key: ContainerKey) -> Option<&str> {
+        match key {
+            ContainerKey::PlayerInventory(id) => Some(&self.player(id)?.username),
+            ContainerKey::OfflinePlayer(slot) => self.profile_names.get(slot).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    fn inventory_mut(&mut self, location: ContainerKey) -> Option<&mut BTreeSet<ItemId>> {
+        let owner = match location {
+            ContainerKey::PlayerInventory(id) => &self.players.get(&id)?.username,
+            ContainerKey::OfflinePlayer(slot) => self.profile_names.get(slot)?,
+            _ => return None,
+        };
+        Some(&mut self.profiles.get_mut(owner)?.inventory_items)
+    }
+
+    fn index_item(&mut self, id: ItemId, location: ContainerKey) {
+        self.container_index.entry(location).or_default().insert(id);
+        if let Some(inventory) = self.inventory_mut(location) {
+            inventory.insert(id);
+        }
+    }
+
+    pub(crate) fn insert_item(&mut self, item: ItemRecord) -> Result<(), WorldError> {
+        if item.full_type.trim().is_empty() || item.full_type.len() > u16::MAX as usize {
+            return Err(WorldError::InvalidItemType);
+        }
+        if item.id.0 == 0 || self.items.contains_key(&item.id) {
+            return Err(WorldError::InvalidItemId(item.id));
+        }
+        self.index_item(item.id, item.location);
+        self.items.insert(item.id, item);
+        Ok(())
+    }
+
+    pub fn mint_item(
+        &mut self,
+        full_type: impl Into<String>,
+        condition: u16,
+        location: ContainerKey,
+    ) -> Result<ItemId, WorldError> {
+        location.validate_destination(&self.players)?;
+        let id = ItemId(self.next_item_id);
+        let next = id.0.checked_add(1).ok_or(WorldError::CounterExhausted)?;
+        self.insert_item(ItemRecord {
+            id,
+            full_type: full_type.into(),
+            condition,
+            location,
+        })?;
+        self.next_item_id = next;
+        self.changed();
+        Ok(id)
+    }
+
+    pub fn transfer_item(
+        &mut self,
+        item_id: ItemId,
+        expected_from: ContainerKey,
+        to: ContainerKey,
+        actor: OnlineId,
+    ) -> Result<ItemTransferResult, WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let item = self
+            .items
+            .get_mut(&item_id)
+            .ok_or(WorldError::ItemNotFound(item_id))?;
+        let actual = item.location;
+        if actual != expected_from {
+            return Err(WorldError::ItemLocationMismatch {
+                item_id,
+                expected: expected_from,
+                actual,
+            });
+        }
+        if actual == to {
+            return Err(WorldError::SameContainer);
+        }
+        if matches!(actual, ContainerKey::OfflinePlayer(_))
+            || matches!(actual, ContainerKey::PlayerInventory(id) if id != actor)
+        {
+            return Err(WorldError::InventoryUnavailable);
+        }
+        to.validate_destination(&self.players)?;
+        if self.world_revision == u64::MAX {
+            return Err(WorldError::CounterExhausted);
+        }
+
+        // The exclusive world borrow covers the location check and both index updates.
+        let ids = self
+            .container_index
+            .get_mut(&actual)
+            .ok_or(WorldError::ItemNotFound(item_id))?;
+        if !ids.remove(&item_id) {
+            return Err(WorldError::ItemNotFound(item_id));
+        }
+        if ids.is_empty() {
+            self.container_index.remove(&actual);
+        }
+        item.location = to;
+        if let Some(inventory) = self.inventory_mut(actual) {
+            inventory.remove(&item_id);
+        }
+        self.index_item(item_id, to);
+        self.changed();
+        Ok(ItemTransferResult {
+            item_id,
+            from: actual,
+            to,
+            world_revision: self.world_revision,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn assert_invariants(&self) {
+        let mut seen = BTreeSet::new();
+        for (&key, ids) in &self.container_index {
+            assert!(!ids.is_empty());
+            for &id in ids {
+                assert!(seen.insert(id));
+                assert_eq!(self.items[&id].id, id);
+                assert_eq!(self.items[&id].location, key);
+                assert!(id.0 > 0 && id.0 < self.next_item_id);
+            }
+            if matches!(
+                key,
+                ContainerKey::PlayerInventory(_) | ContainerKey::OfflinePlayer(_)
+            ) {
+                let owner = self.inventory_owner(key).unwrap();
+                assert_eq!(&self.profiles[owner].inventory_items, ids);
+            }
+        }
+        assert_eq!(seen.len(), self.items().len());
+        for (name, profile) in &self.profiles {
+            assert_eq!(name, &profile.username);
+            for id in &profile.inventory_items {
+                assert_eq!(
+                    self.inventory_owner(self.items[id].location),
+                    Some(name.as_str())
+                );
+            }
+        }
     }
 }

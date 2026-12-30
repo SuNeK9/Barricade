@@ -1,0 +1,150 @@
+use super::*;
+use crate::common::TestDir;
+use crate::world::ContainerKey;
+use knox_core::SquareCoord;
+
+const SQUARE: SquareCoord = SquareCoord {
+    x: -300,
+    y: 7,
+    z: -2,
+};
+
+#[test]
+fn crc_matches_iso_hdlc_check_value() {
+    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    assert_eq!(crc32(&[]), 0);
+}
+
+#[test]
+fn overwrite_replaces_existing_snapshot_and_recovers_from_stale_temp() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    let ground = ContainerKey::GroundSquare(SQUARE);
+    let chest = ContainerKey::WorldContainer {
+        square: SQUARE,
+        index: 42,
+    };
+    let first = world.mint_item("Base.Axe", 100, ground).unwrap();
+    store.save(&world, "world").unwrap();
+    let tmp = dir.0.join("world.knoxdb.tmp");
+    fs::write(&tmp, b"partial write").unwrap();
+    assert_eq!(store.load().unwrap().unwrap().world.items().len(), 1);
+    let second = world.mint_item("Base.Hammer", 92, chest).unwrap();
+    store.save(&world, "world").unwrap();
+    assert!(!tmp.exists());
+    let world = store.load().unwrap().unwrap().world;
+    assert_eq!(world.get_item(first).unwrap().location, ground);
+    assert_eq!(world.get_item(second).unwrap().location, chest);
+    world.assert_invariants();
+}
+
+#[test]
+fn second_writer_cannot_remove_an_in_progress_temp_file() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let lock = File::create(dir.0.join("world.knoxdb.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let tmp = dir.0.join("world.knoxdb.tmp");
+    fs::write(&tmp, b"active").unwrap();
+    assert!(matches!(
+        store.save(&WorldState::default(), "world"),
+        Err(StorageError::Io(_))
+    ));
+    assert_eq!(fs::read(tmp).unwrap(), b"active");
+    assert!(!store.snapshot_path().exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_denied_replace_preserves_previous_snapshot_and_allows_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    store.save(&world, "world").unwrap();
+    let locked = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(store.snapshot_path())
+        .unwrap();
+    world.advance_tick();
+    assert!(matches!(
+        store.save(&world, "world"),
+        Err(StorageError::Io(_))
+    ));
+    drop(locked);
+    assert!(!dir.0.join("world.knoxdb.tmp").exists());
+    assert_eq!(store.load().unwrap().unwrap().world.tick().0, 0);
+    store.save(&world, "world").unwrap();
+    assert_eq!(store.load().unwrap().unwrap().world.tick().0, 1);
+}
+
+#[test]
+fn rejects_bad_header_lengths_checksum_and_trailing_data() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    store.save(&WorldState::default(), "test").unwrap();
+    let path = store.snapshot_path();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[..16], b"KNOXDB01\0\x01\0\x2a\0\x17\0\0");
+    let reject = |data: &[u8]| {
+        fs::write(&path, data).unwrap();
+        store.load().unwrap_err()
+    };
+    for len in [0, 16, bytes.len() - 1] {
+        assert!(matches!(reject(&bytes[..len]), StorageError::InvalidLength));
+    }
+    let flip = |i| {
+        let mut bad = bytes.clone();
+        bad[i] ^= 0x80;
+        reject(&bad)
+    };
+    assert!(matches!(flip(0), StorageError::BadMagic));
+    assert!(matches!(flip(9), StorageError::UnsupportedVersion(_)));
+    assert!(matches!(flip(13), StorageError::UnsupportedBuild(_)));
+    assert!(matches!(flip(16), StorageError::InvalidLength));
+    assert!(matches!(flip(24), StorageError::ChecksumMismatch));
+    assert!(matches!(
+        reject(&[bytes, vec![1]].concat()),
+        StorageError::InvalidLength
+    ));
+}
+
+#[test]
+fn valid_crc_cannot_hide_duplicate_ids_stale_counter_or_invalid_location() {
+    let dir = TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut world = WorldState::default();
+    for _ in 0..2 {
+        world
+            .mint_item("X", 100, ContainerKey::GroundSquare(SQUARE))
+            .unwrap();
+    }
+    store.save(&world, "w").unwrap();
+    let bytes = fs::read(store.snapshot_path()).unwrap();
+    // Header, length-prefixed "w", clock, revision, counter, three counts.
+    let next = 24 + 3 + 16;
+    let first = next + 8 + 12;
+    let second = first + 8 + 3 + 2 + 1 + 9;
+    for (offset, value) in [
+        (next + 7, 2),
+        (second + 7, 1),
+        (first + 7, 0),
+        (first + 13, 99),
+        (second - 1, 32),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        let crc = crc32(&bad[24..]);
+        bad[20..24].copy_from_slice(&crc.to_be_bytes());
+        fs::write(store.snapshot_path(), bad).unwrap();
+        assert!(
+            matches!(
+                store.load(),
+                Err(StorageError::InvalidData(_) | StorageError::World(_))
+            ),
+            "offset {offset}"
+        );
+    }
+}
