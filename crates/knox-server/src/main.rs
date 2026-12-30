@@ -22,9 +22,12 @@ struct Cli {
     /// Override the configured bind address.
     #[arg(long, value_name = "ADDR")]
     bind: Option<SocketAddr>,
-    /// Load vanilla item names from PATH/media/scripts.
+    /// Load the vanilla Muldraugh map, spawnpoints and item catalog.
     #[arg(long, value_name = "PATH")]
     game_dir: Option<PathBuf>,
+    /// Override the directory for world.knoxdb.
+    #[arg(long, value_name = "PATH")]
+    save_dir: Option<PathBuf>,
     /// Set a tracing filter, e.g. info,knox_server=debug.
     #[arg(long, value_name = "FILTER", default_value = "info")]
     log_level: String,
@@ -40,6 +43,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
+    }
+    if let Some(path) = cli.save_dir {
+        config.save_dir = path;
     }
     let bound = BoundServer::bind(config).await?;
     info!(build = %TARGET_BUILD, local_addr = %bound.local_addr(), "knox-server listening on UDP");

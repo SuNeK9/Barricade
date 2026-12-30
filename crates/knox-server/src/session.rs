@@ -45,6 +45,7 @@ pub struct PeerSession {
     pub state: SessionState,
     pub(crate) loading: LoadingStage,
     pub(crate) appearance: Option<CreatePlayerResponse>,
+    pub(crate) awaiting_initial_grid: bool,
     pub username: Option<String>,
     pub connected_at_tick: ServerTick,
     pub last_activity_tick: ServerTick,
@@ -53,18 +54,11 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
-    pub(crate) fn spawn_pos(&self, world: &crate::world::WorldState) -> WorldPos {
+    pub(crate) fn spawn_pos(&self, world: &crate::world::WorldState, spawn: WorldPos) -> WorldPos {
         self.username
             .as_deref()
             .and_then(|name| world.profile(name))
-            .map_or(
-                WorldPos {
-                    x: 10695.5,
-                    y: 9383.5,
-                    z: 0,
-                },
-                |profile| profile.last_pos,
-            )
+            .map_or(spawn, |profile| profile.last_pos)
     }
 }
 
@@ -105,6 +99,7 @@ impl SessionManager {
             state: SessionState::Handshaking,
             loading: LoadingStage::Profile,
             appearance: None,
+            awaiting_initial_grid: true,
             username: None,
             connected_at_tick: tick,
             last_activity_tick: tick,

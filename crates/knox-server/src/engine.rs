@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use knox_core::{OnlineId, PeerId, ServerTick};
+use knox_core::{OnlineId, PeerId, ServerTick, WorldPos};
 use knox_protocol::{IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError, WireEnvelope};
 use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
 use tokio::sync::{mpsc, watch};
@@ -11,7 +11,7 @@ use tokio::time;
 use tracing::{debug, error, info};
 
 use crate::ServerError;
-use crate::chunks::ChunkProvider;
+use crate::chunks::{ChunkProvider, FlatWorldChunkProvider, NativeMapChunkProvider};
 use crate::config::ServerConfig;
 use crate::protocol_handler::{DispatchError, ProtocolHandler};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
@@ -78,9 +78,24 @@ impl ServerEngine {
             }
             None => WorldState::default(),
         };
+        let (chunks, spawn): (Box<dyn ChunkProvider>, _) = if let Some(root) = &config.game_dir {
+            let map = NativeMapChunkProvider::from_game_dir(root, "Muldraugh, KY")?;
+            let spawn = map.spawn(root)?;
+            info!(?spawn, "Muldraugh spawn");
+            (Box::new(map), spawn)
+        } else {
+            (
+                Box::new(FlatWorldChunkProvider),
+                WorldPos {
+                    x: 10695.5,
+                    y: 9383.5,
+                    z: 0,
+                },
+            )
+        };
         Ok(Self {
             registry: PacketRegistry::build_42_23_default(!config.strict_unknown_packets),
-            protocol: ProtocolHandler::new(&config)?,
+            protocol: ProtocolHandler::new(&config, chunks, spawn)?,
             sessions: SessionManager::new(config.max_players)?,
             config,
             world,

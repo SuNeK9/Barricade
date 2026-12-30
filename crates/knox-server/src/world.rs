@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use knox_core::{ChunkCoord, OnlineId, PeerId, ServerTick, SquareCoord, WorldPos};
+use knox_formats::{ExtractedContainer, ExtractedDoor};
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
@@ -127,6 +128,14 @@ impl PartialOrd for ContainerKey {
 }
 
 impl ContainerKey {
+    pub(crate) fn object(square: SquareCoord, object: u8, slot: u8) -> Self {
+        // Preserve the v1 object index for primary containers.
+        Self::WorldContainer {
+            square,
+            index: u16::from_le_bytes([object, slot]),
+        }
+    }
+
     fn validate_destination(
         self,
         players: &HashMap<OnlineId, PlayerEntity>,
@@ -210,6 +219,8 @@ pub struct WorldState {
     pub(crate) dirty: bool,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
+    registered_chunks: HashSet<ChunkCoord>,
+    containers: HashMap<ContainerKey, String>,
     pub(crate) doors: BTreeMap<DoorKey, DoorState>,
     pub(crate) profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
@@ -226,6 +237,8 @@ impl Default for WorldState {
             dirty: false,
             players: HashMap::new(),
             chunk_subscribers: HashMap::new(),
+            registered_chunks: HashSet::new(),
+            containers: HashMap::new(),
             doors: BTreeMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
@@ -419,6 +432,71 @@ impl WorldState {
 
     pub fn subscribers_for_chunk(&self, chunk: ChunkCoord) -> Option<&HashSet<OnlineId>> {
         self.chunk_subscribers.get(&chunk)
+    }
+
+    pub(crate) fn register_chunk(
+        &mut self,
+        coord: ChunkCoord,
+        doors: Vec<ExtractedDoor>,
+        containers: Vec<ExtractedContainer>,
+        spawn: WorldPos,
+    ) -> Result<(), WorldError> {
+        // Arbitrary out-of-map requests must not grow the registration set.
+        if (doors.is_empty() && containers.is_empty()) || !self.registered_chunks.insert(coord) {
+            return Ok(());
+        }
+        for door in doors {
+            if let Ok(index) = u8::try_from(door.obj_index) {
+                let key = DoorKey {
+                    square: door.square,
+                    north: door.north,
+                };
+                self.register_door_object(key, index, false, false);
+            }
+        }
+        let origin = SquareCoord {
+            x: spawn.x.floor() as i32,
+            y: spawn.y.floor() as i32,
+            z: spawn.z,
+        };
+        let mut nearest = None;
+        for container in containers {
+            let (Ok(object), Ok(slot)) = (
+                u8::try_from(container.obj_index),
+                u8::try_from(container.index),
+            ) else {
+                continue;
+            };
+            let square = container.square;
+            let key = ContainerKey::object(square, object, slot);
+            self.containers.insert(key, container.container_type);
+            if square.z == origin.z && square.chunk_coord() == origin.chunk_coord() {
+                let distance =
+                    square.x.abs_diff(origin.x).pow(2) + square.y.abs_diff(origin.y).pow(2);
+                if nearest.is_none_or(|best| (distance, key) < best) {
+                    nearest = Some((distance, key));
+                }
+            }
+        }
+        if self.next_item_id == 1
+            && self.items.is_empty()
+            && let Some((_, key)) = nearest
+        {
+            for name in ["Base.Axe", "Base.Bandage"] {
+                self.mint_item(name, ItemRecord::DEFAULT_CONDITION, key)?;
+            }
+            tracing::info!(?key, "seeded starter items");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn known_container(&self, key: ContainerKey) -> bool {
+        // Synthetic and pre-map saves can already contain items in a world container.
+        self.containers.contains_key(&key) || self.container_index.contains_key(&key)
+    }
+
+    pub(crate) fn occupied_containers(&self) -> impl Iterator<Item = ContainerKey> + '_ {
+        self.container_index.keys().copied()
     }
 
     /// Map registration must not reset a door restored from a snapshot.

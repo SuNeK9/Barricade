@@ -305,6 +305,8 @@ fn milestone_packets_require_the_right_phase_and_direction() {
         (5, 813),
         (6, 2),
         (41, 804),
+        (42, 56),
+        (134, 16), // First furniture request precedes PlayerConnect in Muldraugh.
         (187, 0),
         (209, 13),
         (210, 5),
@@ -335,7 +337,6 @@ fn milestone_packets_require_the_right_phase_and_direction() {
         (120, 30),
         (121, 4),
         (122, 126),
-        (134, 16),
         (177, 24),
         (197, 77),
         (198, 537),

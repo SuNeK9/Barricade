@@ -21,7 +21,9 @@ Discovery mode logs unknown `0x86` IDs, lengths and up to 16 payload bytes at `i
 
 ## Milestone 1: share a persistent world
 
+- [x] TZ-09/09B: merge the native map loader, tile definitions, interactive v253 serialization, RakNet burst handling and shutdown flush into `main` (`4976746`).
 - [x] TZ-10: stream v253 chunks, spawn clothed characters, announce players in both directions, relay movement with server-assigned IDs, and handle single doors and single-item transfers. The server updates a 13×13 subscription grid as players cross chunk boundaries.
+- [x] TZ-11: integrate native Muldraugh, register doors and furniture compartments, seed starter items once and restore world and profile state on reconnect. Live verification limits are listed below.
 
 An offline replay of `1798593222_b4223_m1_flow.knoxcap` reproduced 2,391 Phase 2 and 633 Phase 3 messages byte for byte. The door count includes 79 single-door `0x00c5` messages. Garage groups and other object types have different layouts. The capture has no rejection samples. The UDP tests exercise both rejection formats.
 
@@ -31,7 +33,7 @@ Snapshot v2 stores each door's object index. The reader accepts v1 and assigns i
 
 `milestone_shared_world_race_and_restart_over_udp` starts two clients against a seeded `BoundServer`. Both see one door open. One pickup succeeds and the other receives `Reject`. After a graceful restart the test checks the door, positions and inventory over UDP, then transfers the recovered item through the ground to the other player. A separate test delays ACKs across 676 reliable chunk parts, exceeding the RakNet send window of 512.
 
-### Direct stock client test, 2026-12-30
+### TZ-10 flat terrain test, 2026-12-30
 
 Two stock `42.23.0 bda9fe80f6` clients used `-nosteam`, separate temporary caches and a direct connection to `knox-server` at `127.0.0.1:16471`. The Rust server loaded 5,093 items from `--game-dir`. No proxy or Java server ran in the connection path. Both clients logged `WorldStreamer.isBusy() loop end`, `Player data received from the server`, `game loading took 6 seconds`, `STATE: exit zombie.gameStates.GameLoadingState` and `ReceivePlayerConnect` (MTU 1400).
 
@@ -42,12 +44,26 @@ Two stock `42.23.0 bda9fe80f6` clients used `-nosteam`, separate temporary cache
 
 Each client received 169 initial chunks in batches of 40, 40, 40, 40 and 9. Both spawned at `(10695.5, 9383.5, 0)`, saw the other character move and walked on the visible surface. The server accepted `ScoreboardUpdate` and `SyncPerks` before `PlayerConnect` on both connections. Neither client logged a Java exception or crashed. Each console recorded 49 warnings, 57 Lua `WARN:MISSING` settings messages and 14 error-level messages about fonts, fluid names, a recipe icon and map metadata. The server logged no malformed or rejected packets in this run. Both peers timed out after the test processes stopped.
 
-`FlatWorldChunkProvider` keeps `floors_exterior_natural_01_0` as the walkable base. The stock texture pack has no image for `_0`, so the second object draws `_17`. TZ-11 can replace the provider with `BoundServer::set_chunk_provider` and register native door indices through `WorldState::register_door_object`. The flat world has no buildings or seeded loot.
+### TZ-11 native Muldraugh, 2026-12-30
+
+`--game-dir` loads 516 tilesheets, 60,779 sprites and 5,093 items from the stock installation. The server advertises the verified `unemployed` point from `Muldraugh, KY/spawnpoints.lua` at `(10695.5, 9383.5, 0)`. With no game directory or a missing map cell, the server streams flat terrain. A corrupt cell fails the request.
+
+The first load of the spawn chunk places `Base.Axe` (ID 1) and `Base.Bandage` (ID 2) in the nightstand at `(10694, 9382, 0)`, object 4, compartment 0. Seeding requires an empty item table and `next_item_id == 1`. Map registration preserves saved door revisions. `PlayerConnect` restores the owner's items via `0x007d` and sends subscribed door and item state. The first matching full-grid `0x00d8` skips duplicate additions. Later requests and streamed chunks refresh the requested area.
+
+Two stock `42.23.0 bda9fe80f6` clients with separate temporary caches connected directly to `127.0.0.1:16491` using `-nosteam`. Both entered the furnished house at 02:52:07–08 UTC wearing five items each. Each received 169 chunks in 382 parts and sent 164 applied movement updates. The local v253 test verified 57 doors, 243 containers, 76 windows and 50 trees in that grid. At 02:52:19.379 UTC the Windows debug server's working set was **44,875,776 bytes (44.875776 MB, 42.796875 MiB)** with both players in world. Private bytes were 40,660,992. No Java server or proxy ran.
+
+`alice1` took both items, returned the axe to the drawer, and `alice2` took it. At 02:52:32 UTC `ISOpenCloseDoor` opened the north door at `(10695, 9381, 0)`, object 4, for both players. Ctrl+C saved tick 2860 with 64 doors, two profiles, two items and next ID 3. Shutdown reported zero unsent commands and no save error. The same `--save-dir` reloaded on the same port. Both returning profiles received `0x00c5` and one private `0x007d`. The clients showed the open door, one bandage for `alice1` and one Firefighter Axe for `alice2`.
+
+Each client logged 49 warnings, 57 missing Lua settings and 14 error-level entries for fonts, fluid names, a recipe icon and map metadata. Neither client logged a Java exception, duplicate item ID or JVM crash in the transfer and reconnect checks. Earlier trials exposed a missing weapon mask, repeated inventory additions and a pre-connect `0x0086`; the subsequent live runs verified those fixes.
+
+The transfer run also exposed one unknown `0x002a` cancellation and one unsupported `0x09` ground drop. The updated codec and localhost UDP tests cover cancellation, ground drop, pickup by the other player, stale pickup rejection and restart. Stock ground rendering and a final live run with zero unknown or rejected packets remain unverified. An earlier exploratory run logged `0x0010` during wall climbing. Equipment actions remain unsupported.
 
 ### Two-client live sign-off
 
 - [x] Connect two unmodified 42.23 clients to the same Knoxframe world.
 - [x] Verify that each player sees the other move.
-- [ ] Open a shared door and verify its state on both clients.
-- [ ] Transfer one item exactly once. Confirm that only the recipient holds it.
-- [ ] Restart the server and reconnect both clients. Verify the door state and item ownership again.
+- [x] Spawn clothed in a real Muldraugh house.
+- [x] Open a shared door and verify its state on both clients.
+- [x] Transfer the axe through a drawer and confirm sole ownership. The competing pickup and `Reject` were tested over localhost UDP.
+- [x] Restart the server and reconnect both profiles. Verify the door state and item ownership again.
+- [ ] Confirm `0x09` ground drop and pickup in the stock UI and repeat the packet check on the final build.

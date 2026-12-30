@@ -140,6 +140,22 @@ async fn login_rejects_invalid_names_and_builds_without_bootstrap() {
 }
 
 #[tokio::test]
+async fn stock_client_without_voice_starts_with_login() {
+    let dir = TestDir::new();
+    let engine = ServerEngine::new(ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let (summary, mut commands) =
+        replay(engine, vec![connect(1), login(1, "alice", "42.23.0")]).await;
+    assert_eq!(summary.stats.malformed_packets, 0);
+    assert!(
+        matches!(commands.recv().await, Some(ServerCommand::Send(packet)) if packet.payload.starts_with(&[134, 0, 117]))
+    );
+}
+
+#[tokio::test]
 async fn login_order_and_direction_are_enforced_before_dispatch() {
     let dir = TestDir::new();
     let engine = ServerEngine::new(ServerConfig {
@@ -151,7 +167,7 @@ async fn login_order_and_direction_are_enforced_before_dispatch() {
         engine,
         vec![
             connect(1),
-            login(1, "alice", "42.23.0"),
+            payload(1, &[134, 0, 43, 1, 1]),
             payload(1, &[134, 0, 4, 0]),
             payload(1, &[134, 0, 2]),
         ],
@@ -198,8 +214,8 @@ async fn loading_rejects_repeated_login_and_skipped_stages() {
     assert_eq!(clocks, 1);
 }
 
-#[tokio::test]
-async fn catalog_is_loaded_once_and_disconnect_releases_the_name() {
+#[test]
+fn configured_game_directory_requires_native_map_data() {
     let dir = TestDir::new();
     let scripts = dir.0.join("media/scripts");
     std::fs::create_dir_all(&scripts).unwrap();
@@ -208,13 +224,22 @@ async fn catalog_is_loaded_once_and_disconnect_releases_the_name() {
         "module Base { item SyntheticItem { Weight = 1, } }",
     )
     .unwrap();
-    let engine = ServerEngine::new(ServerConfig {
+    let result = ServerEngine::new(ServerConfig {
         game_dir: Some(dir.0.clone()),
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    });
+    assert!(matches!(result, Err(ServerError::Catalog(_))));
+}
+
+#[tokio::test]
+async fn disconnect_releases_the_name() {
+    let dir = TestDir::new();
+    let engine = ServerEngine::new(ServerConfig {
         save_dir: dir.0.clone(),
         ..ServerConfig::default()
     })
     .unwrap();
-    std::fs::remove_file(scripts.join("items.txt")).unwrap();
     let (summary, mut commands) = replay(
         engine,
         vec![
@@ -239,7 +264,7 @@ async fn catalog_is_loaded_once_and_disconnect_releases_the_name() {
         }
     }
     let details = WorldDataChunk::reassemble(&parts).unwrap();
-    assert!(details.windows(13).any(|s| s == b"SyntheticItem"));
+    assert!(details.windows(7).any(|s| s == b"Bandage"));
 }
 
 #[tokio::test]

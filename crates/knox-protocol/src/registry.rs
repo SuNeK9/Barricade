@@ -116,6 +116,13 @@ impl PacketRegistry {
                 4 + 169 * 20,
                 16,
             ),
+            (
+                CANCEL_ZIP_LIST,
+                "CancelZipList",
+                ClientToServerOnly,
+                4 + 169 * 4,
+                1,
+            ),
             (SENT_CHUNK, "SentChunk", ServerToClientOnly, 1024, 1),
             (
                 ISO_REGION_SERVER,
@@ -245,6 +252,7 @@ impl PacketRegistry {
                 | FISHING_DATA
                 | RADIO_SERVER_DATA
                 | REQUEST_ZIP_LIST
+                | CANCEL_ZIP_LIST
                 | SENT_CHUNK
                 | ISO_REGION_SERVER
                 | GLOBAL_OBJECTS
@@ -253,6 +261,7 @@ impl PacketRegistry {
                 | SCOREBOARD_UPDATE
                 | SYNC_PERKS
                 | SYNC_EQUIPPED_RADIO_FREQ
+                | REQUEST_ITEMS_FOR_CONTAINER
                 | CHUNK_OBJECT_STATE_REQUEST
                 | SERVER_MAP
                 | META_DATA

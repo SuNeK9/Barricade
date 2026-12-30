@@ -11,6 +11,7 @@ const MAX_ITEMS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContainerId {
+    Ground(SquareCoord),
     Floor {
         square: SquareCoord,
         object_index: i16,
@@ -27,6 +28,7 @@ impl ContainerId {
     fn validate(self) -> Result<(), ProtocolError> {
         let valid = match self {
             Self::PlayerInventory(id) => id >= 0,
+            Self::Ground(square) => SquareCoord::is_valid_z(square.z),
             Self::Floor {
                 square,
                 object_index,
@@ -46,22 +48,24 @@ impl ContainerId {
 
     fn read_kind(kind: u8, r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let container = match kind {
-            1 | 4 => {
+            1 | 4 | 9 => {
                 let square = SquareCoord {
                     x: r.read_i32_be()?,
                     y: r.read_i32_be()?,
                     z: r.read_i8()?,
                 };
-                let object_index = r.read_i16_be()?;
-                if kind == 1 {
+                if kind == 9 {
+                    require(r.read_u8()? == 0, "ground flags")?;
+                    Self::Ground(square)
+                } else if kind == 1 {
                     Self::Floor {
                         square,
-                        object_index,
+                        object_index: r.read_i16_be()?,
                     }
                 } else {
                     Self::ObjectContainer {
                         square,
-                        object_index,
+                        object_index: r.read_i16_be()?,
                         container_index: r.read_i16_be()?,
                     }
                 }
@@ -80,24 +84,23 @@ impl ContainerId {
                 w.write_u8(7);
                 w.write_i16_be(id);
             }
-            Self::Floor {
-                square,
-                object_index,
-            }
-            | Self::ObjectContainer {
-                square,
-                object_index,
-                ..
-            } => {
-                w.write_u8(if matches!(self, Self::Floor { .. }) {
-                    1
-                } else {
-                    4
-                });
+            Self::Ground(square)
+            | Self::Floor { square, .. }
+            | Self::ObjectContainer { square, .. } => {
+                let (kind, object) = match self {
+                    Self::Floor { object_index, .. } => (1, Some(object_index)),
+                    Self::ObjectContainer { object_index, .. } => (4, Some(object_index)),
+                    _ => (9, None),
+                };
+                w.write_u8(kind);
                 w.write_i32_be(square.x);
                 w.write_i32_be(square.y);
                 w.write_i8(square.z);
-                w.write_i16_be(object_index);
+                if let Some(index) = object {
+                    w.write_i16_be(index);
+                } else {
+                    w.write_u8(0);
+                }
                 if let Self::ObjectContainer {
                     container_index, ..
                 } = self
@@ -329,10 +332,22 @@ pub struct InventoryItem {
 }
 
 impl InventoryItem {
+    /// HandWeapon.load reads its own 32-bit property mask after InventoryItem.
+    pub fn hand_weapon(item_id: i32, registry_id: i16, condition: Option<u8>) -> Self {
+        Self::minimal(item_id, registry_id, condition, true)
+    }
+
     pub fn new(item_id: i32, registry_id: i16, condition: Option<u8>) -> Self {
-        let mut fields = PacketWriter::with_capacity(8);
+        Self::minimal(item_id, registry_id, condition, false)
+    }
+
+    fn minimal(item_id: i32, registry_id: i16, condition: Option<u8>, weapon: bool) -> Self {
+        let mut fields = PacketWriter::with_capacity(12);
         fields.write_u32_be(0x0200_2000); // minimal secondary flags, world version 253
         fields.write_u32_be(0);
+        if weapon {
+            fields.write_u32_be(0);
+        }
         Self {
             item_id,
             registry_id,
@@ -482,6 +497,51 @@ mod tests {
             let mut body = [&[0, 0][..], &OBJECT].concat();
             body[i] = bad;
             assert!(RequestItemsForContainerPacket::decode(&body).is_err());
+        }
+    }
+
+    #[test]
+    fn stock_ground_drop_and_pickup_use_tag_09_without_an_object_index() {
+        let body = [
+            1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 7, 0, 0, 9, 0, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0,
+        ];
+        let packet = check(&body, ItemTransactionPacket::decode);
+        assert_eq!(packet.encode().unwrap().payload.as_ref(), body);
+        let inventory = ContainerId::PlayerInventory(0);
+        let ground = ContainerId::Ground(SquareCoord { x: 42, y: 9, z: 0 });
+        let pickup = [&body[..12], &body[15..26], &body[12..15], &[0]].concat();
+        for (request, source, destination) in [
+            (packet, inventory, ground),
+            (
+                check(&pickup, ItemTransactionPacket::decode),
+                ground,
+                inventory,
+            ),
+        ] {
+            assert_eq!(
+                request,
+                ItemTransactionPacket::Request(ItemTransfer {
+                    transaction_id: 1,
+                    player_id: 0,
+                    item_id: 2,
+                    source,
+                    destination
+                })
+            );
+        }
+        assert_eq!(
+            ItemTransactionPacket::decode(&pickup)
+                .unwrap()
+                .encode()
+                .unwrap()
+                .payload
+                .as_ref(),
+            pickup
+        );
+        for i in [24, 25] {
+            let mut bad = body;
+            bad[i] = 32;
+            assert!(ItemTransactionPacket::decode(&bad).is_err());
         }
     }
 

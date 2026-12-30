@@ -20,6 +20,7 @@ pub mod packet_id {
     pub const SERVER_MAP: PacketId = PacketId(39);
     pub const SENT_CHUNK: PacketId = PacketId(40);
     pub const REQUEST_ZIP_LIST: PacketId = PacketId(41);
+    pub const CANCEL_ZIP_LIST: PacketId = PacketId(42);
     pub const REQUEST_DATA: PacketId = PacketId(43);
     pub const ZOMBIE_REQUEST: PacketId = PacketId(51);
     pub const STATE: PacketId = PacketId(87);

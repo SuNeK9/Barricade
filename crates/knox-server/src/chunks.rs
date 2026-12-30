@@ -1,12 +1,137 @@
-use std::sync::LazyLock;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
-use knox_core::{CHUNK_SIZE_SQUARES, ChunkCoord};
+use knox_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
+use knox_formats::{
+    ExtractedContainer, ExtractedDoor, FormatError, NativeMapLoader, SynthesizedChunk,
+    load_spawnpoints_file,
+};
+use tracing::{debug, info, warn};
 
 use crate::storage::crc32;
+
+#[derive(Debug)]
+pub struct LoadedChunk {
+    pub wire_bytes: Vec<u8>,
+    pub doors: Vec<ExtractedDoor>,
+    pub containers: Vec<ExtractedContainer>,
+}
 
 pub trait ChunkProvider: Send + Sync {
     /// One complete zlib stream, before splitting it into SentChunk packets.
     fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>>;
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        Some(LoadedChunk {
+            wire_bytes: self.get_chunk_wire_bytes(coord)?,
+            doors: Vec::new(),
+            containers: Vec::new(),
+        })
+    }
+}
+
+pub struct NativeMapChunkProvider {
+    loader: Mutex<NativeMapLoader>,
+}
+
+impl NativeMapChunkProvider {
+    pub fn from_game_dir(game_dir: &Path, map_name: &str) -> Result<Self, FormatError> {
+        let loader = NativeMapLoader::from_game_dir(game_dir, map_name)?;
+        if let Some(tiles) = loader.tile_defs() {
+            info!(
+                map_name,
+                tilesets = tiles.tileset_count(),
+                sprites = tiles.len(),
+                "loaded native map"
+            );
+        }
+        Ok(Self {
+            loader: Mutex::new(loader),
+        })
+    }
+
+    /// The stock 42.23 bedroom has a clear path north to a door and an east-facing nightstand.
+    pub fn spawn(&self, game_dir: &Path) -> Result<WorldPos, FormatError> {
+        let points =
+            load_spawnpoints_file(&game_dir.join("media/maps/Muldraugh, KY/spawnpoints.lua"))?;
+        let square = SquareCoord {
+            x: 10695,
+            y: 9383,
+            z: 0,
+        };
+        let invalid = || FormatError::InvalidLayout {
+            context: "Muldraugh spawn",
+            message: "expected the stock bedroom spawn, door and nightstand".into(),
+        };
+        let pos = points
+            .get("unemployed")
+            .ok_or_else(invalid)?
+            .iter()
+            .map(knox_formats::SpawnPoint::to_world_pos)
+            .find(|p| (p.x, p.y, p.z) == (square.x as f32 + 0.5, square.y as f32 + 0.5, square.z))
+            .ok_or_else(invalid)?;
+        let chunk = self
+            .native_chunk(square.chunk_coord())?
+            .ok_or_else(invalid)?;
+        let door = SquareCoord {
+            y: square.y - 2,
+            ..square
+        };
+        let table = SquareCoord {
+            x: square.x - 1,
+            y: square.y - 1,
+            ..square
+        };
+        if !chunk.doors.iter().any(|d| d.square == door && d.north)
+            || !chunk
+                .containers
+                .iter()
+                .any(|c| c.square == table && c.container_type == "sidetable")
+        {
+            return Err(invalid());
+        }
+        Ok(pos)
+    }
+
+    fn native_chunk(&self, coord: ChunkCoord) -> Result<Option<SynthesizedChunk>, FormatError> {
+        self.loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?
+            .load_chunk(coord)
+    }
+}
+
+impl ChunkProvider for NativeMapChunkProvider {
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        self.load_chunk(coord).map(|chunk| chunk.wire_bytes)
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        match self.native_chunk(coord) {
+            Ok(Some(chunk)) => {
+                debug!(
+                    ?coord,
+                    bytes = chunk.wire_compressed.len(),
+                    doors = chunk.doors.len(),
+                    containers = chunk.containers.len(),
+                    "loaded native chunk"
+                );
+                Some(LoadedChunk {
+                    wire_bytes: chunk.wire_compressed,
+                    doors: chunk.doors,
+                    containers: chunk.containers,
+                })
+            }
+            Ok(None) => {
+                debug!(?coord, "missing map cell, using flat terrain");
+                FlatWorldChunkProvider.load_chunk(coord)
+            }
+            Err(error) => {
+                warn!(?coord, %error, "failed to load native chunk");
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -75,6 +200,110 @@ fn flat_chunk() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_cells_fall_back_to_flat_terrain() {
+        let dir = crate::common::TestDir::new();
+        let native = NativeMapChunkProvider {
+            loader: Mutex::new(NativeMapLoader::new(dir.0.clone())),
+        };
+        let missing = ChunkCoord { x: -1, y: -1 };
+        let loaded = native.load_chunk(missing).unwrap();
+        assert_eq!(loaded.wire_bytes, chunk(-1, -1));
+        assert!(loaded.doors.is_empty() && loaded.containers.is_empty());
+        assert_eq!(
+            native.get_chunk_wire_bytes(missing),
+            Some(loaded.wire_bytes)
+        );
+
+        std::fs::write(dir.0.join("0_0.lotheader"), b"corrupt").unwrap();
+        std::fs::write(dir.0.join("world_0_0.lotpack"), b"corrupt").unwrap();
+        assert!(native.load_chunk(ChunkCoord { x: 0, y: 0 }).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local Project Zomboid 42.23.0"]
+    fn muldraugh_spawn_and_neighborhood() {
+        use knox_formats::{
+            decode_zlib_stored, parse_lotheader_full, parse_lotpack_chunk, verify_iso_chunk_42_23,
+        };
+        let game = std::env::var_os("PZ_GAME_DIR").map_or_else(
+            || std::path::PathBuf::from(r"G:\SteamLibrary\steamapps\common\ProjectZomboid"),
+            std::path::PathBuf::from,
+        );
+        let native = NativeMapChunkProvider::from_game_dir(&game, "Muldraugh, KY").unwrap();
+        let pos = native.spawn(&game).unwrap();
+        assert_eq!((pos.x, pos.y, pos.z), (10695.5, 9383.5, 0));
+        let center = ChunkCoord { x: 1336, y: 1172 };
+        let spawn = native.load_chunk(center).unwrap();
+        let door = spawn
+            .doors
+            .iter()
+            .find(|d| (d.square.x, d.square.y, d.square.z) == (10695, 9381, 0))
+            .unwrap();
+        assert!(door.north && door.obj_index == 4);
+        let mut nearby = spawn.containers.iter().filter(|c| {
+            let s = c.square;
+            s.z == 0 && (s.x - 10695).pow(2) + (s.y - 9383).pow(2) <= 2
+        });
+        let table = nearby.next().unwrap();
+        assert!(nearby.next().is_none());
+        assert_eq!((table.square.x, table.square.y), (10694, 9382));
+        assert_eq!((table.obj_index, table.index), (4, 0));
+        assert_eq!(table.container_type, "sidetable");
+
+        let dir = game.join("media/maps/Muldraugh, KY");
+        let header =
+            parse_lotheader_full(&std::fs::read(dir.join("41_36.lotheader")).unwrap()).unwrap();
+        let pack = std::fs::read(dir.join("world_41_36.lotpack")).unwrap();
+        let tiles = parse_lotpack_chunk(&pack, &header, 24, 20).unwrap();
+        {
+            let loader = native.loader.lock().unwrap();
+            let defs = loader.tile_defs().unwrap();
+            assert!(!defs.get_by_name(&door.sprite_name).unwrap().is_door_locked);
+            // From the spawn (7, 7), one step north reaches both the door and the nightstand.
+            for y in [7, 6] {
+                let square = tiles
+                    .squares
+                    .iter()
+                    .find(|s| (s.local_x, s.local_y, s.z) == (7, y, 0))
+                    .unwrap();
+                assert_eq!(square.tile_indices.len(), 1);
+                let name = &header.tile_names[square.tile_indices[0]];
+                assert!(defs.get_by_name(name).unwrap().is_solid_floor);
+            }
+        }
+
+        let flat = chunk(center.x, center.y);
+        let mut totals = [0; 5];
+        let mut world = crate::world::WorldState::default();
+        for x in center.x - 6..=center.x + 6 {
+            for y in center.y - 6..=center.y + 6 {
+                let coord = ChunkCoord { x, y };
+                let loaded = native.load_chunk(coord).unwrap();
+                assert_ne!(loaded.wire_bytes, flat);
+                let stats =
+                    verify_iso_chunk_42_23(&decode_zlib_stored(&loaded.wire_bytes).unwrap())
+                        .unwrap();
+                assert_eq!(stats.door_count, loaded.doors.len());
+                assert_eq!(stats.container_count, loaded.containers.len());
+                totals[0] += 1;
+                totals[1] += stats.door_count;
+                totals[2] += stats.container_count;
+                totals[3] += stats.window_count;
+                totals[4] += stats.tree_count;
+                world
+                    .register_chunk(coord, loaded.doors, loaded.containers, pos)
+                    .unwrap();
+            }
+        }
+        assert_eq!(totals, [169, 57, 243, 76, 50]); // chunks, doors, containers, windows, trees
+        assert_eq!(world.doors.len(), 57);
+        assert!(world.door_for_object(door.square, 4).is_some());
+        let key = crate::world::ContainerKey::object(table.square, 4, 0);
+        assert!(world.known_container(key));
+        assert_eq!(world.items_in_container(key).len(), 2);
+    }
 
     fn chunk(x: i32, y: i32) -> Vec<u8> {
         FlatWorldChunkProvider

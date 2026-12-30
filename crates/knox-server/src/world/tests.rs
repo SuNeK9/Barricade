@@ -23,6 +23,49 @@ const A: ContainerKey = ContainerKey::PlayerInventory(ALICE);
 const B: ContainerKey = ContainerKey::PlayerInventory(BOB);
 
 #[test]
+fn map_registration_picks_nearest_compartment_once_and_preserves_a_loaded_door() {
+    let mut world = WorldState::default();
+    world.register_door_object(DOOR, 3, true, true);
+    let square = DOOR.square;
+    let door = knox_formats::ExtractedDoor {
+        square,
+        north: true,
+        obj_index: 3,
+        sprite_name: String::new(),
+    };
+    let compartment = knox_formats::ExtractedContainer {
+        square,
+        obj_index: 4,
+        index: 1,
+        container_type: "freezer".into(),
+        sprite_name: String::new(),
+    };
+    let mut far = compartment.clone();
+    far.square.y += 3;
+    let chunk = square.chunk_coord();
+    world
+        .register_chunk(chunk, vec![door], vec![far, compartment.clone()], POS)
+        .unwrap();
+    let key = ContainerKey::WorldContainer {
+        square,
+        index: 0x104,
+    };
+    assert_eq!(world.containers[&key], "freezer");
+    assert_eq!(world.items_in_container(key).len(), 2);
+    assert!(world.door_state(DOOR).unwrap().is_open);
+    assert!(world.door_state(DOOR).unwrap().is_locked);
+    let revision = world.world_revision();
+    let mut changed = compartment;
+    changed.container_type = "other".into();
+    world
+        .register_chunk(chunk, vec![], vec![changed], POS)
+        .unwrap();
+    assert_eq!(world.containers[&key], "freezer");
+    assert_eq!(world.world_revision(), revision);
+    assert_eq!(world.next_item_id, 3);
+}
+
+#[test]
 fn implicit_door_cannot_reuse_a_registered_index() {
     let mut world = two_players();
     let west = DoorKey {

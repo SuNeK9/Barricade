@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use knox_core::{ChannelId, OnlineId, PeerId, Reliability, SquareCoord};
+use knox_core::{ChannelId, ChunkCoord, OnlineId, PeerId, Reliability, SquareCoord, WorldPos};
 use knox_formats::ItemCatalog;
 use knox_protocol::packets::*;
 use knox_protocol::{GamePacketFrame, ProtocolError, TARGET_BUILD, WireEnvelope, packet_id};
@@ -8,17 +8,27 @@ use knox_raknet::OutboundPacket;
 use tracing::{debug, info, warn};
 
 use crate::ServerError;
-use crate::chunks::{ChunkProvider, FlatWorldChunkProvider};
+use crate::chunks::ChunkProvider;
 use crate::config::{ConfigError, ServerConfig};
 use crate::engine::ServerCommand;
 use crate::session::{LoadingStage, SessionManager, SessionState};
-use crate::world::{ContainerKey, DoorKey, DoorState, ItemId, ItemRecord, WorldState};
+use crate::world::{
+    ChunkInterest, ContainerKey, DoorKey, DoorState, ItemId, ItemRecord, WorldState,
+};
 
 pub(crate) struct ProtocolHandler {
     pub(crate) chunks: Box<dyn ChunkProvider>,
+    spawn: WorldPos,
     started: Instant,
     bootstrap: Vec<GamePacketFrame>,
-    base_items: Vec<(String, Option<String>, Option<String>)>,
+    base_items: Vec<BaseItem>,
+}
+
+struct BaseItem {
+    name: String,
+    location: Option<String>,
+    model: Option<String>,
+    weapon: bool,
 }
 
 pub(crate) enum DispatchError {
@@ -33,19 +43,22 @@ impl From<ProtocolError> for DispatchError {
 }
 
 impl ProtocolHandler {
-    pub fn new(config: &ServerConfig) -> Result<Self, ServerError> {
+    pub fn new(
+        config: &ServerConfig,
+        chunks: Box<dyn ChunkProvider>,
+        spawn: WorldPos,
+    ) -> Result<Self, ServerError> {
         let mut base_items = if let Some(root) = &config.game_dir {
             let report = ItemCatalog::load_dir(&root.join("media/scripts"))?;
             let names: Vec<_> = report
                 .catalog
                 .iter()
                 .filter(|(_, item)| item.module == "Base")
-                .map(|(_, item)| {
-                    (
-                        item.short_name.clone(),
-                        item.properties.get("BodyLocation").cloned(),
-                        item.properties.get("ClothingItem").cloned(),
-                    )
+                .map(|(_, item)| BaseItem {
+                    name: item.short_name.clone(),
+                    location: item.properties.get("BodyLocation").cloned(),
+                    model: item.properties.get("ClothingItem").cloned(),
+                    weapon: item.item_type.as_deref() == Some("base:weapon"),
                 })
                 .collect();
             if names.is_empty() {
@@ -73,7 +86,12 @@ impl ProtocolHandler {
                 "WaterBottle",
             ]
             .into_iter()
-            .map(|name| (name.to_owned(), None, None))
+            .map(|name| BaseItem {
+                name: name.into(),
+                location: None,
+                model: None,
+                weapon: matches!(name, "Axe" | "BaseballBat" | "Hammer"),
+            })
             .chain(
                 [
                     ("Belt2", "base:belt"),
@@ -84,23 +102,33 @@ impl ProtocolHandler {
                     ("Socks_Long", "base:socks"),
                     ("Trousers_Denim", "base:pants"),
                 ]
-                .map(|(name, slot)| {
-                    (
-                        name.to_owned(),
-                        Some(slot.to_owned()),
-                        (name == "Belt2").then(|| "Belt".into()),
-                    )
+                .map(|(name, slot)| BaseItem {
+                    name: name.into(),
+                    location: Some(slot.into()),
+                    model: (name == "Belt2").then(|| "Belt".into()),
+                    weapon: false,
                 }),
             )
             .collect()
         };
         // WorldDictionary assigns registry shorts in exactly this order.
-        base_items.sort_unstable();
+        base_items.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let details = connection_details(
             config.max_players,
-            base_items.iter().map(|(name, ..)| name.as_str()),
+            base_items.iter().map(|item| item.name.as_str()),
         )?;
         let mut bootstrap = ServerBootstrapChunk::vanilla()
+            .filter(|region| config.game_dir.is_none() || region.index == 1)
+            .map(|mut region| {
+                if config.game_dir.is_some() {
+                    region.points[0].1[0] = [
+                        spawn.x.floor().into(),
+                        spawn.y.floor().into(),
+                        spawn.z.into(),
+                    ];
+                }
+                region
+            })
             .map(|region| region.encode())
             .collect::<Result<Vec<_>, _>>()?;
         for part in WorldDataChunk::split(DataSection::ConnectionDetails, details)? {
@@ -115,7 +143,8 @@ impl ProtocolHandler {
             .encode()?,
         );
         Ok(Self {
-            chunks: Box::new(FlatWorldChunkProvider),
+            chunks,
+            spawn,
             started: Instant::now(),
             bootstrap,
             base_items,
@@ -126,7 +155,7 @@ impl ProtocolHandler {
         let short = item.strip_prefix("Base.").unwrap_or(item);
         let index = self
             .base_items
-            .binary_search_by(|(name, ..)| name.as_str().cmp(short))
+            .binary_search_by(|item| item.name.as_str().cmp(short))
             .ok()?;
         i16::try_from(index).ok()
     }
@@ -157,7 +186,11 @@ impl ProtocolHandler {
         let online_id = session.online_id;
         let reply = match frame.id {
             LOGIN => {
-                if session.state != SessionState::Authenticating {
+                // Stock clients with voiceEnable=false omit the RakVoice 0x2c handshake.
+                if !matches!(
+                    session.state,
+                    SessionState::Handshaking | SessionState::Authenticating
+                ) {
                     return Err(invalid().into());
                 }
                 let login = LoginRequest::decode(body)?;
@@ -247,7 +280,7 @@ impl ProtocolHandler {
             },
             ISO_REGION_CLIENT_REQUEST_FULL_UPDATE => {
                 IsoRegionClientRequestFullUpdate::decode(body)?;
-                let pos = session.spawn_pos(world);
+                let pos = session.spawn_pos(world, self.spawn);
                 let square = SquareCoord {
                     x: pos.x.floor() as i32,
                     y: pos.y.floor() as i32,
@@ -280,25 +313,53 @@ impl ProtocolHandler {
                 }
                 let requests = RequestZipList::decode(body)?.entries;
                 let mut out = Vec::new();
+                let (mut doors, mut containers) = (0, 0);
                 for entry in &requests {
-                    let Some(data) = self.chunks.get_chunk_wire_bytes(entry.coord) else {
+                    let Some(loaded) = self.chunks.load_chunk(entry.coord) else {
                         return Err(DispatchError::Denied("missing terrain"));
                     };
-                    let parts = SentChunk::split(entry.req_id, data)?;
+                    let parts = SentChunk::split(entry.req_id, loaded.wire_bytes)?;
                     if out.len() + parts.len() > 4096 {
                         return Err(DispatchError::Denied("terrain transfer too large"));
                     }
                     for part in parts {
                         out.push(game(peer, part.encode()?));
                     }
+                    doors += loaded.doors.len();
+                    containers += loaded.containers.len();
+                    world
+                        .register_chunk(entry.coord, loaded.doors, loaded.containers, self.spawn)
+                        .map_err(|_| DispatchError::Denied("invalid map features"))?;
                 }
                 debug!(
                     peer_id = peer.0,
                     chunks = requests.len(),
+                    doors,
+                    containers,
                     parts = out.len(),
                     "SentChunk"
                 );
+                if let Some(player) = world.player(online_id) {
+                    let requested = requests.iter().map(|entry| entry.coord).collect();
+                    self.sync_chunks(
+                        &mut out,
+                        peer,
+                        world,
+                        &player.loaded_chunks,
+                        Some(&requested),
+                    )?;
+                }
                 return Ok(out);
+            }
+            CANCEL_ZIP_LIST => {
+                // Stock cancels obsolete request IDs at chunk boundaries. All parts
+                // are already queued by the time the engine dispatches this frame.
+                let mut reader = frame.reader();
+                let count = reader.read_u32_be()? as usize;
+                if !(1..=169).contains(&count) || reader.remaining() != count * 4 {
+                    return Err(ProtocolError::InvalidField("cancel zip request count").into());
+                }
+                return Ok(Vec::new());
             }
             CREATE_PLAYER => {
                 if session.loading != LoadingStage::PreSpawn
@@ -311,7 +372,7 @@ impl ProtocolHandler {
                 if request.slot != 0 {
                     return Err(invalid().into());
                 }
-                let pos = session.spawn_pos(world);
+                let pos = session.spawn_pos(world, self.spawn);
                 let mut player = CreatePlayerResponse::from_request(
                     &request,
                     i32::from(online_id.0) + 1,
@@ -320,7 +381,9 @@ impl ProtocolHandler {
                     |name| self.registry_id(name),
                 )?;
                 for (item, (slot, _)) in player.inventory.iter_mut().zip(&mut player.worn) {
-                    let (_, location, model) = self
+                    let BaseItem {
+                        location, model, ..
+                    } = self
                         .base_items
                         .get(item.registry_id as usize)
                         .ok_or_else(invalid)?;
@@ -380,6 +443,17 @@ impl ProtocolHandler {
                         profile.offline_key,
                     )?;
                 }
+                if !world.spawn_player(online_id, peer, username, pos) {
+                    return Err(invalid().into());
+                }
+                world.refresh_chunk_interest(online_id);
+                let player = world.player(online_id).ok_or_else(invalid)?;
+                if let Err(error) =
+                    self.sync_chunks(&mut out, peer, world, &player.loaded_chunks, None)
+                {
+                    world.despawn_player(online_id);
+                    return Err(error);
+                }
                 for other in sessions.in_world() {
                     let entity = world.player(other.online_id).ok_or_else(invalid)?;
                     let existing = ConnectedPlayerPacket::remote(
@@ -392,10 +466,6 @@ impl ProtocolHandler {
                     out.push(game(other.peer_id, newcomer.clone()));
                 }
                 let session = sessions.get_mut(peer).ok_or_else(invalid)?;
-                if !world.spawn_player(online_id, peer, username, pos) {
-                    return Err(invalid().into());
-                }
-                world.refresh_chunk_interest(online_id);
                 session.state = SessionState::InWorld;
                 info!(
                     peer_id = peer.0,
@@ -411,16 +481,21 @@ impl ProtocolHandler {
                     return Ok(Vec::new());
                 };
                 let mut out = Vec::new();
-                let requested: std::collections::HashSet<_> = query.chunks.into_iter().collect();
-                for (&key, door) in &world.doors {
-                    let chunk = key.square.chunk_coord();
-                    if requested.contains(&chunk) && player.loaded_chunks.contains(&chunk) {
-                        if out.len() == 4096 {
-                            return Err(DispatchError::Denied("door update too large"));
-                        }
-                        out.push(game(peer, door_sync(key, door).encode()?));
-                    }
+                let requested = query.chunks.into_iter().collect();
+                // Stock immediately requests the entire grid already sent at PlayerConnect.
+                // A second additive 0x007d for that grid produces duplicate item IDs.
+                if std::mem::take(&mut session.awaiting_initial_grid)
+                    && requested == player.loaded_chunks
+                {
+                    return Ok(out);
                 }
+                self.sync_chunks(
+                    &mut out,
+                    peer,
+                    world,
+                    &player.loaded_chunks,
+                    Some(&requested),
+                )?;
                 return Ok(out);
             }
             NET_TIMED_ACTION => return timed_action(sessions, world, peer, online_id, body),
@@ -449,6 +524,7 @@ impl ProtocolHandler {
             ITEM_TRANSACTION => return self.transfer(sessions, world, peer, online_id, body),
             REQUEST_ITEMS_FOR_CONTAINER => {
                 let request = RequestItemsForContainerPacket::decode(body)?;
+                debug!(peer_id = peer.0, ?request, "RequestItemsForContainer");
                 let mut out = Vec::new();
                 if request.player_id == 0
                     && let Some(key) = container_key(request.container, online_id)
@@ -517,17 +593,69 @@ impl ProtocolHandler {
             .map_err(|_| ProtocolError::InvalidField("server clock"))
     }
 
+    fn sync_chunks(
+        &self,
+        out: &mut Vec<ServerCommand>,
+        peer: PeerId,
+        world: &WorldState,
+        subscribed: &ChunkInterest,
+        requested: Option<&ChunkInterest>,
+    ) -> Result<(), DispatchError> {
+        let visible = |coord: ChunkCoord| {
+            subscribed.contains(&coord) && requested.is_none_or(|chunks| chunks.contains(&coord))
+        };
+        for (&key, door) in &world.doors {
+            if (door.is_open || door.revision > 0 || (requested.is_some() && door.is_locked))
+                && visible(key.square.chunk_coord())
+            {
+                if out.len() >= 4096 {
+                    return Err(DispatchError::Denied("world update too large"));
+                }
+                debug!(
+                    peer_id = peer.0,
+                    ?key,
+                    open = door.is_open,
+                    "resync SyncIsoObject"
+                );
+                out.push(game(peer, door_sync(key, door).encode()?));
+            }
+        }
+        for key in world.occupied_containers() {
+            let target = match key {
+                ContainerKey::WorldContainer { square, index } if visible(square.chunk_coord()) => {
+                    let [object, slot] = index.to_le_bytes();
+                    ContainerId::ObjectContainer {
+                        square,
+                        object_index: object.into(),
+                        container_index: slot.into(),
+                    }
+                }
+                ContainerKey::GroundSquare(square) if visible(square.chunk_coord()) => {
+                    ContainerId::Ground(square)
+                }
+                _ => continue,
+            };
+            if out.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            self.send_items(out, peer, target, world, key)?;
+        }
+        Ok(())
+    }
+
     fn wire_item(&self, item: &ItemRecord) -> Option<InventoryItem> {
         let id = i32::try_from(item.id.0).ok()?;
         if id >= STARTER_ITEM_BASE {
             return None;
         }
         let condition = u8::try_from(item.condition).ok()?;
-        Some(InventoryItem::new(
-            id,
-            self.registry_id(&item.full_type)?,
-            Some(condition),
-        ))
+        let registry = self.registry_id(&item.full_type)?;
+        let condition = (item.condition != ItemRecord::DEFAULT_CONDITION).then_some(condition);
+        Some(if self.base_items.get(registry as usize)?.weapon {
+            InventoryItem::hand_weapon(id, registry, condition)
+        } else {
+            InventoryItem::new(id, registry, condition)
+        })
     }
 
     fn send_items(
@@ -549,6 +677,12 @@ impl ProtocolHandler {
             );
         }
         if !items.is_empty() {
+            debug!(
+                peer_id = peer.0,
+                ?container,
+                count = items.len(),
+                "AddInventoryItemToContainer"
+            );
             out.push(game(
                 peer,
                 AddInventoryItemToContainerPacket {
@@ -569,12 +703,14 @@ impl ProtocolHandler {
         actor: OnlineId,
         body: &[u8],
     ) -> Result<Vec<ServerCommand>, DispatchError> {
-        let ItemTransactionPacket::Request(mut transfer) = ItemTransactionPacket::decode(body)?
-        else {
-            return Err(ProtocolError::InvalidField("transaction request").into());
+        let mut transfer = match ItemTransactionPacket::decode(body)? {
+            ItemTransactionPacket::Request(transfer) => transfer,
+            ItemTransactionPacket::Reject { .. } => return Ok(Vec::new()),
+            _ => return Err(ProtocolError::InvalidField("transaction request").into()),
         };
         let transaction_id = transfer.transaction_id;
-        let reject = || {
+        let reject = move || {
+            debug!(peer_id = peer.0, ?transfer, "ItemTransaction Reject");
             Ok(vec![game(
                 peer,
                 ItemTransactionPacket::Reject { transaction_id }.encode()?,
@@ -589,6 +725,7 @@ impl ProtocolHandler {
         if transfer.player_id != 0
             || !can_access(world, actor, from)
             || !can_access(world, actor, to)
+            || (matches!(to, ContainerKey::WorldContainer { .. }) && !world.known_container(to))
         {
             return reject();
         }
@@ -638,6 +775,11 @@ impl ProtocolHandler {
             }
         }
         out.push(game(peer, done));
+        debug!(
+            peer_id = peer.0,
+            ?transfer,
+            "ItemTransaction RemoveInventoryItemFromContainer AddInventoryItemToContainer Done"
+        );
         Ok(out)
     }
 }
@@ -646,19 +788,18 @@ fn container_key(container: ContainerId, actor: OnlineId) -> Option<ContainerKey
     match container {
         ContainerId::PlayerInventory(0) => Some(ContainerKey::PlayerInventory(actor)),
         ContainerId::PlayerInventory(_) => None,
-        ContainerId::Floor { square, .. } => Some(ContainerKey::GroundSquare(square)),
+        ContainerId::Ground(square) | ContainerId::Floor { square, .. } => {
+            Some(ContainerKey::GroundSquare(square))
+        }
         ContainerId::ObjectContainer {
             square,
             object_index,
             container_index,
-        } => {
-            // Primary containers keep the existing object index in v1 snapshots.
-            let index = u16::from_le_bytes([
-                u8::try_from(object_index).ok()?,
-                u8::try_from(container_index).ok()?,
-            ]);
-            Some(ContainerKey::WorldContainer { square, index })
-        }
+        } => Some(ContainerKey::object(
+            square,
+            u8::try_from(object_index).ok()?,
+            u8::try_from(container_index).ok()?,
+        )),
     }
 }
 
@@ -705,13 +846,27 @@ fn timed_action(
         .encode()
         .map(|frame| game(peer, frame))
     };
-    let reject = || Ok(vec![reply(TimedAction::Reject)?]);
+    let reject = || {
+        debug!(peer_id = peer.0, transaction_id, "NetTimedAction Reject");
+        Ok(vec![reply(TimedAction::Reject)?])
+    };
     let request = match NetTimedActionPacket::decode(body) {
         Ok(request) => request,
         // End a pending client action even if its target or argument type is unsupported.
         Err(ProtocolError::InvalidField(_)) => return reject(),
         Err(error) => return Err(error.into()),
     };
+    if let TimedAction::Other { name, .. } = &request.action {
+        if name == "ISWaitWhileGettingUp" && request.player_ref == 0 {
+            // Stock queues this local animation before a door interaction.
+            return Ok(vec![
+                reply(TimedAction::Accept { duration_ms: -1 })?,
+                reply(TimedAction::Done)?,
+            ]);
+        }
+        debug!(peer_id = peer.0, name, "unsupported timed action");
+        return reject();
+    }
     let TimedAction::OpenCloseDoor {
         character_id,
         square,
@@ -747,6 +902,11 @@ fn timed_action(
         }
     }
     out.push(reply(TimedAction::Done)?);
+    debug!(
+        peer_id = peer.0,
+        ?result,
+        "ISOpenCloseDoor SyncIsoObject Done"
+    );
     Ok(out)
 }
 
@@ -779,4 +939,66 @@ fn send(peer: PeerId, envelope: WireEnvelope) -> ServerCommand {
         reliability,
         payload: envelope.encode(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunks::FlatWorldChunkProvider;
+    use crate::common::TestDir;
+
+    #[test]
+    fn axe_carries_the_hand_weapon_bit_header() {
+        let config = ServerConfig::default();
+        let pos = WorldPos {
+            x: 0.5,
+            y: 0.5,
+            z: 0,
+        };
+        let handler = ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), pos).unwrap();
+        let record = ItemRecord {
+            id: ItemId(1),
+            full_type: "Base.Axe".into(),
+            condition: 13,
+            location: ContainerKey::PlayerInventory(OnlineId(0)),
+        };
+        let frame = AddInventoryItemToContainerPacket {
+            container: Some(ContainerId::PlayerInventory(0)),
+            items: vec![handler.wire_item(&record).unwrap()],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(&frame.payload[9..13], &21u32.to_be_bytes());
+        assert_eq!(&frame.payload[30..], &[0; 4]);
+    }
+
+    #[test]
+    fn native_bootstrap_uses_selected_spawn_and_cached_catalog() {
+        let dir = TestDir::new();
+        let scripts = dir.0.join("media/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let file = scripts.join("items.txt");
+        std::fs::write(&file, "module Base { item SyntheticItem { Weight = 1, } }").unwrap();
+        let config = ServerConfig {
+            game_dir: Some(dir.0.clone()),
+            ..ServerConfig::default()
+        };
+        let spawn = WorldPos {
+            x: 43.5,
+            y: 58.5,
+            z: 0,
+        };
+        let handler =
+            ProtocolHandler::new(&config, Box::new(FlatWorldChunkProvider), spawn).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(handler.registry_id("Base.SyntheticItem"), Some(0));
+        let region = ServerBootstrapChunk::decode(&handler.bootstrap[0].payload).unwrap();
+        assert_eq!(region.points[0].1, [[43.0, 58.0, 0.0]]);
+        assert!(
+            handler
+                .bootstrap
+                .iter()
+                .any(|frame| frame.payload.windows(13).any(|s| s == b"SyntheticItem"))
+        );
+    }
 }
