@@ -35,4 +35,11 @@ pub enum FormatError {
     ScriptSyntax { line: usize, message: String },
     #[error("INI syntax error at line {line}: {message}")]
     IniSyntax { line: usize, message: String },
+    #[error("invalid {context} layout: {message}")]
+    InvalidLayout {
+        context: &'static str,
+        message: String,
+    },
+    #[error("Lua syntax error at line {line}: {message}")]
+    LuaSyntax { line: usize, message: String },
 }

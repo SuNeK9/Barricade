@@ -60,19 +60,52 @@ Open separate PowerShell terminals from the repository root:
 
 ---
 
-## Scenario B: Test Rust `knox-server` with 1 or 2 Clean Clients
+## Scenario B: 1-Click Rust `knox-server` + 2 Clean Clients
 
-1. **Terminal 1 - Start `knox-server`** (binds `127.0.0.1:16261`):
+1. **Terminal 1 - Start `knox-server`** (binds `127.0.0.1:16261` and automatically reads `GameDir`/`clientDir` from `G:\Projects\Knoxframe-pz-clean\env.json` to pass `--game-dir`):
    ```powershell
    .\tools\dev\start-knox.ps1
    ```
+   Optional overrides:
+   ```powershell
+   .\tools\dev\start-knox.ps1 -NoGameDir
+   .\tools\dev\start-knox.ps1 -SandboxDir D:\Knoxframe-pz-clean -Bind 127.0.0.1:16261
+   ```
 
-2. **Terminal 2 - Launch Player 1 (and optionally Player 2)**:
+2. **Terminal 2 & Terminal 3 - Launch 2 Clean Vanilla Clients**:
    ```powershell
    .\tools\dev\start-client.ps1 -Slot 1
    .\tools\dev\start-client.ps1 -Slot 2
    ```
    In each clean windowed client (`1280x720`), click **JOIN**, enter IP `127.0.0.1`, Port `16261`, and distinct usernames (`dev1`, `dev2`).
+
+---
+
+## Scenario C: 2-Player Reference Proxy Capture & Java-vs-Rust Wire Diff
+
+1. **Record Reference (Java) Traffic Through `knox-proxy`**:
+   - Start `.\tools\dev\start-ref-server.ps1` (Terminal 1, listens on `127.0.0.1:16261`).
+   - Start `.\tools\dev\start-proxy.ps1 -Name ref_2p_m1` (Terminal 2, listens on `127.0.0.1:16265` -> `127.0.0.1:16261`).
+   - Start two clients:
+     ```powershell
+     .\tools\dev\start-client.ps1 -Slot 1
+     .\tools\dev\start-client.ps1 -Slot 2
+     ```
+     Join `127.0.0.1` Port `16265` (with distinct usernames `dev1`, `dev2`), walk, open doors, and move container items, then stop the proxy (`Ctrl+C`).
+
+2. **Record Candidate (Rust `knox-server`) Traffic Through `knox-proxy`**:
+   - Stop the Java reference server (`quit`) and start `.\tools\dev\start-knox.ps1` (Terminal 1, listens on `127.0.0.1:16261`).
+   - Start `.\tools\dev\start-proxy.ps1 -Name rust_2p_m1` (Terminal 2, listens on `127.0.0.1:16265` -> `127.0.0.1:16261`).
+   - Re-run the same client join/gameplay steps and press `Ctrl+C` on the proxy.
+
+3. **Compare Reference vs Candidate Captures (`knox-proxy diff`)**:
+   ```powershell
+   .\tools\dev\diff-captures.ps1 `
+       G:\Projects\Knoxframe-pz-clean\captures\<ref>_ref_2p_m1.knoxcap `
+       G:\Projects\Knoxframe-pz-clean\captures\<cand>_rust_2p_m1.knoxcap `
+       -Direction both -Limit 50 -Redact
+   ```
+   The Markdown diff report highlights handshake parity (`protocol_version`, MTU, `0x2c`/`0x2d`), missing/extra `0x86` packet IDs, and the exact first sequence divergence step.
 
 ---
 
@@ -84,5 +117,6 @@ Open separate PowerShell terminals from the repository root:
 | `start-ref-server.ps1` | Start clean vanilla Java PZ server (`-nosteam`, localhost, zero mods) | `-SandboxDir`, `-RamGb` (default `4`) |
 | `start-proxy.ps1` | Start `knox-proxy` relay and record `.knoxcap` files into `<SandboxDir>\captures` | `-Name`, `-SandboxDir`, `-Listen`, `-Upstream`, `-AuxListen`, `-AuxUpstream` |
 | `start-client.ps1` | Start clean windowed PZ client in Slot 1 or 2 (`-nosteam`, isolated `-cachedir`) | `-Slot` (`1` or `2`), `-SandboxDir`, `-DirectConnect` |
-| `start-knox.ps1` | Run Rust `knox-server` from repo root | `-Bind`, `-LogLevel` |
+| `start-knox.ps1` | Run Rust `knox-server` with auto `--game-dir` from `env.json` | `-Bind`, `-LogLevel`, `-SandboxDir`, `-GameDir`, `-NoGameDir` |
 | `inspect-latest.ps1` | Inspect the newest `.knoxcap` capture in `<SandboxDir>\captures` | `-SandboxDir`, `-Timeline`, `-Hex`, `-PacketId` |
+| `diff-captures.ps1` | Compare Reference vs Candidate `.knoxcap` captures via `knox-proxy diff` | `Reference`, `Candidate`, `-Direction`, `-Limit`, `-Redact` |

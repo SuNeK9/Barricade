@@ -1,13 +1,17 @@
 <#
 .SYNOPSIS
-    Starts the Rust knox-server from the repository root.
+    Starts the Rust knox-server from the repository root with automatic PZ 42.23 GameDir detection.
 .DESCRIPTION
-    Builds and runs knox-server with configurable bind address and tracing filter.
+    Builds and runs knox-server with configurable bind address, tracing filter, and optional
+    --game-dir auto-loaded from <SandboxDir>\env.json (created by setup-clean-pz.ps1).
 #>
 [CmdletBinding()]
 param(
     [string]$Bind = '127.0.0.1:16261',
-    [string]$LogLevel = 'info,knox_server=debug,knox_raknet=debug'
+    [string]$LogLevel = 'info,knox_server=debug,knox_raknet=debug',
+    [string]$SandboxDir = 'G:\Projects\Knoxframe-pz-clean',
+    [string]$GameDir = '',
+    [switch]$NoGameDir
 )
 
 Set-StrictMode -Version Latest
@@ -18,18 +22,61 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+$resolvedSandbox = [System.IO.Path]::GetFullPath($SandboxDir).TrimEnd('\')
+$envJsonPath = Join-Path $resolvedSandbox 'env.json'
+
+$resolvedGameDir = ''
+if (-not $NoGameDir) {
+    if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
+        $resolvedGameDir = [System.IO.Path]::GetFullPath($GameDir).TrimEnd('\')
+    } elseif (Test-Path -LiteralPath $envJsonPath) {
+        $envData = Get-Content -LiteralPath $envJsonPath -Raw | ConvertFrom-Json
+        foreach ($propName in @('GameDir', 'gameDir', 'clientDir')) {
+            $prop = $envData.PSObject.Properties[$propName]
+            if ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+                $candidate = [string]$prop.Value
+                if (Test-Path -LiteralPath $candidate) {
+                    $resolvedGameDir = [System.IO.Path]::GetFullPath($candidate).TrimEnd('\')
+                    break
+                }
+            }
+        }
+    }
+}
+
+$joinHost = '127.0.0.1'
+$joinPort = '16261'
+$lastColon = $Bind.LastIndexOf(':')
+if ($lastColon -gt 0 -and $lastColon -lt ($Bind.Length - 1)) {
+    $joinHost = $Bind.Substring(0, $lastColon).Trim('[', ']')
+    $joinPort = $Bind.Substring($lastColon + 1)
+}
+if ($joinHost -eq '0.0.0.0' -or $joinHost -eq '::') {
+    $joinHost = '127.0.0.1'
+}
+
+$cargoArgs = @(
+    'run', '-p', 'knox-server', '--',
+    '--bind', $Bind,
+    '--log-level', $LogLevel
+)
+if (-not [string]::IsNullOrWhiteSpace($resolvedGameDir)) {
+    $cargoArgs += @('--game-dir', $resolvedGameDir)
+}
 
 Write-Host '=====================================================================' -ForegroundColor Cyan
 Write-Host 'Knoxframe Rust Server (knox-server)' -ForegroundColor Cyan
 Write-Host '=====================================================================' -ForegroundColor Cyan
-Write-Host "  Bind Addr : $Bind"
-Write-Host "  Log Level : $LogLevel"
-Write-Host "  Connect   : Clean PZ client -> JOIN -> $Bind. Press Ctrl+C to stop." -ForegroundColor Yellow
+Write-Host "  Bind Addr  : $Bind"
+Write-Host "  Log Level  : $LogLevel"
+Write-Host ("  Game Dir   : {0}" -f $(if ($NoGameDir) { '(disabled via -NoGameDir)' } elseif ($resolvedGameDir) { $resolvedGameDir } else { '(not detected; run setup-clean-pz.ps1 or pass -GameDir)' }))
+Write-Host "  Join Steps : Clean PZ client -> JOIN -> IP $joinHost, Port $joinPort (Direct/UDP Port $joinPort)." -ForegroundColor Yellow
+Write-Host '               Launch clients with .\tools\dev\start-client.ps1 -Slot 1 (and -Slot 2). Press Ctrl+C to stop.' -ForegroundColor Yellow
 Write-Host ''
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & cargo run -p knox-server -- --bind $Bind --log-level $LogLevel
+    & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
