@@ -15,6 +15,12 @@ use knox_raknet::{
 
 use crate::capture::{CaptureHeader, CaptureReader, PortTag, ProxyError};
 
+/// Default maximum payload bytes dumped per packet when `--hex` is active.
+pub const DEFAULT_MAX_HEX_BYTES: usize = 64;
+
+/// Upper bound on payload bytes dumped when `--full-hex` is active (matches max split size).
+pub const MAX_FULL_HEX_BYTES: usize = 1024 * 1024;
+
 /// Maximum payload bytes included in `--report` hex previews.
 pub const REPORT_PREVIEW_BYTES: usize = 24;
 
@@ -51,11 +57,14 @@ pub struct InspectOptions {
     pub timeline: bool,
     pub raw_udp: bool,
     pub report: bool,
-    pub limit: usize,
+    pub limit: Option<usize>,
+    pub offset: usize,
+    pub event: Option<u64>,
     pub redact: bool,
     pub packet_id: Option<u16>,
     pub direction: DirectionFilter,
     pub hex: bool,
+    pub full_hex: bool,
     pub max_hex_bytes: usize,
 }
 
@@ -66,12 +75,15 @@ impl Default for InspectOptions {
             timeline: false,
             raw_udp: false,
             report: false,
-            limit: DEFAULT_REPORT_LIMIT,
+            limit: None,
+            offset: 0,
+            event: None,
             redact: false,
             packet_id: None,
             direction: DirectionFilter::Both,
             hex: false,
-            max_hex_bytes: 64,
+            full_hex: false,
+            max_hex_bytes: DEFAULT_MAX_HEX_BYTES,
         }
     }
 }
@@ -80,7 +92,44 @@ impl InspectOptions {
     /// Summary is shown if explicitly requested or when no other output mode is selected.
     #[must_use]
     pub const fn show_summary(&self) -> bool {
-        self.summary || (!self.timeline && !self.raw_udp && !self.report)
+        self.summary || (!self.timeline && !self.raw_udp && !self.report && self.event.is_none())
+    }
+
+    /// Timeline is shown when explicitly requested or when targeting a specific `--event`.
+    #[must_use]
+    pub const fn show_timeline(&self) -> bool {
+        self.timeline || self.event.is_some()
+    }
+
+    /// Hex dump is active whenever `--hex` or `--full-hex` is enabled.
+    #[must_use]
+    pub const fn show_hex(&self) -> bool {
+        self.hex || self.full_hex
+    }
+
+    /// Effective byte limit for hex dumps, lifting the 64-byte clamp under `--full-hex`.
+    #[must_use]
+    pub const fn effective_max_hex_bytes(&self) -> usize {
+        if self.full_hex {
+            if self.max_hex_bytes == DEFAULT_MAX_HEX_BYTES
+                || self.max_hex_bytes > MAX_FULL_HEX_BYTES
+            {
+                MAX_FULL_HEX_BYTES
+            } else {
+                self.max_hex_bytes
+            }
+        } else {
+            self.max_hex_bytes
+        }
+    }
+
+    /// Effective event limit for `--report` sequence rendering.
+    #[must_use]
+    pub const fn report_limit(&self) -> usize {
+        match self.limit {
+            Some(limit) => limit,
+            None => DEFAULT_REPORT_LIMIT,
+        }
     }
 }
 
@@ -220,6 +269,8 @@ pub enum TimelineKind {
 /// One chronological entry collected for `--timeline`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineEntry {
+    /// 1-based significant event index across the capture (matches `--report` numbering).
+    pub event_index: u64,
     pub delta_us: u64,
     pub port_tag: PortTag,
     pub direction: PacketDirection,
@@ -229,6 +280,8 @@ pub struct TimelineEntry {
 /// One raw UDP datagram entry collected for `--raw-udp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawUdpEntry {
+    /// 1-based raw datagram index across the capture.
+    pub datagram_index: u64,
     pub delta_us: u64,
     pub port_tag: PortTag,
     pub direction: PacketDirection,
@@ -261,10 +314,13 @@ pub struct InspectionReport {
     pub handshake: HandshakeFindings,
     pub c2s_pz_packets: BTreeMap<u16, PzPacketStats>,
     pub s2c_pz_packets: BTreeMap<u16, PzPacketStats>,
+    pub total_significant_events: u64,
     pub timeline: Vec<TimelineEntry>,
+    pub timeline_total_matched: u64,
     pub report_events: Vec<TimelineEntry>,
     pub report_total_events: u64,
     pub raw_udp: Vec<RawUdpEntry>,
+    pub raw_udp_total_matched: u64,
 }
 
 /// Reads a `.knoxcap` capture and passively decodes every datagram through `knox-raknet`.
@@ -304,10 +360,13 @@ pub fn inspect_capture(
         handshake: HandshakeFindings::default(),
         c2s_pz_packets: BTreeMap::new(),
         s2c_pz_packets: BTreeMap::new(),
+        total_significant_events: 0,
         timeline: Vec::new(),
+        timeline_total_matched: 0,
         report_events: Vec::new(),
         report_total_events: 0,
         raw_udp: Vec::new(),
+        raw_udp_total_matched: 0,
     };
 
     while let Some(record) = reader.next_record()? {
@@ -335,12 +394,19 @@ pub fn inspect_capture(
         }
 
         if options.raw_udp && options.direction.matches(record.direction) {
-            report.raw_udp.push(RawUdpEntry {
-                delta_us: record.delta_us,
-                port_tag: record.port_tag,
-                direction: record.direction,
-                payload: record.payload.clone(),
-            });
+            let matched_idx = report.raw_udp_total_matched;
+            report.raw_udp_total_matched = report.raw_udp_total_matched.saturating_add(1);
+            let within_offset = matched_idx >= options.offset as u64;
+            let within_limit = options.limit.is_none_or(|lim| report.raw_udp.len() < lim);
+            if within_offset && within_limit {
+                report.raw_udp.push(RawUdpEntry {
+                    datagram_index: report.total_datagrams,
+                    delta_us: record.delta_us,
+                    port_tag: record.port_tag,
+                    direction: record.direction,
+                    payload: record.payload.clone(),
+                });
+            }
         }
 
         let logical_now = base_instant + Duration::from_micros(record.delta_us);
@@ -350,10 +416,12 @@ pub fn inspect_capture(
             Ok(DecodedDatagram::Offline(offline)) => {
                 record_milestone(&mut report.milestones, offline.name(), record.delta_us);
                 record_offline_finding(&mut report.handshake, &offline);
+                let event_index = next_significant_event_index(&mut report);
                 if options.packet_id.is_none() && options.direction.matches(record.direction) {
                     push_event(
                         &mut report,
                         options,
+                        event_index,
                         record.delta_us,
                         record.port_tag,
                         record.direction,
@@ -377,10 +445,12 @@ pub fn inspect_capture(
                         preview_redact_mask,
                     });
                 }
+                let event_index = next_significant_event_index(&mut report);
                 if options.packet_id.is_none() && options.direction.matches(record.direction) {
                     push_event(
                         &mut report,
                         options,
+                        event_index,
                         record.delta_us,
                         record.port_tag,
                         record.direction,
@@ -394,12 +464,14 @@ pub fn inspect_capture(
                         DecodedMessage::Control(ctrl) => {
                             record_milestone(&mut report.milestones, ctrl.name(), record.delta_us);
                             record_control_finding(&mut report.handshake, &ctrl);
+                            let event_index = next_significant_event_index(&mut report);
                             if options.packet_id.is_none()
                                 && options.direction.matches(record.direction)
                             {
                                 push_event(
                                     &mut report,
                                     options,
+                                    event_index,
                                     record.delta_us,
                                     record.port_tag,
                                     record.direction,
@@ -408,6 +480,7 @@ pub fn inspect_capture(
                             }
                         }
                         DecodedMessage::Application(payload) => {
+                            let event_index = next_significant_event_index(&mut report);
                             if let Some(pz_id) = extract_pz_packet_id(&payload) {
                                 let seq = next_pz_seq;
                                 next_pz_seq = next_pz_seq.saturating_add(1);
@@ -427,6 +500,7 @@ pub fn inspect_capture(
                                     push_event(
                                         &mut report,
                                         options,
+                                        event_index,
                                         record.delta_us,
                                         record.port_tag,
                                         record.direction,
@@ -444,6 +518,7 @@ pub fn inspect_capture(
                                 push_event(
                                     &mut report,
                                     options,
+                                    event_index,
                                     record.delta_us,
                                     record.port_tag,
                                     record.direction,
@@ -459,10 +534,12 @@ pub fn inspect_capture(
                 }
             }
             Err(err) => {
+                let event_index = next_significant_event_index(&mut report);
                 if options.packet_id.is_none() && options.direction.matches(record.direction) {
                     push_event(
                         &mut report,
                         options,
+                        event_index,
                         record.delta_us,
                         record.port_tag,
                         record.direction,
@@ -518,7 +595,7 @@ pub fn format_report(report: &InspectionReport, options: &InspectOptions) -> Str
         format_summary(&mut out, report, options);
     }
 
-    if options.timeline {
+    if options.show_timeline() {
         if !out.is_empty() {
             out.push('\n');
         }
@@ -749,18 +826,19 @@ fn format_markdown_report_into(
     }
 
     let _ = writeln!(out, "\n## 4. Initial Handshake & Login Sequence\n");
-    let seq_events: &[TimelineEntry] = if !report.report_events.is_empty() || !options.timeline {
-        &report.report_events
-    } else {
-        let take = report.timeline.len().min(options.limit);
-        report.timeline.get(..take).unwrap_or(&[])
-    };
+    let seq_events: &[TimelineEntry] =
+        if !report.report_events.is_empty() || !options.show_timeline() {
+            &report.report_events
+        } else {
+            let take = report.timeline.len().min(options.report_limit());
+            report.timeline.get(..take).unwrap_or(&[])
+        };
 
     if seq_events.is_empty() {
         let _ = writeln!(out, "_No significant protocol events captured._");
     } else {
-        for (idx, entry) in seq_events.iter().enumerate() {
-            let num = idx + 1;
+        for entry in seq_events {
+            let num = entry.event_index;
             let ms = entry.delta_us as f64 / 1_000.0;
             let dir = dir_label(entry.direction);
             let port = entry.port_tag.label();
@@ -844,12 +922,22 @@ fn format_markdown_report_into(
             }
         }
         if report.report_total_events > seq_events.len() as u64 {
-            let _ = writeln!(
-                out,
-                "\n_Showing first {} of {} significant events (adjust with `--limit`)._",
-                seq_events.len(),
-                report.report_total_events
-            );
+            if options.offset == 0 && options.event.is_none() {
+                let _ = writeln!(
+                    out,
+                    "\n_Showing first {} of {} significant events (adjust with `--limit`)._",
+                    seq_events.len(),
+                    report.report_total_events
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "\n_Showing {} of {} matching significant events (offset={})._",
+                    seq_events.len(),
+                    report.report_total_events,
+                    options.offset
+                );
+            }
         }
     }
 }
@@ -980,16 +1068,41 @@ fn format_pz_table(
 
 fn format_timeline(out: &mut String, report: &InspectionReport, options: &InspectOptions) {
     let _ = writeln!(out, "=== Decoded Timeline ===");
+    if report.timeline.is_empty() {
+        if let Some(want) = options.event {
+            let _ = writeln!(
+                out,
+                "(event #{want} not found; total significant events: {})",
+                report.total_significant_events
+            );
+        } else {
+            let _ = writeln!(out, "(no matching timeline events)");
+        }
+        return;
+    }
+
+    let dump_hex = options.show_hex();
+    let max_hex = options.effective_max_hex_bytes();
+
     for entry in &report.timeline {
+        let num = entry.event_index;
         let ts = format_delta(entry.delta_us);
         let dir = dir_label(entry.direction);
         let port = entry.port_tag.label();
         match &entry.kind {
             TimelineKind::Offline(pkt) => {
-                let _ = writeln!(out, "{ts} {dir} [{port}] Offline {}", format_offline(pkt));
+                let _ = writeln!(
+                    out,
+                    "#{num} {ts} {dir} [{port}] Offline {}",
+                    format_offline(pkt)
+                );
             }
             TimelineKind::Control(ctrl) => {
-                let _ = writeln!(out, "{ts} {dir} [{port}] Control {}", format_control(ctrl));
+                let _ = writeln!(
+                    out,
+                    "#{num} {ts} {dir} [{port}] Control {}",
+                    format_control(ctrl)
+                );
             }
             TimelineKind::PzPacket {
                 packet_id,
@@ -1004,16 +1117,16 @@ fn format_timeline(out: &mut String, report: &InspectionReport, options: &Inspec
                 };
                 let _ = writeln!(
                     out,
-                    "{ts} {dir} [{port}] PZ id=0x{packet_id:04x} ({packet_id}) len={}{split_note}",
+                    "#{num} {ts} {dir} [{port}] PZ id=0x{packet_id:04x} ({packet_id}) len={}{split_note}",
                     payload.len()
                 );
-                if options.hex {
+                if dump_hex {
                     if let (Some(&b0), Some(&b1), Some(&b2)) =
                         (payload.first(), payload.get(1), payload.get(2))
                     {
                         let _ = writeln!(out, "    hdr=[{b0:02x} {b1:02x} {b2:02x}]");
                     }
-                    format_hex_dump(out, payload, options.max_hex_bytes, options.redact, 3);
+                    format_hex_dump(out, payload, max_hex, options.redact, 3);
                 }
             }
             TimelineKind::ApplicationOther {
@@ -1029,50 +1142,69 @@ fn format_timeline(out: &mut String, report: &InspectionReport, options: &Inspec
                 };
                 let _ = writeln!(
                     out,
-                    "{ts} {dir} [{port}] App first=0x{first:02x} len={}{split_note}",
+                    "#{num} {ts} {dir} [{port}] App first=0x{first:02x} len={}{split_note}",
                     payload.len()
                 );
-                if options.hex {
-                    format_hex_dump(out, payload, options.max_hex_bytes, options.redact, 0);
+                if dump_hex {
+                    format_hex_dump(out, payload, max_hex, options.redact, 0);
                 }
             }
             TimelineKind::Unknown { header, raw_len } => {
                 let _ = writeln!(
                     out,
-                    "{ts} {dir} [{port}] Unknown header=0x{header:02x} len={raw_len}"
+                    "#{num} {ts} {dir} [{port}] Unknown header=0x{header:02x} len={raw_len}"
                 );
             }
             TimelineKind::DecodeError { message, raw_len } => {
                 let _ = writeln!(
                     out,
-                    "{ts} {dir} [{port}] DecodeError len={raw_len} err={message}"
+                    "#{num} {ts} {dir} [{port}] DecodeError len={raw_len} err={message}"
                 );
             }
         }
+    }
+
+    if report.timeline_total_matched > report.timeline.len() as u64 {
+        let _ = writeln!(
+            out,
+            "... showing {} of {} matching timeline events (offset={}, total_events={})",
+            report.timeline.len(),
+            report.timeline_total_matched,
+            options.offset,
+            report.total_significant_events
+        );
     }
 }
 
 fn format_raw_udp(out: &mut String, report: &InspectionReport, options: &InspectOptions) {
     let _ = writeln!(out, "=== Raw UDP Datagrams ===");
+    let dump_hex = options.show_hex();
+    let max_hex = options.effective_max_hex_bytes();
+
     for entry in &report.raw_udp {
+        let num = entry.datagram_index;
         let ts = format_delta(entry.delta_us);
         let dir = dir_label(entry.direction);
         let port = entry.port_tag.label();
         let first = entry.payload.first().copied().unwrap_or(0);
         let _ = writeln!(
             out,
-            "{ts} {dir} [{port}] RAW len={} first=0x{first:02x}",
+            "#{num} {ts} {dir} [{port}] RAW len={} first=0x{first:02x}",
             entry.payload.len()
         );
-        if options.hex {
-            format_hex_dump(
-                out,
-                &entry.payload,
-                options.max_hex_bytes,
-                options.redact,
-                0,
-            );
+        if dump_hex {
+            format_hex_dump(out, &entry.payload, max_hex, options.redact, 0);
         }
+    }
+
+    if report.raw_udp_total_matched > report.raw_udp.len() as u64 {
+        let _ = writeln!(
+            out,
+            "... showing {} of {} matching raw datagrams (offset={})",
+            report.raw_udp.len(),
+            report.raw_udp_total_matched,
+            options.offset
+        );
     }
 }
 
@@ -1279,23 +1411,43 @@ fn format_hex_preview(sample: &[u8], full_len: usize, redact: bool, redact_mask:
     out
 }
 
+fn next_significant_event_index(report: &mut InspectionReport) -> u64 {
+    report.total_significant_events = report.total_significant_events.saturating_add(1);
+    report.total_significant_events
+}
+
 fn push_event(
     report: &mut InspectionReport,
     options: &InspectOptions,
+    event_index: u64,
     delta_us: u64,
     port_tag: PortTag,
     direction: PacketDirection,
     kind: TimelineKind,
 ) {
+    if options.event.is_some_and(|want| want != event_index) {
+        return;
+    }
+
+    let matched_idx = report.timeline_total_matched;
+    report.timeline_total_matched = report.timeline_total_matched.saturating_add(1);
+
     let want_report = options.report;
     if want_report {
         report.report_total_events = report.report_total_events.saturating_add(1);
     }
-    let store_report = want_report && report.report_events.len() < options.limit;
 
-    match (options.timeline, store_report) {
+    let within_offset = matched_idx >= options.offset as u64;
+    let store_timeline = options.show_timeline()
+        && within_offset
+        && options.limit.is_none_or(|lim| report.timeline.len() < lim);
+    let store_report =
+        want_report && within_offset && report.report_events.len() < options.report_limit();
+
+    match (store_timeline, store_report) {
         (true, true) => {
             let entry = TimelineEntry {
+                event_index,
                 delta_us,
                 port_tag,
                 direction,
@@ -1306,6 +1458,7 @@ fn push_event(
         }
         (true, false) => {
             report.timeline.push(TimelineEntry {
+                event_index,
                 delta_us,
                 port_tag,
                 direction,
@@ -1314,6 +1467,7 @@ fn push_event(
         }
         (false, true) => {
             report.report_events.push(TimelineEntry {
+                event_index,
                 delta_us,
                 port_tag,
                 direction,
@@ -1467,6 +1621,18 @@ impl DirectionDecoders {
     }
 }
 
+/// Parses a 1-based significant event index (`>= 1`).
+pub fn parse_event_index(raw: &str) -> Result<u64, String> {
+    let idx = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| format!("invalid event index '{raw}': {err}"))?;
+    if idx == 0 {
+        return Err("event index is 1-based and must be >= 1".to_owned());
+    }
+    Ok(idx)
+}
+
 /// Parses a `u16` packet ID from decimal (`1`) or hexadecimal (`0x0001`).
 pub fn parse_packet_id(raw: &str) -> Result<u16, String> {
     let trimmed = raw.trim();
@@ -1504,6 +1670,35 @@ mod tests {
         assert_eq!(parse_packet_id("0X0007").unwrap(), 7);
         assert!(parse_packet_id("0x10000").is_err());
         assert!(parse_packet_id("abc").is_err());
+    }
+
+    #[test]
+    fn parses_one_based_event_index_and_full_hex_limit() {
+        assert_eq!(parse_event_index("1").unwrap(), 1);
+        assert_eq!(parse_event_index("25").unwrap(), 25);
+        assert!(parse_event_index("0").is_err());
+        assert!(parse_event_index("abc").is_err());
+
+        let default_opts = InspectOptions::default();
+        assert_eq!(
+            default_opts.effective_max_hex_bytes(),
+            DEFAULT_MAX_HEX_BYTES
+        );
+        assert!(!default_opts.show_hex());
+
+        let full_opts = InspectOptions {
+            full_hex: true,
+            ..InspectOptions::default()
+        };
+        assert!(full_opts.show_hex());
+        assert_eq!(full_opts.effective_max_hex_bytes(), MAX_FULL_HEX_BYTES);
+
+        let bounded_full = InspectOptions {
+            full_hex: true,
+            max_hex_bytes: 512,
+            ..InspectOptions::default()
+        };
+        assert_eq!(bounded_full.effective_max_hex_bytes(), 512);
     }
 
     #[test]

@@ -538,3 +538,193 @@ async fn max_connections_and_server_initiated_disconnect_work() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn b4223_33_byte_pong_mtu_1464_and_non_0x86_znet_payloads_loopback() {
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x0560_0033_AE81_A3FE,
+        ..RakNetConfig::default()
+    };
+    let expected_mtu = config.max_mtu;
+    let server = RakNetServer::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let mut client = TestClient::new(addr, 0x08C0_0033_AF7D_96F9).await;
+
+    // 1. Default RakNetServer responds to UnconnectedPing with exact 33-byte Build 42.23.0 pong.
+    client
+        .send_offline(OfflinePacket::UnconnectedPing(UnconnectedPing {
+            time_ms: 1_798_593_276_119,
+            client_guid: 0,
+            open_connections_only: false,
+        }))
+        .await;
+    let mut raw_pong = [0u8; 64];
+    let raw_len = timeout(Duration::from_secs(3), client.socket.recv(&mut raw_pong))
+        .await
+        .expect("timed out waiting for raw UnconnectedPong")
+        .unwrap();
+    assert_eq!(raw_len, 33);
+    match client
+        .decoder
+        .decode_at(&raw_pong[..raw_len], Instant::now())
+        .unwrap()
+    {
+        DecodedDatagram::Offline(OfflinePacket::UnconnectedPong(pong)) => {
+            assert_eq!(pong.time_ms, 1_798_593_276_119);
+            assert_eq!(pong.server_guid, 0x0560_0033_AE81_A3FE);
+            assert!(pong.motd.is_empty());
+        }
+        other => panic!("expected 33-byte UnconnectedPong, got {other:?}"),
+    }
+
+    // 2. OpenConnectionRequest1 with proto=6 and 1464-byte payload negotiates cleanly with default config.
+    client
+        .send_offline(OfflinePacket::OpenConnectionRequest1(
+            OpenConnectionRequest1 {
+                protocol_version: DEFAULT_PROTOCOL_VERSION,
+                mtu_size: 1464,
+            },
+        ))
+        .await;
+    match client.recv_decoded().await {
+        DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply1(reply)) => {
+            assert_eq!(reply.server_guid, 0x0560_0033_AE81_A3FE);
+            assert!(!reply.use_security);
+            assert_eq!(reply.mtu_size, expected_mtu);
+            client.mtu = reply.mtu_size;
+        }
+        other => panic!("expected OpenConnectionReply1, got {other:?}"),
+    }
+
+    client
+        .send_offline(OfflinePacket::OpenConnectionRequest2(
+            OpenConnectionRequest2 {
+                server_address: addr,
+                mtu_size: client.mtu,
+                client_guid: client.client_guid,
+            },
+        ))
+        .await;
+    match client.recv_decoded().await {
+        DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply2(reply)) => {
+            assert_eq!(reply.mtu_size, expected_mtu);
+            assert!(!reply.use_encryption);
+        }
+        other => panic!("expected OpenConnectionReply2, got {other:?}"),
+    }
+
+    // 3. Complete connected handshake, packing NewIncomingConnection + 0x2c in the same datagram
+    // just like stock PZ Build 42.23.0.
+    let conn_req = ConnectedControlPacket::ConnectionRequest {
+        client_guid: client.client_guid,
+        request_time: 222_031_678,
+        use_security: false,
+    }
+    .encode()
+    .unwrap();
+    client.send_reliable_ordered(ChannelId(0), conn_req).await;
+
+    let reply_time = match client.recv_next_frame().await.message {
+        DecodedMessage::Control(ConnectedControlPacket::ConnectionRequestAccepted {
+            reply_time,
+            ..
+        }) => reply_time,
+        other => panic!("expected ConnectionRequestAccepted, got {other:?}"),
+    };
+
+    let incoming = ConnectedControlPacket::NewIncomingConnection {
+        server_address: addr,
+        internal_addresses: default_internal_addresses(),
+        request_time: 222_031_678,
+        reply_time,
+    }
+    .encode()
+    .unwrap();
+    let znet_2c = Bytes::from_static(&[0x2C, 0x00, 0x00, 0x00, 0x00]);
+    let bundled = DataDatagram {
+        flags: DATAGRAM_FLAG_DATA_DEFAULT,
+        sequence: client.next_dg_seq,
+        frames: vec![
+            EncapsulatedFrame {
+                reliability: WireReliability::ReliableOrdered,
+                reliable_index: Some(client.next_reliable),
+                sequencing_index: None,
+                ordering_index: Some(client.next_order[0]),
+                ordering_channel: Some(ChannelId(0)),
+                split: None,
+                payload: incoming,
+            },
+            EncapsulatedFrame {
+                reliability: WireReliability::ReliableOrdered,
+                reliable_index: Some(client.next_reliable.next()),
+                sequencing_index: None,
+                ordering_index: Some(client.next_order[0].next()),
+                ordering_channel: Some(ChannelId(0)),
+                split: None,
+                payload: znet_2c.clone(),
+            },
+        ],
+    };
+    client.next_dg_seq = client.next_dg_seq.next();
+    client.next_reliable = client.next_reliable.next().next();
+    client.next_order[0] = client.next_order[0].next().next();
+    client
+        .socket
+        .send(&bundled.encode().unwrap())
+        .await
+        .unwrap();
+
+    let peer_id = match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("timed out waiting for PeerEvent::Connected")
+        .unwrap()
+    {
+        PeerEvent::Connected { peer, mtu, .. } => {
+            assert_eq!(mtu, expected_mtu);
+            peer
+        }
+        other => panic!("expected PeerEvent::Connected, got {other:?}"),
+    };
+
+    // Verify C->S 0x2c payload is forwarded verbatim via PeerEvent::Payload.
+    match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("timed out waiting for 0x2c PeerEvent::Payload")
+        .unwrap()
+    {
+        PeerEvent::Payload {
+            peer,
+            reliability,
+            channel,
+            payload,
+        } => {
+            assert_eq!(peer, peer_id);
+            assert_eq!(reliability, Reliability::ReliableOrdered);
+            assert_eq!(channel, ChannelId(0));
+            assert_eq!(payload, znet_2c);
+        }
+        other => panic!("expected 0x2c PeerEvent::Payload, got {other:?}"),
+    }
+
+    // 4. Verify S->C 0x2d (33-byte ZNet control/voice config) is sent verbatim via RakNetHandle::send.
+    let mut znet_2d_vec = vec![0x2D, 0x00, 0x00, 0x00, 0x01];
+    znet_2d_vec.resize(33, 0x42);
+    let znet_2d = Bytes::from(znet_2d_vec);
+    handle
+        .send(OutboundPacket {
+            peer: peer_id,
+            reliability: Reliability::ReliableOrdered,
+            channel: ChannelId(0),
+            payload: znet_2d.clone(),
+        })
+        .await
+        .unwrap();
+
+    let recv_2d = client.recv_next_frame().await;
+    assert_eq!(recv_2d.message, DecodedMessage::Application(znet_2d));
+
+    handle.shutdown();
+}

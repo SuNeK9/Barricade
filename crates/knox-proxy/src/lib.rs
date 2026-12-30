@@ -10,9 +10,10 @@ pub use capture::{
     PortTag, ProxyError,
 };
 pub use inspect::{
-    DEFAULT_REPORT_LIMIT, DirectionFilter, HandshakeFindings, InspectOptions, InspectionReport,
-    MilestoneStat, PzPacketStats, REPORT_PREVIEW_BYTES, RawUdpEntry, Reply1Finding, Reply2Finding,
-    TimelineEntry, TimelineKind, UnknownUdpFinding, extract_pz_packet_id, format_markdown_report,
-    format_report, inspect_capture, parse_packet_id,
+    DEFAULT_MAX_HEX_BYTES, DEFAULT_REPORT_LIMIT, DirectionFilter, HandshakeFindings,
+    InspectOptions, InspectionReport, MAX_FULL_HEX_BYTES, MilestoneStat, PzPacketStats,
+    REPORT_PREVIEW_BYTES, RawUdpEntry, Reply1Finding, Reply2Finding, TimelineEntry, TimelineKind,
+    UnknownUdpFinding, extract_pz_packet_id, format_markdown_report, format_report,
+    inspect_capture, parse_event_index, parse_packet_id,
 };
 pub use relay::{RelayConfig, RelayShutdown, RelaySummary, RunningRelay, start_relay};

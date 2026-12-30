@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use knox_proxy::inspect::{
-    DirectionFilter, InspectOptions, format_report, inspect_capture, parse_packet_id,
+    DEFAULT_MAX_HEX_BYTES, DirectionFilter, InspectOptions, MAX_FULL_HEX_BYTES, format_report,
+    inspect_capture, parse_event_index, parse_packet_id,
 };
 use knox_proxy::relay::{RelayConfig, start_relay};
 use tracing::info;
@@ -65,18 +66,27 @@ enum Command {
         /// Include formatted hex + ASCII payload dumps (with raw 3-byte `0x86` header).
         #[arg(long)]
         hex: bool,
-        /// Maximum payload bytes dumped per packet when `--hex` is active.
-        #[arg(long, default_value_t = 64)]
-        max_hex_bytes: usize,
+        /// Dump full reassembled payload hex without the 64-byte truncation clamp (bounded at 1 MiB or `--max-hex-bytes`).
+        #[arg(long)]
+        full_hex: bool,
+        /// Maximum payload bytes dumped per packet when `--hex` or `--full-hex` is active (default: 64, or 1 MiB with `--full-hex`).
+        #[arg(long)]
+        max_hex_bytes: Option<usize>,
         /// List raw UDP datagrams prior to RakNet reassembly.
         #[arg(long)]
         raw_udp: bool,
         /// Output a copy-pasteable Markdown protocol analysis report.
         #[arg(long)]
         report: bool,
-        /// Maximum number of initial significant events shown in `--report` sequence section.
-        #[arg(long, default_value_t = 40)]
-        limit: usize,
+        /// Inspect a single 1-based significant event index (matches `--report` and `--timeline` numbering).
+        #[arg(long, value_parser = parse_event_index)]
+        event: Option<u64>,
+        /// Skip the first N matching entries in `--timeline`, `--report`, or `--raw-udp`.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of matching events shown (defaults to 40 in `--report`, unbounded in `--timeline`/`--raw-udp` unless set).
+        #[arg(long)]
+        limit: Option<usize>,
         /// Mask printable ASCII runs of length >= 4 in hex/ASCII previews.
         #[arg(long)]
         redact: bool,
@@ -132,23 +142,35 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             packet_id,
             direction,
             hex,
+            full_hex,
             max_hex_bytes,
             raw_udp,
             report,
+            event,
+            offset,
             limit,
             redact,
         } => {
+            let resolved_max_hex = match (max_hex_bytes, full_hex) {
+                (Some(explicit), true) => explicit.min(MAX_FULL_HEX_BYTES),
+                (Some(explicit), false) => explicit,
+                (None, true) => MAX_FULL_HEX_BYTES,
+                (None, false) => DEFAULT_MAX_HEX_BYTES,
+            };
             let options = InspectOptions {
                 summary,
                 timeline,
                 raw_udp,
                 report,
                 limit,
+                offset,
+                event,
                 redact,
                 packet_id,
                 direction,
-                hex,
-                max_hex_bytes,
+                hex: hex || full_hex,
+                full_hex: full_hex && max_hex_bytes.is_none(),
+                max_hex_bytes: resolved_max_hex,
             };
             let report = inspect_capture(&capture_file, &options)?;
             let rendered = format_report(&report, &options);
