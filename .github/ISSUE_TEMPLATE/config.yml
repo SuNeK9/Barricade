@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing Guide / Руководство для участников
+    url: https://github.com/xhthc/Barricade/blob/main/CONTRIBUTING.md
+    about: Clean-room rules, 6-crate map, PR checks, and zero-PZ local test setup.
+  - name: Security Policy / Безопасность
+    url: https://github.com/xhthc/Barricade/blob/main/SECURITY.md
+    about: Report DoS, remote panics, or authority bypasses privately instead of opening a public issue.

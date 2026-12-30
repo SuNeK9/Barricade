@@ -25,28 +25,28 @@
 
 ```text
 Stock PZ 42.23.0 Client (UDP)
-        │
-        ▼
-┌───────────────────┐  PeerEvent / OutboundPacket (bytes::Bytes + reliability)
-│   barricade-raknet     │  UDP framing, MTU 1400, ACK/NACK, split reassembly, rate limits
-└────────┬──────────┘
-         │
-         ▼
-┌───────────────────┐  PacketRegistry::validate_incoming (direction, auth stage, max bytes)
-│  barricade-protocol    │  Bounded decode/encode (66 gameplay opcodes + 0x2C/0x2D RakVoice)
-└────────┬──────────┘
-         │
-         ▼
-┌───────────────────┐  Fixed-tick authoritative loop (20 Hz default)
-│   barricade-server     │  Sessions · Timed transfer/action queues · Chat · WorldState
-└───┬──────────┬────┘
-    │          │
-    ▼          ▼
+            │
+            ▼
+┌────────────────────────┐  PeerEvent / OutboundPacket (bytes::Bytes + reliability)
+│    barricade-raknet    │  UDP framing, MTU 1400, ACK/NACK, split reassembly, rate limits
+└───────────┬────────────┘
+            │
+            ▼
+┌────────────────────────┐  PacketRegistry::validate_incoming (direction, auth stage, max bytes)
+│   barricade-protocol   │  Bounded decode/encode (66 gameplay opcodes + 0x2C/0x2D RakVoice)
+└───────────┬────────────┘
+            │
+            ▼
+┌────────────────────────┐  Fixed-tick authoritative loop (20 Hz default)
+│    barricade-server    │  Sessions · Timed transfer/action queues · Chat · WorldState
+└──────┬──────────┬──────┘
+       │          │
+       ▼          ▼
 barricade-formats  world.barricadedb v4
-(Muldraugh    (atomic lock + temp + rename,
- .lotpack,     CRC-32, WorldDictionary,
- .tiles,       doors, items, profiles,
- scripts,      seeded_loot_chunks)
+(Muldraugh         (atomic lock + temp + rename,
+ .lotpack,          CRC-32, WorldDictionary,
+ .tiles,            doors, items, profiles,
+ scripts,           seeded_loot_chunks)
  Lua loot)
 ```
 

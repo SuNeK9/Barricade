@@ -1,6 +1,6 @@
 # Status and Verification Log (Project Zomboid Build 42.23.0)
 
-Current baseline: `v0.1-prealpha` (`feat/neon-pre-release`, post-TZ-SHIP-01).
+Current baseline: `v0.1.0-prealpha` (`main`, post-TZ-SHIP-01).
 - **Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in `crates/barricade-protocol/src/registry.rs`, plus `2` RakVoice (`0x2C` / `0x2D`) frames.
 - **Automated tests:** `231` default unit and localhost UDP E2E tests (`cargo test --workspace --locked`) + `4` `#[ignore]` local Build `42.23.0` verification tests.
 

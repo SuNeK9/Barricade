@@ -9,12 +9,19 @@
 <p><strong>English</strong> · <a href="README_RU.md">Русский</a></p>
 
 <p>
+  <a href="https://github.com/xhthc/Barricade/actions/workflows/ci.yml"><img src="https://github.com/xhthc/Barricade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#clean-room-and-license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
+  <a href="docs/PROTOCOL.md"><img src="https://img.shields.io/badge/PZ%20Build-42.23.0-informational" alt="Target: PZ Build 42.23.0"></a>
+</p>
+
+<p>
   <a href="#what-works-right-now">Status</a> ·
   <a href="#resource-usage-vs-vanilla-java-42230">Benchmarks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#known-issues-and-missing-features">Known Issues</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Issues</a>
 </p>
 
@@ -52,7 +59,7 @@ Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room l
 
 ## What works right now
 
-Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified `42.23.0` Steam clients), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). See [docs/STATUS.md](docs/STATUS.md) for full run logs.
+Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified retail `42.23.0` clients running in `-nosteam` mode), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). See [docs/STATUS.md](docs/STATUS.md) for full run logs.
 
 - **Two-client native Muldraugh multiplayer `[LIVE-VERIFIED]`:** Two unmodified Build `42.23.0 bda9fe80f6` clients connect directly to `barricade-server` over RakNet 4 UDP, stream a 13x13 grid (169 chunks) synthesized from `.lotheader`/`.lotpack`/`.tiles`, spawn clothed inside the Muldraugh spawn house, and see each other move in real time. Zero Java exceptions or protocol errors appeared across both client logs in the latest 9-minute two-player playtest.
 - **Shared doors and atomic persistence `[LIVE-VERIFIED]`:** Single doors sync across clients (`0x00C5`) and persist across server restarts in `world.barricadedb` v4 along with player positions, inventories, `WorldDictionary`, and `seeded_loot_chunks` (so emptied containers never re-seed).
@@ -154,7 +161,7 @@ The workspace is organized into six `barricade-*` crates:
 
 **Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
-More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md).
+More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
 
 ## Clean room and license
 

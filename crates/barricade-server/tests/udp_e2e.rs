@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -85,8 +86,7 @@ impl TestServer {
 
     async fn connect(&self) -> Client {
         let socket = UdpSocket::bind(LOCAL).await.unwrap();
-        socket.connect(self.addr).await.unwrap();
-        Client::handshake(socket).await
+        Client::handshake(socket, self.addr).await
     }
 
     async fn stop(self) -> EngineSummary {
@@ -105,18 +105,19 @@ impl TestServer {
 
 struct Client {
     socket: UdpSocket,
+    server_addr: SocketAddr,
     decoder: PassiveRakNetDecoder,
     sequence: U24,
     order: U24,
 }
 
 impl Client {
-    async fn handshake(socket: UdpSocket) -> Self {
-        let server_address = socket.peer_addr().unwrap();
+    async fn handshake(socket: UdpSocket, server_address: SocketAddr) -> Self {
         let client_address = socket.local_addr().unwrap();
         let client_guid = u64::from(client_address.port());
         let mut client = Self {
             socket,
+            server_addr: server_address,
             decoder: PassiveRakNetDecoder::default(),
             sequence: U24::ZERO,
             order: U24::ZERO,
@@ -175,17 +176,39 @@ impl Client {
     }
 
     async fn offline(&mut self, packet: OfflinePacket) -> DecodedDatagram {
-        self.socket.send(&packet.encode().unwrap()).await.unwrap();
+        self.socket
+            .send_to(&packet.encode().unwrap(), self.server_addr)
+            .await
+            .unwrap();
         self.recv().await
     }
 
     async fn recv(&mut self) -> DecodedDatagram {
         let mut buf = [0; 1500];
-        let n = timeout(DEADLINE, self.socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        self.decoder.decode(&buf[..n]).unwrap()
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match timeout(remaining, self.socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+            {
+                Ok((n, src)) if src == self.server_addr => {
+                    return self.decoder.decode(&buf[..n]).unwrap();
+                }
+                Ok(_) => continue,
+                // ICMP Port Unreachable after server shutdown surfaces as ConnectionReset
+                // on Windows (and ConnectionRefused on connected sockets on Linux).
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => panic!("UDP recv_from failed: {err}"),
+            }
+        }
     }
 
     async fn wait_ack(&mut self) {
@@ -208,7 +231,7 @@ impl Client {
                     sequence, frames, ..
                 } => {
                     let ack = encode_ack(&[AckRange::single(sequence)]).unwrap();
-                    self.socket.send(&ack).await.unwrap();
+                    self.socket.send_to(&ack, self.server_addr).await.unwrap();
                     let DecodedMessage::Control(packet) =
                         frames.into_iter().next().unwrap().message
                     else {
@@ -230,7 +253,7 @@ impl Client {
         .encode()
         .unwrap();
         assert!(data.len() <= usize::from(MTU));
-        self.socket.send(&data).await.unwrap();
+        self.socket.send_to(&data, self.server_addr).await.unwrap();
         self.sequence = self.sequence.next();
     }
 
@@ -268,7 +291,10 @@ impl Client {
                     sequence, frames, ..
                 } => {
                     self.socket
-                        .send(&encode_ack(&[AckRange::single(sequence)]).unwrap())
+                        .send_to(
+                            &encode_ack(&[AckRange::single(sequence)]).unwrap(),
+                            self.server_addr,
+                        )
                         .await
                         .unwrap();
                     let Some(frame) = frames.first() else {
@@ -633,7 +659,7 @@ impl Client {
     }
 
     async fn expect_server_quit_and_disconnect(&mut self) {
-        let quit = self.game_reply(packet_id::SERVER_QUIT).await;
+        let quit = self.game_reply_skip_heartbeat(packet_id::SERVER_QUIT).await;
         assert_eq!(quit.encode().as_ref(), &[0x86, 0x00, 0x6c]);
         assert_eq!(
             ServerQuitPacket::decode(&quit.payload).unwrap(),
@@ -1362,7 +1388,7 @@ async fn two_udp_clients_handshake_exchange_and_reconnect() {
             .await;
         client.wait_ack().await;
     }
-    let mut reconnected = Client::handshake(a.socket).await;
+    let mut reconnected = Client::handshake(a.socket, a.server_addr).await;
     reconnected.ping().await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let summary = server.stop().await;

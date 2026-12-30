@@ -1,0 +1,54 @@
+name: Feature request / Запрос функциональности
+description: Propose a Build 42.23.0 protocol packet, subsystem, or server improvement / Предложить пакет протокола 42.23.0, подсистему или улучшение сервера
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/ROADMAP.md](https://github.com/xhthc/Barricade/blob/main/docs/ROADMAP.md) first to see if this capability is already tracked.
+        Keep proposals clean-room: never paste decompiled Java code or copyrighted game assets.
+
+        Сначала проверьте [docs/ROADMAP.md](https://github.com/xhthc/Barricade/blob/main/docs/ROADMAP.md) — возможно, задача уже есть в плане.
+        Соблюдайте принцип clean-room: не вставляйте декомпилированный Java-код и игровые ресурсы.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary crate or area / Основной крейт или область
+      options:
+        - "barricade-core"
+        - "barricade-raknet"
+        - "barricade-protocol"
+        - "barricade-formats"
+        - "barricade-proxy"
+        - "barricade-server"
+        - "Docs / CI / Dev tooling"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or missing capability / Задача или недостающая возможность
+      description: |
+        Describe what is missing today, which Build 42.23.0 gameplay flow or packet IDs are involved, and why it matters.
+
+        Опишите, чего сейчас не хватает, какие игровые сценарии или ID пакетов Build 42.23.0 затронуты и зачем это нужно.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach / Предлагаемый подход
+      description: |
+        Outline the wire codec, server state, bounds/validation rules, or storage changes you have in mind.
+
+        Опишите предполагаемые изменения в кодеках, состоянии сервера, проверках границ или формате хранения.
+    validations:
+      required: true
+  - type: textarea
+    id: testing
+    attributes:
+      label: Verification plan / План проверки
+      description: |
+        How should this be verified (offline unit tests, headless UDP E2E tests, or live 42.23.0 `-nosteam` client session)?
+
+        Как это проверять (офлайн-юнит-тесты, локальные UDP E2E-тесты или живой запуск клиента 42.23.0 в `-nosteam`)?

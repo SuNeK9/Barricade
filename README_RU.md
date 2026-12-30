@@ -9,12 +9,19 @@
 <p><a href="README.md">English</a> · <strong>Русский</strong></p>
 
 <p>
+  <a href="https://github.com/xhthc/Barricade/actions/workflows/ci.yml"><img src="https://github.com/xhthc/Barricade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#чистая-разработка-и-лицензия"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="Лицензия: MIT OR Apache-2.0"></a>
+  <a href="docs/PROTOCOL.md"><img src="https://img.shields.io/badge/PZ%20Build-42.23.0-informational" alt="Цель: PZ Build 42.23.0"></a>
+</p>
+
+<p>
   <a href="#что-работает-сейчас">Статус</a> ·
   <a href="#расход-ресурсов-против-java-сервера-42230">Замеры</a> ·
   <a href="#быстрый-старт">Быстрый старт</a> ·
   <a href="#известные-проблемы-и-чего-пока-нет">Известные проблемы</a> ·
   <a href="#план-разработки">План разработки</a> ·
   <a href="docs/ARCHITECTURE.md">Архитектура</a> ·
+  <a href="CONTRIBUTING.md">Участие</a> ·
   <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Сообщить об ошибке</a>
 </p>
 
@@ -52,7 +59,7 @@
 
 ## Что работает сейчас
 
-У каждого пункта указан уровень проверки: `[LIVE-VERIFIED]` (проверено на чистых клиентах `42.23.0` из Steam), `[E2E-VERIFIED]` (интеграционные тесты по локальному UDP) или `[UNIT-VERIFIED]` (модульные тесты и офлайн-проверки форматов). Подробные протоколы запусков собраны в [docs/STATUS.md](docs/STATUS.md).
+У каждого пункта указан уровень проверки: `[LIVE-VERIFIED]` (проверено на немодифицированных клиентах `42.23.0` в режиме `-nosteam`), `[E2E-VERIFIED]` (интеграционные тесты по локальному UDP) или `[UNIT-VERIFIED]` (модульные тесты и офлайн-проверки форматов). Подробные протоколы запусков собраны в [docs/STATUS.md](docs/STATUS.md).
 
 - **Сетевая игра вдвоём в Малдро `[LIVE-VERIFIED]`:** два немодифицированных клиента Build `42.23.0 bda9fe80f6` подключаются напрямую к `barricade-server` по RakNet 4 UDP, получают сетку 13x13 (169 чанков) из `.lotheader`/`.lotpack`/`.tiles`, появляются в одежде внутри стартового дома в Малдро и видят перемещения друг друга. В последнем 9-минутном плейтесте в логах обоих клиентов не было ни одного Java-исключения и ни одной сетевой ошибки.
 - **Общие двери и сохранение мира `[LIVE-VERIFIED]`:** одиночные двери синхронизируются между клиентами (`0x00C5`) и сохраняются между перезапусками в `world.barricadedb` v4 вместе с координатами игроков, инвентарями, `WorldDictionary` и списком `seeded_loot_chunks` (облутанные контейнеры не заполняются повторно).
@@ -154,7 +161,7 @@ cargo build --release --locked -p barricade-server
 
 **Покрытие протокола:** `66 / 306` игровых опкодов `0x86` Build `42.23.0` зарегистрированы в [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), плюс `2` кадра согласования RakVoice (`0x2C` / `0x2D`).
 
-Дополнительные документы: [Архитектура](docs/ARCHITECTURE.md) · [Протокол](docs/PROTOCOL.md) · [Журнал статуса](docs/STATUS.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md).
+Дополнительные документы: [Архитектура](docs/ARCHITECTURE.md) · [Протокол](docs/PROTOCOL.md) · [Журнал статуса](docs/STATUS.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Участие в разработке](CONTRIBUTING.md) · [Безопасность](SECURITY.md).
 
 ## Чистая разработка и лицензия
 
