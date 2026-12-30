@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use knox_protocol::TARGET_BUILD;
+use knox_server::BoundServer;
 use knox_server::config::ServerConfig;
-use knox_server::engine::ServerEngine;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 // Keep the format boundary available until the server loads world data.
@@ -15,7 +15,7 @@ use knox_formats as _;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Knoxframe server bootstrap for Project Zomboid Build 42.23"
+    about = "Knoxframe UDP server for Project Zomboid Build 42.23"
 )]
 struct Cli {
     /// Load settings from a TOML file.
@@ -37,18 +37,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .try_init()?;
 
     let config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
-    info!(build = %TARGET_BUILD, ?config, "knox-server started; networking disabled");
-    let engine = ServerEngine::new(config)?;
+    let bound = BoundServer::bind(config).await?;
+    info!(build = %TARGET_BUILD, local_addr = %bound.local_addr(), "knox-server listening on UDP");
     let (shutdown, signal) = watch::channel(false);
-    // Pending TZ-04: bind knox_raknet::RakNetServer after worktree merge
-    let (_tx_events, rx_events) = mpsc::channel(256);
-    let (tx_commands, _rx_commands) = mpsc::channel(256);
-    let runner = engine.run(rx_events, tx_commands, signal);
+    let runner = bound.run(signal);
     tokio::pin!(runner);
     let summary = tokio::select! {
         summary = &mut runner => summary,
         result = tokio::signal::ctrl_c() => {
-            shutdown.send(true)?;
+            shutdown.send_replace(true);
             let summary = runner.await;
             result?;
             summary

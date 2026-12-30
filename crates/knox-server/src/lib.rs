@@ -4,7 +4,10 @@ pub mod config;
 pub mod engine;
 pub mod rate_limit;
 pub mod session;
+pub mod transport;
 pub mod world;
+
+pub use transport::{BoundServer, ServerError};
 
 #[cfg(test)]
 mod tests;

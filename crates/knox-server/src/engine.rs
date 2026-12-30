@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use knox_core::{OnlineId, PeerId, ServerTick};
@@ -8,7 +9,7 @@ use knox_protocol::{
 use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::config::{ConfigError, ServerConfig};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
@@ -16,7 +17,7 @@ use crate::session::{PeerSession, SessionManager, SessionState};
 use crate::world::{ServerClock, WorldState};
 
 const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum ServerCommand {
@@ -193,10 +194,18 @@ impl ServerEngine {
                     | IncomingPacketPolicy::Rejected(ProtocolError::UnknownPacketId(_)) => {
                         session.metrics.unknown_packets += 1;
                         *self.stats.unknown_packet_ids.entry(frame.id).or_default() += 1;
-                        debug!(?peer, id = %frame.id, len = frame.payload.len(), "unknown packet");
                         if matches!(policy, IncomingPacketPolicy::Rejected(_)) {
+                            debug!(?peer, id = %frame.id, len = frame.payload.len(), "unknown packet");
                             return violation(session, &mut self.stats);
                         }
+                        info!(
+                            peer_id = peer.0,
+                            online_id = session.online_id.0,
+                            packet_id = %frame.id,
+                            payload_len = frame.payload.len(),
+                            payload_hex = %hex_preview(&frame.payload),
+                            "unknown game packet"
+                        );
                     }
                     IncomingPacketPolicy::Rejected(_) => {
                         return violation(session, &mut self.stats);
@@ -254,6 +263,15 @@ impl ServerEngine {
     }
 }
 
+fn hex_preview(payload: &[u8]) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        for byte in payload.iter().take(16) {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    })
+}
+
 fn rate_limited(
     session: &mut PeerSession,
     stats: &mut EngineStats,
@@ -289,6 +307,13 @@ mod tests {
     use super::*;
     use knox_core::{ChannelId, ChunkCoord, Reliability, WorldPos};
     use knox_protocol::{AuthPolicy, DirectionPolicy, PacketDescriptor};
+
+    #[test]
+    fn discovery_preview_preserves_leading_zeros_and_stops_at_16_bytes() {
+        assert_eq!(hex_preview(&[]).to_string(), "");
+        assert_eq!(hex_preview(&[0, 1, 0xab]).to_string(), "0001ab");
+        assert_eq!(hex_preview(&[0xff; 17]).to_string(), "ff".repeat(16));
+    }
 
     #[test]
     fn session_phase_gates_packets_and_disconnect_removes_world_membership() {
