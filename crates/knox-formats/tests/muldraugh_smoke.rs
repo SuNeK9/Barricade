@@ -202,14 +202,7 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                     0x00 => {}
                     0x08 => pos += 14,
                     0x10 => pos += 11,
-                    0x11 => {
-                        pos += 24;
-                        let hc = raw[pos];
-                        pos += 1;
-                        if hc != 0 {
-                            pos += 2;
-                        }
-                    }
+                    0x11 => pos += 25,
                     0x1A => {
                         pos += 10;
                         for _ in 0..4 {
@@ -223,29 +216,22 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                     }
                     0x1C => pos += 2,
                     0x1D => {
-                        pos += 9;
-                        let cm = raw[pos];
-                        pos += 1;
-                        if cm == 0 {
-                            pos += 13;
-                        } else {
-                            let hb = raw[pos];
-                            pos += 1;
-                            if hb == 0 {
-                                pos += 12;
-                            } else {
-                                pos += 2;
-                                let hbi = raw[pos];
-                                pos += 1;
-                                if hbi != 0 {
-                                    let n = usize::from(u16::from_be_bytes(
-                                        raw[pos..pos + 2].try_into().unwrap(),
-                                    ));
-                                    pos += 2 + n;
-                                }
-                                pos += 20;
+                        // lightRoom(1) + roomId(8) + activated(1) + canBeModified(1)
+                        let cm = raw[pos + 10];
+                        pos += 11;
+                        if cm != 0 {
+                            // useBattery(1) + hasBattery(1) + hasBulb(1)
+                            let hb = raw[pos + 2];
+                            pos += 3;
+                            if hb != 0 {
+                                let n = usize::from(u16::from_be_bytes(
+                                    raw[pos..pos + 2].try_into().unwrap(),
+                                ));
+                                pos += 2 + n;
                             }
+                            pos += 20;
                         }
+                        pos += 12;
                     }
                     0x29 => pos += 1,
                     _ => return,
@@ -304,8 +290,12 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     let mut unresolved_names: HashSet<String> = HashSet::new();
     let mut total_doors = 0usize;
     let mut total_windows = 0usize;
+    let mut total_stoves = 0usize;
+    let mut total_light_switches = 0usize;
+    let mut total_garage_or_double_doors = 0usize;
     let mut total_containers = 0usize;
     let mut total_trees = 0usize;
+    let mut spawn_house_stove_verified = false;
     let mut total_raw_bytes = 0usize;
     let mut total_wire_bytes = 0usize;
     let mut min_wire = usize::MAX;
@@ -328,9 +318,49 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         let vstats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
         assert_eq!(vstats.world_version, WORLD_VERSION_42_23);
         assert_eq!(vstats.door_count, chunk.doors.len());
+        assert_eq!(vstats.window_count, chunk.windows.len());
+        assert_eq!(vstats.stove_count, chunk.stoves.len());
+        assert_eq!(vstats.light_switch_count, chunk.light_switches.len());
         assert_eq!(vstats.container_count, chunk.containers.len());
         assert_eq!(vstats.trailer_len, 28);
         verified_chunks += 1;
+
+        total_garage_or_double_doors += chunk
+            .doors
+            .iter()
+            .filter(|d| d.double_door_index.is_some() || d.garage_door_index.is_some())
+            .count();
+
+        if let Some(stove) = chunk.stoves.iter().find(|s| {
+            s.square
+                == SquareCoord {
+                    x: 10692,
+                    y: 9385,
+                    z: 0,
+                }
+        }) {
+            assert_eq!(stove.sprite_name, "appliances_cooking_01_12");
+            assert_eq!(stove.container_type.as_deref(), Some("stove"));
+            // Verify the serialized chunk contains class_id=0x10 (IsoStove) for sprite 12 with activated=0 tail.
+            let marker: [u8; 7] = [0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 12];
+            let pos = chunk
+                .raw_iso_chunk
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .expect("spawn-house stove must serialize as IsoStove class_id=16");
+            // After sprite_id(4)+obh(1)+ext(2)+cnt(1)+str("stove")(7)+exp(1)+grp(2)+loot(1)+cap(4) = 19 bytes after sprite_id:
+            let tail_start = pos + marker.len() + 1 + 2 + 1 + 2 + 5 + 1 + 2 + 1 + 4;
+            assert_eq!(
+                &chunk.raw_iso_chunk[tail_start..tail_start + 11],
+                &[0u8; 11],
+                "spawn-house IsoStove must serialize OFF (activated=0, 11 zero bytes)"
+            );
+            spawn_house_stove_verified = true;
+            println!(
+                "SPAWN_HOUSE_STOVE: square={:?} obj_index={} sprite={} class_id=16 activated=0",
+                stove.square, stove.obj_index, stove.sprite_name
+            );
+        }
 
         let local_cx = coord.x.rem_euclid(32) as u8;
         let local_cy = coord.y.rem_euclid(32) as u8;
@@ -354,6 +384,8 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         total_tiles += chunk_tile_count;
         total_doors += vstats.door_count;
         total_windows += vstats.window_count;
+        total_stoves += vstats.stove_count;
+        total_light_switches += vstats.light_switch_count;
         total_containers += vstats.container_count;
         total_trees += vstats.tree_count;
         total_raw_bytes += chunk.raw_iso_chunk.len();
@@ -371,7 +403,7 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     let resolved_pct = (resolved_tiles as f64) * 100.0 / (total_tiles.max(1) as f64);
 
     println!(
-        "MULDRAUGH_169: synth_ms={synth_ms:.2} cached_cells={} non_empty={non_empty_chunks}/169 verified={verified_chunks}/169 tiles_resolved={resolved_tiles}/{total_tiles} ({resolved_pct:.2}%) unresolved_unique={} doors={total_doors} windows={total_windows} containers={total_containers} trees={total_trees} raw_total_kib={:.1} wire_total_kib={:.1} wire_min={min_wire} wire_max={max_wire} raw_min={min_raw} raw_max={max_raw}",
+        "MULDRAUGH_169: synth_ms={synth_ms:.2} cached_cells={} non_empty={non_empty_chunks}/169 verified={verified_chunks}/169 tiles_resolved={resolved_tiles}/{total_tiles} ({resolved_pct:.2}%) unresolved_unique={} doors={total_doors} (multi={total_garage_or_double_doors}) windows={total_windows} stoves={total_stoves} light_switches={total_light_switches} containers={total_containers} trees={total_trees} raw_total_kib={:.1} wire_total_kib={:.1} wire_min={min_wire} wire_max={max_wire} raw_min={min_raw} raw_max={max_raw}",
         loader.cached_cells(),
         unresolved_names.len(),
         total_raw_bytes as f64 / 1024.0,
@@ -384,7 +416,11 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         "unresolved: {unresolved_names:?}"
     );
     assert!(total_doors > 0);
+    assert!(total_garage_or_double_doors > 0);
     assert!(total_windows > 0);
+    assert!(total_stoves > 0);
+    assert!(total_light_switches > 0);
+    assert!(spawn_house_stove_verified);
     assert!(total_containers > 0);
     assert_eq!(loader.cached_cells(), 1);
 
@@ -672,16 +708,65 @@ fn smoke_build_42_23_item_schema_and_loot_tables() {
             roll_a, roll_b,
             "non-deterministic roll for {room}/{container}"
         );
+        let mut saw_non_empty = !roll_a.is_empty();
+        for offset in 0..32u64 {
+            let rolled =
+                tables.roll_container_loot(room, container, seed + offset, 6, &report.catalog);
+            if !rolled.is_empty() {
+                saw_non_empty = true;
+            }
+            for full_type in &rolled {
+                assert!(
+                    report.catalog.get(full_type).is_some(),
+                    "rolled unknown item `{full_type}` for {room}/{container}"
+                );
+            }
+        }
         assert!(
-            !roll_a.is_empty(),
-            "expected non-empty loot roll for {room}/{container}"
+            saw_non_empty,
+            "expected non-empty loot roll across 32 seeds for {room}/{container}"
         );
-        for full_type in &roll_a {
+        println!("SAMPLE_LOOT {room}/{container}: {roll_a:?}");
+    }
+
+    // Verify stoves/microwaves/fridges NEVER spawn random `other` junk (rope/switchblade/screwdriver).
+    const FORBIDDEN_APPLIANCE_JUNK: &[&str] = &[
+        "Base.Rope",
+        "Base.SwitchKnife",
+        "Base.Screwdriver",
+        "Base.KnifePocket",
+    ];
+    for room in ["livingroom", "bedroom", "all"] {
+        for seed in 0..64u64 {
+            let stove_items = tables.roll_container_loot(room, "stove", seed, 4, &report.catalog);
             assert!(
-                report.catalog.get(full_type).is_some(),
-                "rolled unknown item `{full_type}` for {room}/{container}"
+                stove_items.is_empty(),
+                "stove in {room} must spawn empty, got {stove_items:?}"
             );
         }
-        println!("SAMPLE_LOOT {room}/{container}: {roll_a:?}");
+    }
+    for room in ["livingroom", "kitchen", "bedroom", "all"] {
+        for seed in 0..64u64 {
+            for container in ["stove", "microwave", "fridge", "freezer"] {
+                let items = tables.roll_container_loot(room, container, seed, 4, &report.catalog);
+                for ft in &items {
+                    assert!(
+                        !FORBIDDEN_APPLIANCE_JUNK.contains(&ft.as_str()),
+                        "{room}/{container} must never spawn junk `{ft}`"
+                    );
+                    if container == "stove" || container == "microwave" {
+                        let def = report.catalog.get(ft).unwrap();
+                        assert!(
+                            matches!(
+                                def.typed_stats().class,
+                                knox_formats::ItemClass::Food | knox_formats::ItemClass::Normal
+                            ),
+                            "{room}/{container} rolled non-cooking/food item `{ft}` ({:?})",
+                            def.typed_stats().class
+                        );
+                    }
+                }
+            }
+        }
     }
 }

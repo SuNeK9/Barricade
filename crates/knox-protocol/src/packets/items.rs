@@ -1,111 +1,237 @@
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use knox_core::SquareCoord;
 
-use super::{ItemWireSpec, encode_inventory_item, frame, packet_id, require};
+use super::{
+    ItemWireSpec, MAX_ITEM_BLOB_BYTES, MIN_EXTRA_DATA_BYTES, encode_inventory_item, frame,
+    packet_id, require,
+};
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
 const MAX_ADD_BYTES: usize = 65536;
 const MAX_REMOVE_BYTES: usize = 4096;
 const MAX_ITEMS: usize = 1024;
+const MAX_FLOOR_EXTRA_SQUARES: usize = 127;
+const MAX_EXTRA_STR: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Build `42.23.0` `zombie.network.fields.ContainerID` (`ContainerType` ordinals `0x00..=0x09`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContainerId {
-    Ground(SquareCoord),
-    Floor {
+    /// Tag `0x00`: Undefined / null container endpoint (1 B).
+    Undefined,
+    /// Tag `0x01`: `DeadBody` (`Tile, index: i16`, 12 B) — NOT Floor!
+    DeadBody { square: SquareCoord, index: i16 },
+    /// Tag `0x02`: `WorldObject` (`Tile, world_item_id: i32`, 14 B).
+    WorldObject {
+        square: SquareCoord,
+        world_item_id: i32,
+    },
+    /// Tag `0x03`: `IsoObject` (`Tile, object_index: i16`, 12 B).
+    IsoObject {
         square: SquareCoord,
         object_index: i16,
     },
+    /// Tag `0x04`: `ObjectContainer` (`Tile, object_index: i16, container_index: i16`, 14 B).
     ObjectContainer {
         square: SquareCoord,
         object_index: i16,
         container_index: i16,
     },
+    /// Tag `0x07`: `PlayerInventory` (`player_id: i16`, 3 B).
     PlayerInventory(i16),
+    /// Tag `0x08`: `InventoryContainer` (`player_id: i16, container_item_id: i32`, 7 B).
+    InventoryContainer {
+        player_id: i16,
+        container_item_id: i32,
+    },
+    /// Tag `0x09`: `Floor` (`Tile, list8((i32 x, i32 y))`, `11 + 8*n` B).
+    Floor {
+        square: SquareCoord,
+        extra_squares: Vec<(i32, i32)>,
+    },
 }
 
 impl ContainerId {
-    fn validate(self) -> Result<(), ProtocolError> {
+    /// Convenience constructor for a single-square `0x09 Floor` container (`extra_squares = []`).
+    #[must_use]
+    pub fn floor(square: SquareCoord) -> Self {
+        Self::Floor {
+            square,
+            extra_squares: Vec::new(),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), ProtocolError> {
         let valid = match self {
-            Self::PlayerInventory(id) => id >= 0,
-            Self::Ground(square) => SquareCoord::is_valid_z(square.z),
-            Self::Floor {
+            Self::Undefined => true,
+            Self::DeadBody { square, index } => SquareCoord::is_valid_z(square.z) && *index >= 0,
+            Self::WorldObject {
+                square,
+                world_item_id,
+            } => SquareCoord::is_valid_z(square.z) && *world_item_id > 0,
+            Self::IsoObject {
                 square,
                 object_index,
-            } => SquareCoord::is_valid_z(square.z) && object_index >= 0,
+            } => SquareCoord::is_valid_z(square.z) && *object_index >= -1,
             Self::ObjectContainer {
                 square,
                 object_index,
                 container_index,
-            } => SquareCoord::is_valid_z(square.z) && object_index >= 0 && container_index >= 0,
+            } => SquareCoord::is_valid_z(square.z) && *object_index >= 0 && *container_index >= 0,
+            Self::PlayerInventory(id) => *id >= 0,
+            Self::InventoryContainer {
+                player_id,
+                container_item_id,
+            } => *player_id >= 0 && *container_item_id > 0,
+            Self::Floor {
+                square,
+                extra_squares,
+            } => {
+                if !SquareCoord::is_valid_z(square.z)
+                    || extra_squares.len() > MAX_FLOOR_EXTRA_SQUARES
+                {
+                    false
+                } else {
+                    let mut seen = HashSet::with_capacity(extra_squares.len());
+                    extra_squares.iter().all(|&xy| seen.insert(xy))
+                }
+            }
         };
         require(valid, "container reference")
     }
 
-    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         Self::read_kind(r.read_u8()?, r)
     }
 
-    fn read_kind(kind: u8, r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read_kind(kind: u8, r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+        let read_tile = |r: &mut PacketReader<'_>| -> Result<SquareCoord, ProtocolError> {
+            Ok(SquareCoord {
+                x: r.read_i32_be()?,
+                y: r.read_i32_be()?,
+                z: r.read_i8()?,
+            })
+        };
         let container = match kind {
-            1 | 4 | 9 => {
-                let square = SquareCoord {
-                    x: r.read_i32_be()?,
-                    y: r.read_i32_be()?,
-                    z: r.read_i8()?,
-                };
-                if kind == 9 {
-                    require(r.read_u8()? == 0, "ground flags")?;
-                    Self::Ground(square)
-                } else if kind == 1 {
-                    Self::Floor {
-                        square,
-                        object_index: r.read_i16_be()?,
-                    }
-                } else {
-                    Self::ObjectContainer {
-                        square,
-                        object_index: r.read_i16_be()?,
-                        container_index: r.read_i16_be()?,
-                    }
+            0 => Self::Undefined,
+            1 => {
+                let square = read_tile(r)?;
+                Self::DeadBody {
+                    square,
+                    index: r.read_i16_be()?,
+                }
+            }
+            2 => {
+                let square = read_tile(r)?;
+                Self::WorldObject {
+                    square,
+                    world_item_id: r.read_i32_be()?,
+                }
+            }
+            3 => {
+                let square = read_tile(r)?;
+                Self::IsoObject {
+                    square,
+                    object_index: r.read_i16_be()?,
+                }
+            }
+            4 => {
+                let square = read_tile(r)?;
+                Self::ObjectContainer {
+                    square,
+                    object_index: r.read_i16_be()?,
+                    container_index: r.read_i16_be()?,
                 }
             }
             7 => Self::PlayerInventory(r.read_i16_be()?),
+            8 => Self::InventoryContainer {
+                player_id: r.read_i16_be()?,
+                container_item_id: r.read_i32_be()?,
+            },
+            9 => {
+                let square = read_tile(r)?;
+                let count = usize::from(r.read_u8()?);
+                check_limit("floor squares", count, MAX_FLOOR_EXTRA_SQUARES)?;
+                require(count <= r.remaining() / 8, "floor squares")?;
+                let mut extra_squares = Vec::with_capacity(count);
+                for _ in 0..count {
+                    extra_squares.push((r.read_i32_be()?, r.read_i32_be()?));
+                }
+                Self::Floor {
+                    square,
+                    extra_squares,
+                }
+            }
             _ => return Err(ProtocolError::InvalidField("container type")),
         };
         container.validate()?;
         Ok(container)
     }
 
-    fn write(self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         self.validate()?;
+        let write_tile = |w: &mut PacketWriter, square: SquareCoord| {
+            w.write_i32_be(square.x);
+            w.write_i32_be(square.y);
+            w.write_i8(square.z);
+        };
         match self {
+            Self::Undefined => w.write_u8(0),
+            Self::DeadBody { square, index } => {
+                w.write_u8(1);
+                write_tile(w, *square);
+                w.write_i16_be(*index);
+            }
+            Self::WorldObject {
+                square,
+                world_item_id,
+            } => {
+                w.write_u8(2);
+                write_tile(w, *square);
+                w.write_i32_be(*world_item_id);
+            }
+            Self::IsoObject {
+                square,
+                object_index,
+            } => {
+                w.write_u8(3);
+                write_tile(w, *square);
+                w.write_i16_be(*object_index);
+            }
+            Self::ObjectContainer {
+                square,
+                object_index,
+                container_index,
+            } => {
+                w.write_u8(4);
+                write_tile(w, *square);
+                w.write_i16_be(*object_index);
+                w.write_i16_be(*container_index);
+            }
             Self::PlayerInventory(id) => {
                 w.write_u8(7);
-                w.write_i16_be(id);
+                w.write_i16_be(*id);
             }
-            Self::Ground(square)
-            | Self::Floor { square, .. }
-            | Self::ObjectContainer { square, .. } => {
-                let (kind, object) = match self {
-                    Self::Floor { object_index, .. } => (1, Some(object_index)),
-                    Self::ObjectContainer { object_index, .. } => (4, Some(object_index)),
-                    _ => (9, None),
-                };
-                w.write_u8(kind);
-                w.write_i32_be(square.x);
-                w.write_i32_be(square.y);
-                w.write_i8(square.z);
-                if let Some(index) = object {
-                    w.write_i16_be(index);
-                } else {
-                    w.write_u8(0);
-                }
-                if let Self::ObjectContainer {
-                    container_index, ..
-                } = self
-                {
-                    w.write_i16_be(container_index);
+            Self::InventoryContainer {
+                player_id,
+                container_item_id,
+            } => {
+                w.write_u8(8);
+                w.write_i16_be(*player_id);
+                w.write_i32_be(*container_item_id);
+            }
+            Self::Floor {
+                square,
+                extra_squares,
+            } => {
+                w.write_u8(9);
+                write_tile(w, *square);
+                w.write_u8(extra_squares.len() as u8);
+                for &(x, y) in extra_squares {
+                    w.write_i32_be(x);
+                    w.write_i32_be(y);
                 }
             }
         }
@@ -113,7 +239,7 @@ impl ContainerId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestItemsForContainerPacket {
     pub player_id: i16,
     pub container: ContainerId,
@@ -122,9 +248,16 @@ pub struct RequestItemsForContainerPacket {
 impl RequestItemsForContainerPacket {
     fn validate(&self) -> Result<(), ProtocolError> {
         require(
-            self.player_id >= 0 && !matches!(self.container, ContainerId::PlayerInventory(_)),
+            self.player_id >= 0
+                && !matches!(
+                    self.container,
+                    ContainerId::Undefined
+                        | ContainerId::PlayerInventory(_)
+                        | ContainerId::InventoryContainer { .. }
+                ),
             "container request",
-        )
+        )?;
+        self.container.validate()
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
@@ -147,16 +280,17 @@ impl RequestItemsForContainerPacket {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemTransfer {
     pub transaction_id: u8,
     pub player_id: i16,
+    /// Instance item ID, or `-1` sentinel when targeting a `0x02 WorldObject` / `0x01 DeadBody`.
     pub item_id: i32,
     pub source: ContainerId,
     pub destination: ContainerId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemTransactionPacket {
     Request(ItemTransfer),
     Accept {
@@ -167,16 +301,29 @@ pub enum ItemTransactionPacket {
         transfer: ItemTransfer,
         duration_ms: i64,
     },
-    /// Two-byte cancellation in the server contract; no Reject in the M1 capture.
+    /// Two-byte cancellation in the server contract.
     Reject {
         transaction_id: u8,
     },
 }
 
 impl ItemTransfer {
-    fn validate(self, request: bool) -> Result<(), ProtocolError> {
-        require(self.player_id >= 0 && self.item_id > 0, "transaction IDs")?;
-        require(!request || self.player_id < 4, "transaction slot")
+    fn validate(&self, request: bool) -> Result<(), ProtocolError> {
+        require(self.player_id >= 0, "transaction player")?;
+        require(!request || self.player_id < 4, "transaction slot")?;
+        if self.item_id == -1 {
+            require(
+                matches!(
+                    self.source,
+                    ContainerId::WorldObject { .. } | ContainerId::DeadBody { .. }
+                ),
+                "transaction sentinel source",
+            )?;
+        } else {
+            require(self.item_id > 0, "transaction IDs")?;
+        }
+        self.source.validate()?;
+        self.destination.validate()
     }
 }
 
@@ -199,23 +346,36 @@ impl ItemTransactionPacket {
             destination: ContainerId::read(&mut r)?,
         };
         transfer.validate(tag == 1)?;
-        let packet = match (tag, r.read_u8()?) {
-            (1, 0) => Self::Request(transfer),
-            (2 | 3, 4) => {
-                let duration_ms = r.read_i64_be()?;
-                require(duration_ms >= 0, "transaction duration")?;
-                if tag == 2 {
-                    Self::Accept {
-                        transfer,
-                        duration_ms,
-                    }
-                } else {
-                    Self::Done {
-                        transfer,
-                        duration_ms,
-                    }
-                }
+        let flags = r.read_u8()?;
+        require(flags & !0x0F == 0, "transaction state or result")?;
+        if flags & 0x01 != 0 {
+            let _extra = r.read_string_limited(MAX_EXTRA_STR)?;
+        }
+        if flags & 0x02 != 0 {
+            require(r.read_u8()? <= 7, "transaction direction")?;
+        }
+        let duration_ms = if flags & 0x04 != 0 {
+            let ms = r.read_i64_be()?;
+            require(ms >= 0, "transaction duration")?;
+            Some(ms)
+        } else {
+            None
+        };
+        if flags & 0x08 != 0 {
+            for _ in 0..3 {
+                require(r.read_f32_be()?.is_finite(), "transaction offset")?;
             }
+        }
+        let packet = match (tag, duration_ms) {
+            (1, None) => Self::Request(transfer),
+            (2, Some(duration_ms)) => Self::Accept {
+                transfer,
+                duration_ms,
+            },
+            (3, Some(duration_ms)) => Self::Done {
+                transfer,
+                duration_ms,
+            },
             _ => return Err(ProtocolError::InvalidField("transaction state or result")),
         };
         r.ensure_eof()?;
@@ -224,18 +384,18 @@ impl ItemTransactionPacket {
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
         let mut w = PacketWriter::new();
-        let (tag, transfer, duration) = match *self {
+        let (tag, transfer, duration) = match self {
             Self::Request(transfer) => (1, transfer, None),
             Self::Accept {
                 transfer,
                 duration_ms,
-            } => (2, transfer, Some(duration_ms)),
+            } => (2, transfer, Some(*duration_ms)),
             Self::Done {
                 transfer,
                 duration_ms,
-            } => (3, transfer, Some(duration_ms)),
+            } => (3, transfer, Some(*duration_ms)),
             Self::Reject { transaction_id } => {
-                w.write_bytes(&[transaction_id, 0]);
+                w.write_bytes(&[*transaction_id, 0]);
                 return Ok(frame(packet_id::ITEM_TRANSACTION, w));
             }
         };
@@ -258,7 +418,7 @@ impl ItemTransactionPacket {
     }
 }
 
-fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32>, ProtocolError> {
+pub(super) fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32>, ProtocolError> {
     check_limit("item IDs", count, MAX_ITEMS)?;
     require(count <= r.remaining() / 4, "item ID count")?;
     let mut ids = Vec::with_capacity(count);
@@ -270,7 +430,7 @@ fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32>, Protocol
     Ok(ids)
 }
 
-fn write_ids(w: &mut PacketWriter, ids: &[i32]) -> Result<(), ProtocolError> {
+pub(super) fn write_ids(w: &mut PacketWriter, ids: &[i32]) -> Result<(), ProtocolError> {
     for &id in ids {
         require(id > 0, "item ID")?;
         w.write_i32_be(id);
@@ -364,6 +524,29 @@ impl InventoryItem {
             uses,
             fields: Bytes::copy_from_slice(r.read_remaining()),
         })
+    }
+
+    /// Encodes the raw `InventoryItem.save` byte payload (without the 4-byte length prefix).
+    pub fn to_raw_blob(&self) -> Result<Bytes, ProtocolError> {
+        require(self.item_id > 0 && self.registry_id >= 0, "item IDs")?;
+        let size = 8
+            + 4 * usize::from(self.uses.is_some())
+            + usize::from(self.condition.is_some())
+            + self.fields.len();
+        check_limit("item blob", size, MAX_ITEM_BLOB_BYTES)?;
+        let mut w = PacketWriter::with_capacity(size);
+        w.write_i16_be(self.registry_id);
+        w.write_u8(0xff);
+        w.write_i32_be(self.item_id);
+        w.write_u8(self.flags | (u8::from(self.condition.is_some()) << 2));
+        if let Some(uses) = self.uses {
+            w.write_i32_be(uses);
+        }
+        if let Some(condition) = self.condition {
+            w.write_u8(condition);
+        }
+        w.write_bytes(&self.fields);
+        Ok(w.finish())
     }
 
     fn minimal(item_id: i32, registry_id: i16, condition: Option<u8>, weapon: bool) -> Self {
@@ -504,7 +687,7 @@ impl AddInventoryItemToContainerPacket {
         require(!self.items.is_empty(), "item entry count")?;
         check_limit("item entries", self.items.len(), MAX_ITEMS)?;
         let mut w = PacketWriter::new();
-        match self.container {
+        match &self.container {
             Some(container) => container.write(&mut w)?,
             None => w.write_u8(0),
         }
@@ -516,12 +699,205 @@ impl AddInventoryItemToContainerPacket {
     }
 }
 
+/// `0x0081 AddItemToMap` (S->C, class `6` `IsoWorldInventoryObject`) — spawns a visible 3D
+/// ground item on a square (`05-items-inventory-loot.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddItemToMapPacket {
+    pub xoff: f32,
+    pub yoff: f32,
+    pub zoff: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Raw `InventoryItem.save` blob (preceded by `i32` length on the wire).
+    pub item_blob: Bytes,
+    pub drop_time: f64,
+    pub flags: u8,
+    pub square: SquareCoord,
+    pub object_index: i32,
+    pub special: bool,
+    pub world: bool,
+}
+
+impl AddItemToMapPacket {
+    /// Builds a standard ground world item at `square` with `object_index`.
+    #[must_use]
+    pub fn ground_item(
+        square: SquareCoord,
+        object_index: i32,
+        item_blob: impl Into<Bytes>,
+        xoff: f32,
+        yoff: f32,
+        zoff: f32,
+    ) -> Self {
+        Self {
+            xoff,
+            yoff,
+            zoff,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            item_blob: item_blob.into(),
+            drop_time: 0.0,
+            flags: 0x00,
+            square,
+            object_index,
+            special: false,
+            world: true,
+        }
+    }
+
+    /// Extracts the `item_id` (`i32` at blob offset `3..7`) from `item_blob`.
+    #[must_use]
+    pub fn item_id(&self) -> Option<i32> {
+        let bytes: [u8; 4] = self.item_blob.get(3..7)?.try_into().ok()?;
+        Some(i32::from_be_bytes(bytes))
+    }
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        for v in [
+            self.xoff,
+            self.yoff,
+            self.zoff,
+            self.offset_x,
+            self.offset_y,
+        ] {
+            require(v.is_finite(), "world item offset")?;
+        }
+        require(self.drop_time.is_finite(), "world item dropTime")?;
+        require(
+            self.item_blob.len() >= MIN_EXTRA_DATA_BYTES
+                && self.item_blob.len() <= MAX_ITEM_BLOB_BYTES,
+            "world item blob",
+        )?;
+        // Bit 0x02 introduces variable GameEntity components; only 0x01|0x04 flag bits supported here.
+        require(self.flags & !(0x01 | 0x04) == 0, "world item flags")?;
+        require(
+            SquareCoord::is_valid_z(self.square.z) && self.object_index >= 0,
+            "world item square",
+        )
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        check_limit("AddItemToMap", payload.len(), MAX_ADD_BYTES)?;
+        let mut r = PacketReader::new(payload);
+        require(r.read_bool()? && r.read_u8()? == 6, "world item class")?;
+        let xoff = r.read_f32_be()?;
+        let yoff = r.read_f32_be()?;
+        let zoff = r.read_f32_be()?;
+        let offset_x = r.read_f32_be()?;
+        let offset_y = r.read_f32_be()?;
+        let blob_len_raw = r.read_i32_be()?;
+        let blob_len = usize::try_from(blob_len_raw)
+            .map_err(|_| ProtocolError::InvalidField("world item blob"))?;
+        require(
+            (MIN_EXTRA_DATA_BYTES..=MAX_ITEM_BLOB_BYTES).contains(&blob_len),
+            "world item blob",
+        )?;
+        let item_blob = Bytes::copy_from_slice(r.read_bytes_exact(blob_len)?);
+        let drop_time = r.read_f64_be()?;
+        let flags = r.read_u8()?;
+        let x = r.read_i32_be()?;
+        let y = r.read_i32_be()?;
+        let z = i8::try_from(r.read_i32_be()?)
+            .map_err(|_| ProtocolError::InvalidField("world item z"))?;
+        let object_index = r.read_i32_be()?;
+        let special = r.read_bool()?;
+        let world = r.read_bool()?;
+        r.ensure_eof()?;
+        let packet = Self {
+            xoff,
+            yoff,
+            zoff,
+            offset_x,
+            offset_y,
+            item_blob,
+            drop_time,
+            flags,
+            square: SquareCoord { x, y, z },
+            object_index,
+            special,
+            world,
+        };
+        packet.validate()?;
+        Ok(packet)
+    }
+
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        let mut w = PacketWriter::with_capacity(53 + self.item_blob.len());
+        w.write_bool(true);
+        w.write_u8(6);
+        for v in [
+            self.xoff,
+            self.yoff,
+            self.zoff,
+            self.offset_x,
+            self.offset_y,
+        ] {
+            w.write_f32_be(v);
+        }
+        w.write_i32_be(self.item_blob.len() as i32);
+        w.write_bytes(&self.item_blob);
+        w.write_f64_be(self.drop_time);
+        w.write_u8(self.flags);
+        w.write_i32_be(self.square.x);
+        w.write_i32_be(self.square.y);
+        w.write_i32_be(i32::from(self.square.z));
+        w.write_i32_be(self.object_index);
+        w.write_bool(self.special);
+        w.write_bool(self.world);
+        Ok(frame(packet_id::ADD_ITEM_TO_MAP, w))
+    }
+}
+
+/// `0x0084 RemoveItemFromSquare` (S->C, exact 11 B payload / 14 B framed):
+/// `Q (i32 x, i32 y, i8 z), i16 object_index` (`05-items-inventory-loot.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveItemFromSquarePacket {
+    pub square: SquareCoord,
+    pub object_index: i16,
+}
+
+impl RemoveItemFromSquarePacket {
+    fn validate(self) -> Result<(), ProtocolError> {
+        require(
+            SquareCoord::is_valid_z(self.square.z) && self.object_index >= 0,
+            "remove item square",
+        )
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = PacketReader::new(payload);
+        let packet = Self {
+            square: SquareCoord {
+                x: r.read_i32_be()?,
+                y: r.read_i32_be()?,
+                z: r.read_i8()?,
+            },
+            object_index: r.read_i16_be()?,
+        };
+        r.ensure_eof()?;
+        packet.validate()?;
+        Ok(packet)
+    }
+
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        let mut w = PacketWriter::with_capacity(11);
+        w.write_i32_be(self.square.x);
+        w.write_i32_be(self.square.y);
+        w.write_i8(self.square.z);
+        w.write_i16_be(self.object_index);
+        Ok(frame(packet_id::REMOVE_ITEM_FROM_SQUARE, w))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const OBJECT: [u8; 14] = [4, 0, 0, 0, 42, 0, 0, 0, 9, 255, 0, 3, 0, 1];
-    const FLOOR: [u8; 12] = [1, 0, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0];
+    const DEAD_BODY: [u8; 12] = [1, 0, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0];
+    const WORLD_OBJ: [u8; 14] = [2, 0, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0, 0, 77];
     const PLAYER: [u8; 3] = [7, 0, 5];
 
     fn check<T>(body: &[u8], decode: fn(&[u8]) -> Result<T, ProtocolError>) -> T {
@@ -533,15 +909,62 @@ mod tests {
     }
 
     #[test]
-    fn fetch_only_addresses_floor_and_object_containers() {
-        for target in [&FLOOR[..], &OBJECT] {
-            let body = [&[0, 7][..], target].concat();
-            let fetch = check(&body, RequestItemsForContainerPacket::decode);
-            let frame = fetch.encode().unwrap();
-            assert_eq!(frame.id.0, 134);
-            assert_eq!(frame.payload.as_ref(), body);
-        }
-        for target in [&PLAYER[..], &[0], &[2], &[255]] {
+    fn container_id_01_dead_body_02_world_object_09_floor_roundtrip() {
+        let dead = RequestItemsForContainerPacket {
+            player_id: 7,
+            container: ContainerId::DeadBody {
+                square: SquareCoord { x: 42, y: 9, z: 0 },
+                index: 0,
+            },
+        };
+        let dead_wire = [&[0, 7][..], &DEAD_BODY].concat();
+        assert_eq!(
+            check(&dead_wire, RequestItemsForContainerPacket::decode),
+            dead
+        );
+        assert_eq!(dead.encode().unwrap().payload.as_ref(), dead_wire);
+
+        let world = RequestItemsForContainerPacket {
+            player_id: 7,
+            container: ContainerId::WorldObject {
+                square: SquareCoord { x: 42, y: 9, z: 0 },
+                world_item_id: 77,
+            },
+        };
+        let world_wire = [&[0, 7][..], &WORLD_OBJ].concat();
+        assert_eq!(
+            check(&world_wire, RequestItemsForContainerPacket::decode),
+            world
+        );
+        assert_eq!(world.encode().unwrap().payload.as_ref(), world_wire);
+
+        // Floor 0x09 with 2 explicit (x, y) squares = 11 + 16 = 27 bytes.
+        let floor_multi = ContainerId::Floor {
+            square: SquareCoord { x: 10, y: 20, z: 0 },
+            extra_squares: vec![(10, 20), (11, 20)],
+        };
+        let req = RequestItemsForContainerPacket {
+            player_id: 0,
+            container: floor_multi.clone(),
+        };
+        let frame = req.encode().unwrap();
+        assert_eq!(frame.payload.len(), 2 + 27);
+        assert_eq!(
+            check(&frame.payload, RequestItemsForContainerPacket::decode),
+            req
+        );
+
+        // Duplicate coordinates in 0x09 Floor must be rejected.
+        let dup = RequestItemsForContainerPacket {
+            player_id: 0,
+            container: ContainerId::Floor {
+                square: SquareCoord { x: 10, y: 20, z: 0 },
+                extra_squares: vec![(10, 20), (10, 20)],
+            },
+        };
+        assert!(dup.encode().is_err());
+
+        for target in [&PLAYER[..], &[0], &[255]] {
             assert!(RequestItemsForContainerPacket::decode(&[&[0, 0], target].concat()).is_err());
         }
         for (i, bad) in [(0, 255), (11, 32), (12, 255), (14, 255)] {
@@ -552,48 +975,119 @@ mod tests {
     }
 
     #[test]
-    fn stock_ground_drop_and_pickup_use_tag_09_without_an_object_index() {
+    fn stock_ground_drop_and_world_object_sentinel_pickup() {
         let body = [
             1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 7, 0, 0, 9, 0, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0,
         ];
         let packet = check(&body, ItemTransactionPacket::decode);
         assert_eq!(packet.encode().unwrap().payload.as_ref(), body);
         let inventory = ContainerId::PlayerInventory(0);
-        let ground = ContainerId::Ground(SquareCoord { x: 42, y: 9, z: 0 });
-        let pickup = [&body[..12], &body[15..26], &body[12..15], &[0]].concat();
-        for (request, source, destination) in [
-            (packet, inventory, ground),
-            (
-                check(&pickup, ItemTransactionPacket::decode),
-                ground,
-                inventory,
-            ),
-        ] {
-            assert_eq!(
-                request,
-                ItemTransactionPacket::Request(ItemTransfer {
-                    transaction_id: 1,
-                    player_id: 0,
-                    item_id: 2,
-                    source,
-                    destination
-                })
-            );
-        }
+        let ground = ContainerId::floor(SquareCoord { x: 42, y: 9, z: 0 });
         assert_eq!(
-            ItemTransactionPacket::decode(&pickup)
-                .unwrap()
-                .encode()
-                .unwrap()
-                .payload
-                .as_ref(),
-            pickup
+            packet,
+            ItemTransactionPacket::Request(ItemTransfer {
+                transaction_id: 1,
+                player_id: 0,
+                item_id: 2,
+                source: inventory.clone(),
+                destination: ground,
+            })
         );
-        for i in [24, 25] {
-            let mut bad = body;
-            bad[i] = 32;
-            assert!(ItemTransactionPacket::decode(&bad).is_err());
+
+        // WorldObject (0x02) pickup with sentinel item_id == -1.
+        let sentinel = ItemTransactionPacket::Request(ItemTransfer {
+            transaction_id: 2,
+            player_id: 0,
+            item_id: -1,
+            source: ContainerId::WorldObject {
+                square: SquareCoord { x: 42, y: 9, z: 0 },
+                world_item_id: 77,
+            },
+            destination: inventory.clone(),
+        });
+        let frame = sentinel.encode().unwrap();
+        assert_eq!(
+            check(&frame.payload, ItemTransactionPacket::decode),
+            sentinel
+        );
+
+        // Sentinel item_id == -1 on ordinary ObjectContainer must be rejected!
+        let bad_sentinel = ItemTransactionPacket::Request(ItemTransfer {
+            transaction_id: 3,
+            player_id: 0,
+            item_id: -1,
+            source: ContainerId::ObjectContainer {
+                square: SquareCoord { x: 42, y: 9, z: 0 },
+                object_index: 1,
+                container_index: 0,
+            },
+            destination: inventory,
+        });
+        assert!(bad_sentinel.encode().is_err());
+
+        // Request carrying drop offsets flag 0x08 decodes cleanly.
+        let mut with_offsets = body[..body.len() - 1].to_vec();
+        with_offsets.push(0x08);
+        for v in [0.5f32, 0.25, 0.0] {
+            with_offsets.extend_from_slice(&v.to_be_bytes());
         }
+        assert_eq!(check(&with_offsets, ItemTransactionPacket::decode), packet);
+    }
+
+    #[test]
+    fn add_item_to_map_0081_and_remove_item_from_square_0084_roundtrip() {
+        let blob = InventoryItem::new(77, 12, Some(90)).to_raw_blob().unwrap();
+        let add = AddItemToMapPacket::ground_item(
+            SquareCoord {
+                x: 10695,
+                y: 9383,
+                z: 0,
+            },
+            3,
+            blob.clone(),
+            0.5,
+            0.5,
+            0.0,
+        );
+        assert_eq!(add.item_id(), Some(77));
+        let frame = add.encode().unwrap();
+        assert_eq!(frame.id, packet_id::ADD_ITEM_TO_MAP);
+        assert_eq!(check(&frame.payload, AddItemToMapPacket::decode), add);
+
+        // Hostile: wrong class ID, negative object index, NaN offset, short blob.
+        let mut bad_cls = frame.payload.to_vec();
+        bad_cls[1] = 17;
+        assert!(AddItemToMapPacket::decode(&bad_cls).is_err());
+        let mut bad_nan = add.clone();
+        bad_nan.xoff = f32::NAN;
+        assert!(bad_nan.encode().is_err());
+        let mut bad_blob = add;
+        bad_blob.item_blob = Bytes::from_static(&[1, 2, 3]);
+        assert!(bad_blob.encode().is_err());
+
+        let rem = RemoveItemFromSquarePacket {
+            square: SquareCoord {
+                x: 10695,
+                y: 9383,
+                z: -1,
+            },
+            object_index: 3,
+        };
+        let rem_frame = rem.encode().unwrap();
+        assert_eq!(rem_frame.id, packet_id::REMOVE_ITEM_FROM_SQUARE);
+        assert_eq!(rem_frame.payload.len(), 11);
+        assert_eq!(
+            check(&rem_frame.payload, RemoveItemFromSquarePacket::decode),
+            rem
+        );
+        assert!(
+            RemoveItemFromSquarePacket {
+                square: SquareCoord { x: 0, y: 0, z: 0 },
+                object_index: -1,
+            }
+            .encode()
+            .is_err()
+        );
     }
 
     #[test]
@@ -616,11 +1110,11 @@ mod tests {
             destination: ContainerId::PlayerInventory(5),
         };
         for (tag, expected) in [
-            (1, ItemTransactionPacket::Request(transfer)),
+            (1, ItemTransactionPacket::Request(transfer.clone())),
             (
                 2,
                 ItemTransactionPacket::Accept {
-                    transfer,
+                    transfer: transfer.clone(),
                     duration_ms: 300,
                 },
             ),

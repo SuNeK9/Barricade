@@ -22,6 +22,36 @@ pub const MAX_LOOT_ENTRIES_PER_TABLE: usize = 4_096;
 /// Default selection weight when a `procList` entry omits `weightChance`.
 pub const DEFAULT_PROC_WEIGHT_CHANCE: f32 = 100.0;
 
+/// Vanilla-style Build `42.23.0` loot density modifier applied to item weights (`< 100.0`) when
+/// converting `ItemPickerJava` weights into per-roll probabilities (`weight * modifier / 100.0`).
+pub const VANILLA_LOOT_MODIFIER: f64 = 0.6;
+
+const MAX_LOOT_ROLLS_PER_CONTAINER: u32 = 16;
+
+/// Returns `true` for specialized appliance or storage container types that MUST NEVER fall back
+/// to generic `("room", "other")` or `("all", "other")` junk tables.
+#[must_use]
+pub fn is_specialized_container(container_type: &str) -> bool {
+    matches!(
+        container_type.to_ascii_lowercase().as_str(),
+        "stove"
+            | "microwave"
+            | "toaster"
+            | "coffeemaker"
+            | "fridge"
+            | "freezer"
+            | "medicine"
+            | "washer"
+            | "dryer"
+            | "clothingwasher"
+            | "clothingdryer"
+            | "barbecue"
+            | "fireplace"
+            | "oven"
+            | "bin"
+    )
+}
+
 /// One weighted item entry in a loot distribution table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LootEntry {
@@ -137,6 +167,10 @@ pub fn parse_distributions(
                 continue;
             };
 
+            let has_loot_keys = container_map.contains_key("procList")
+                || container_map.contains_key("items")
+                || container_map.contains_key("rolls")
+                || container_map.contains_key("procedural");
             let procedural_lists = match container_map.get("procList") {
                 Some(LuaValue::Table { array, .. }) => parse_proc_list(array)?,
                 _ => Vec::new(),
@@ -147,7 +181,9 @@ pub fn parse_distributions(
                 _ => Vec::new(),
             };
 
-            if procedural_lists.is_empty() && direct_items.is_empty() {
+            // Preserve explicit empty container definitions such as `all.stove = { rolls = 1, items = {} }`
+            // so `resolve_room_container` stops at the explicit empty table instead of falling back.
+            if !has_loot_keys {
                 continue;
             }
 
@@ -210,7 +246,11 @@ impl LootTables {
         };
 
         let mut rng = SplitMix64::new(seed);
-        let draw_cap = u32::try_from(max_items).unwrap_or(u32::MAX);
+        let effective_max = if container_type.eq_ignore_ascii_case("microwave") {
+            max_items.min(1)
+        } else {
+            max_items
+        };
 
         let mut proc_candidates: Vec<ProcCandidate<'_>> = Vec::new();
         for (table_name, chance) in &room_loot.procedural_lists {
@@ -241,18 +281,20 @@ impl LootTables {
                 return Vec::new();
             };
             let chosen = &proc_candidates[chosen_idx];
-            return draw_items(
+            return roll_items_itempicker(
                 &chosen.valid_items,
-                chosen.table.rolls.min(draw_cap),
+                chosen.table.rolls,
+                effective_max,
                 &mut rng,
             );
         }
 
         let direct_valid = collect_valid_entries(&room_loot.direct_items, catalog);
         if !direct_valid.is_empty() && room_loot.direct_rolls > 0 {
-            return draw_items(
+            return roll_items_itempicker(
                 &direct_valid,
-                room_loot.direct_rolls.min(draw_cap),
+                room_loot.direct_rolls,
+                effective_max,
                 &mut rng,
             );
         }
@@ -265,18 +307,19 @@ impl LootTables {
         room_name: &str,
         container_type: &str,
     ) -> Option<&RoomContainerLoot> {
-        let candidates = [
-            (room_name, container_type),
-            ("all", container_type),
-            (room_name, "other"),
-            ("all", "other"),
-        ];
-        for (room, container) in candidates {
-            if let Some(found) = self.get_room_ci(room, container) {
-                return Some(found);
-            }
+        if let Some(found) = self.get_room_ci(room_name, container_type) {
+            return Some(found);
         }
-        None
+        if let Some(found) = self.get_room_ci("all", container_type) {
+            return Some(found);
+        }
+        if is_specialized_container(container_type) {
+            return None;
+        }
+        if let Some(found) = self.get_room_ci(room_name, "other") {
+            return Some(found);
+        }
+        self.get_room_ci("all", "other")
     }
 
     fn get_room_ci(&self, room: &str, container: &str) -> Option<&RoomContainerLoot> {
@@ -360,6 +403,19 @@ fn parse_proc_list(array: &[LuaValue]) -> Result<Vec<(String, f32)>, FormatError
         let LuaValue::Table { map, .. } = entry else {
             continue;
         };
+        // Skip zone- or tile-restricted procedural tables (e.g. `forceForZones = "Rich"`,
+        // `forceForTiles = "fixtures_sinks_..."`) so generic appliances do not inherit
+        // mismatched specialty loot.
+        let has_zone_or_tile_gate = matches!(
+            map.get("forceForZones"),
+            Some(LuaValue::Str(s)) if !s.trim().is_empty()
+        ) || matches!(
+            map.get("forceForTiles"),
+            Some(LuaValue::Str(s)) if !s.trim().is_empty()
+        );
+        if has_zone_or_tile_gate {
+            continue;
+        }
         let Some(LuaValue::Str(name)) = map.get("name") else {
             continue;
         };
@@ -413,14 +469,48 @@ fn collect_valid_entries<'a>(
     out
 }
 
-fn draw_items(candidates: &[(&str, f64)], draws: u32, rng: &mut SplitMix64) -> Vec<String> {
-    let mut out = Vec::with_capacity(draws as usize);
-    for _ in 0..draws {
-        if let Some(&item) = pick_weighted(candidates, rng) {
-            out.push(item.to_owned());
+/// Rolls items matching PZ `ItemPickerJava` per-roll independent percentage chances.
+///
+/// Entries with `weight >= 100.0` always spawn once per roll; lower weights test against
+/// `(weight * VANILLA_LOOT_MODIFIER / 100.0)`. When more items pass than `max_items`, an unbiased
+/// deterministic partial Fisher-Yates shuffle selects `max_items` survivors so late-alphabet items
+/// are never starved.
+fn roll_items_itempicker(
+    candidates: &[(&str, f64)],
+    rolls: u32,
+    max_items: usize,
+    rng: &mut SplitMix64,
+) -> Vec<String> {
+    if max_items == 0 || rolls == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let capped_rolls = rolls.min(MAX_LOOT_ROLLS_PER_CONTAINER);
+    let mut hits: Vec<&str> = Vec::new();
+    for _ in 0..capped_rolls {
+        for &(item, weight) in candidates {
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            let prob = if weight >= 100.0 {
+                1.0
+            } else {
+                (weight * VANILLA_LOOT_MODIFIER / 100.0).clamp(0.0, 1.0)
+            };
+            if prob >= 1.0 || rng.next_unit_f64() < prob {
+                hits.push(item);
+            }
         }
     }
-    out
+    if hits.len() > max_items {
+        let len = hits.len();
+        for i in 0..max_items {
+            let span = len - i;
+            let pick = i + ((rng.next_u64() as usize) % span);
+            hits.swap(i, pick);
+        }
+        hits.truncate(max_items);
+    }
+    hits.into_iter().map(str::to_owned).collect()
 }
 
 fn pick_weighted<'a, T>(items: &'a [(T, f64)], rng: &mut SplitMix64) -> Option<&'a T> {
@@ -1011,19 +1101,19 @@ SuburbsDistributions = distributionTable;
         let proc_lua = r#"
 ProceduralDistributions.list = {
     FridgeGeneric = {
-        rolls = 5,
+        rolls = 2,
         items = {
-            "Apple", 20,
-            "Bread", 20,
+            "Apple", 100,
+            "Bread", 50,
             "RemovedFood", 500,
         },
     },
     KitchenCounter = {
-        rolls = 4,
+        rolls = 3,
         items = {
-            "Axe", 10,
-            "Bandage", 10,
-            "Soup", 10,
+            "Axe", 40,
+            "Bandage", 40,
+            "Soup", 40,
         },
     },
 }
@@ -1040,7 +1130,7 @@ local distributionTable = {
         bin = {
             rolls = 3,
             items = {
-                "Soup", 10,
+                "Soup", 100,
                 "NonExistentTrash", 1000,
             },
         },
@@ -1065,7 +1155,7 @@ local distributionTable = {
         let r1 = tables.roll_container_loot("kitchen", "fridge", 0, 3, &catalog);
         let r2 = tables.roll_container_loot("kitchen", "fridge", 0, 3, &catalog);
         assert_eq!(r1, r2);
-        assert_eq!(r1.len(), 3);
+        assert!(!r1.is_empty() && r1.len() <= 3);
         for item in &r1 {
             assert!(
                 item == "Base.Apple" || item == "Base.Bread",
@@ -1073,7 +1163,7 @@ local distributionTable = {
             );
         }
 
-        // Direct items fallback unknown_room/bin -> all/bin.
+        // Direct items fallback unknown_room/bin -> all/bin (weight=100 spawns once per roll).
         let bin_roll = tables.roll_container_loot("unknown_room", "bin", 42, 10, &catalog);
         assert_eq!(bin_roll, vec!["Base.Soup", "Base.Soup", "Base.Soup"]);
 
@@ -1092,6 +1182,120 @@ local distributionTable = {
         assert!(
             tables
                 .roll_container_loot("kitchen", "counter", 1, 0, &catalog)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn specialized_appliances_never_fall_back_to_other_junk_and_respect_empty_tables() {
+        let proc_lua = r#"
+ProceduralDistributions.list = {
+    OtherGeneric = {
+        rolls = 4,
+        items = {
+            "Axe", 100,
+            "Jacket", 100,
+        },
+    },
+    StoveClassy = {
+        rolls = 2,
+        items = {
+            "Soup", 100,
+        },
+    },
+}
+"#;
+        let dist_lua = r#"
+local distributionTable = {
+    all = {
+        other = {
+            procedural = true,
+            procList = { { name = "OtherGeneric" } },
+        },
+        stove = {
+            rolls = 1,
+            items = {},
+        },
+        microwave = {
+            rolls = 1,
+            onlyOne = true,
+            items = {
+                "Soup", 4,
+            },
+        },
+    },
+    livingroom = {
+        other = {
+            procedural = true,
+            procList = { { name = "OtherGeneric" } },
+        },
+    },
+    kitchen = {
+        stove = {
+            procedural = true,
+            procList = {
+                { name = "StoveClassy", min = 98, max = 99, forceForZones = "Rich" },
+            },
+        },
+    },
+}
+"#;
+        let tables = LootTables {
+            procedural: parse_procedural_distributions(proc_lua).unwrap(),
+            rooms: parse_distributions(dist_lua).unwrap(),
+        };
+        let catalog = synthetic_catalog();
+
+        // Specialized containers without explicit tables NEVER fall back to livingroom/other or all/other.
+        for container in [
+            "stove",
+            "toaster",
+            "coffeemaker",
+            "fridge",
+            "freezer",
+            "medicine",
+            "washer",
+            "dryer",
+            "clothingwasher",
+            "clothingdryer",
+            "barbecue",
+            "fireplace",
+            "oven",
+            "bin",
+        ] {
+            for seed in 0..16 {
+                let items = tables.roll_container_loot("livingroom", container, seed, 4, &catalog);
+                assert!(
+                    items.is_empty(),
+                    "specialized container `{container}` must never pull `other` junk, got {items:?}"
+                );
+            }
+        }
+        // Rich-zone gated kitchen/stove yields empty rather than rich food or `other` junk.
+        assert!(
+            tables
+                .roll_container_loot("kitchen", "stove", 1, 4, &catalog)
+                .is_empty()
+        );
+        // Microwave spawns mostly empty (4 * 0.6 / 100 = 2.4%) and at most 1 food item, never `other`.
+        let mut empty_count = 0usize;
+        for seed in 0..100 {
+            let items = tables.roll_container_loot("livingroom", "microwave", seed, 4, &catalog);
+            assert!(items.len() <= 1);
+            if items.is_empty() {
+                empty_count += 1;
+            } else {
+                assert_eq!(items[0], "Base.Soup");
+            }
+        }
+        assert!(
+            empty_count >= 80,
+            "expected mostly empty microwaves, got {empty_count}/100"
+        );
+        // Non-specialized generic container still falls back to `other` cleanly.
+        assert!(
+            !tables
+                .roll_container_loot("livingroom", "crate", 1, 4, &catalog)
                 .is_empty()
         );
     }

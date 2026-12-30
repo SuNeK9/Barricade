@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use knox_formats::{ItemCatalog, ItemClass, ItemDef};
+use knox_formats::{ItemCatalog, ItemClass, ItemDef, ItemTypedStats};
 use knox_protocol::ProtocolError;
 use knox_protocol::packets::{
     InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WireItemClass, WorldDictWireEntry,
@@ -314,6 +314,64 @@ module Base {
         };
         let max_cond = def.typed_stats().condition_max.clamp(1, i32::from(i8::MAX));
         max_cond as u16
+    }
+
+    /// Returns the item's script weight (default `1.0`).
+    #[must_use]
+    pub fn item_weight(&self, full_type: &str) -> f32 {
+        self.lookup_def(full_type)
+            .map_or(1.0, |def| def.typed_stats().weight)
+    }
+
+    /// Returns typed stats if the item exists in the loaded catalog.
+    #[must_use]
+    pub fn typed_stats(&self, full_type: &str) -> Option<ItemTypedStats> {
+        self.lookup_def(full_type).map(ItemDef::typed_stats)
+    }
+
+    /// Returns `true` when the item's catalog class is `ItemClass::Food`.
+    #[must_use]
+    pub fn is_food(&self, full_type: &str) -> bool {
+        self.lookup_def(full_type)
+            .is_some_and(|def| def.typed_stats().class == ItemClass::Food)
+    }
+
+    /// Returns the item's wearable `BodyLocation` (`base:hands`, `base:pants`, etc.), if wearable.
+    #[must_use]
+    pub fn body_location_for_type(&self, full_type: &str) -> Option<String> {
+        let def = self.lookup_def(full_type)?;
+        get_non_empty_prop_ci(def, "BodyLocation").or_else(|| {
+            matches!(
+                def.typed_stats().class,
+                ItemClass::Clothing | ItemClass::AlarmClockClothing
+            )
+            .then(|| "base:clothing".to_owned())
+        })
+    }
+
+    /// Returns a human-readable display name for `full_type`.
+    #[must_use]
+    pub fn display_name(&self, full_type: &str) -> String {
+        if let Some(def) = self.lookup_def(full_type)
+            && let Some(name) = get_non_empty_prop_ci(def, "DisplayName")
+        {
+            return name;
+        }
+        full_type
+            .strip_prefix("Base.")
+            .unwrap_or(full_type)
+            .to_owned()
+    }
+
+    /// Encodes a world [`ItemRecord`] into raw `InventoryItem.save` bytes (for `0x0081` & `0x0013`).
+    pub fn encode_wire_item_blob(
+        &self,
+        record: &ItemRecord,
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        let Some(item) = self.encode_wire_item(record)? else {
+            return Ok(None);
+        };
+        Ok(Some(item.to_raw_blob()?.to_vec()))
     }
 
     /// Builds a complete [`ItemWireSpec`] for any item in the loaded catalog.

@@ -25,15 +25,17 @@ pub use item_schema::{DEFAULT_USE_DELTA, ItemClass, ItemTypedStats, RadioScriptS
 pub use loot::{
     DEFAULT_PROC_WEIGHT_CHANCE, LootEntry, LootTables, MAX_LOOT_ENTRIES_PER_TABLE,
     MAX_LOOT_LUA_BYTES, MAX_LOOT_TABLES, MAX_LUA_NESTING_DEPTH, ProceduralTable, RoomContainerLoot,
-    parse_distributions, parse_procedural_distributions,
+    VANILLA_LOOT_MODIFIER, is_specialized_container, parse_distributions,
+    parse_procedural_distributions,
 };
 pub use lotpack::{
-    ExtractedContainer, ExtractedDoor, ExtractedRoom, LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL,
-    LotBuilding, LotChunkTiles, LotHeaderFull, LotMetaObject, LotPackIndex, LotRoom, LotRoomRect,
-    LotSquareTiles, MAX_LOTHEADER_BUILDING_ROOMS, MAX_LOTHEADER_BUILDINGS,
-    MAX_LOTHEADER_ROOM_METAS, MAX_LOTHEADER_ROOM_RECTS, MAX_TILES_PER_SQUARE,
-    classify_container_sprite, classify_door_sprite, extract_chunk_features, extract_chunk_rooms,
-    parse_lotheader_full, parse_lotpack_chunk, parse_lotpack_chunk_indexed, room_name_for_square,
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL, LotBuilding, LotChunkTiles,
+    LotHeaderFull, LotMetaObject, LotPackIndex, LotRoom, LotRoomRect, LotSquareTiles,
+    MAX_LOTHEADER_BUILDING_ROOMS, MAX_LOTHEADER_BUILDINGS, MAX_LOTHEADER_ROOM_METAS,
+    MAX_LOTHEADER_ROOM_RECTS, MAX_TILES_PER_SQUARE, classify_container_sprite,
+    classify_door_sprite, extract_chunk_features, extract_chunk_rooms, parse_lotheader_full,
+    parse_lotpack_chunk, parse_lotpack_chunk_indexed, room_index_for_square, room_name_for_square,
 };
 pub use map::{
     CHUNK_BIN_HEADER_LEN, ChunkBinHeader, LOTHEADER_MAGIC, LOTPACK_MAGIC, LotHeaderSummary,

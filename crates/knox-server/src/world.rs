@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use knox_core::{ChunkCoord, OnlineId, PeerId, ServerTick, SquareCoord, WorldPos};
-use knox_formats::{ExtractedContainer, ExtractedDoor, ExtractedRoom, LootTables};
+use knox_formats::{
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, LootTables,
+};
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
@@ -119,6 +122,8 @@ pub struct DoorState {
     pub is_locked: bool,
     pub revision: u64,
     pub last_actor: Option<OnlineId>,
+    pub double_door_index: Option<u8>,
+    pub garage_door_index: Option<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +132,89 @@ pub struct DoorToggleResult {
     pub is_open: bool,
     pub revision: u64,
     pub notify_players: Vec<OnlineId>,
+}
+
+/// Result of toggling a single door, 4-part `DoubleDoor`, or N-part `GarageDoor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoorGroupToggleResult {
+    pub primary_key: DoorKey,
+    pub primary_door: DoorState,
+    /// Non-empty for multi-part `GarageDoor` (`[initiating, prev..., next...]`); empty for single/double.
+    pub garage_parts: Vec<(SquareCoord, i16)>,
+    pub notify_players: Vec<OnlineId>,
+}
+
+/// Square + 0-based `IsoGridSquare.objects` index identifying a window, stove, or light switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectKey {
+    pub square: SquareCoord,
+    pub object_index: u8,
+}
+
+impl Ord for ObjectKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let k = |o: &Self| (o.square.x, o.square.y, o.square.z, o.object_index);
+        k(self).cmp(&k(other))
+    }
+}
+
+impl PartialOrd for ObjectKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct StoveState {
+    pub activated: bool,
+    pub seconds_timer: i32,
+    pub max_temperature: f32,
+    pub revision: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LightSwitchState {
+    pub activated: bool,
+    pub light_room: bool,
+    pub room_id: i64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowState {
+    pub north: bool,
+    pub is_open: bool,
+    pub is_locked: bool,
+    pub perma_locked: bool,
+    pub destroyed: bool,
+    pub glass_removed: bool,
+    pub health: i32,
+    pub revision: u64,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            north: false,
+            is_open: false,
+            is_locked: false,
+            perma_locked: false,
+            destroyed: false,
+            glass_removed: false,
+            health: 50,
+            revision: 0,
+        }
+    }
+}
+
+/// Placement metadata for a live `IsoWorldInventoryObject` lying on a ground square (`0x0081`/`0x0084`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundObjectMeta {
+    pub square: SquareCoord,
+    pub object_index: i32,
+    pub xoff: f32,
+    pub yoff: f32,
+    pub zoff: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -263,6 +351,12 @@ pub struct WorldState {
     pub(crate) seeded_loot_chunks: BTreeSet<(i32, i32)>,
     containers: HashMap<ContainerKey, String>,
     pub(crate) doors: BTreeMap<DoorKey, DoorState>,
+    pub(crate) stoves: BTreeMap<ObjectKey, StoveState>,
+    pub(crate) light_switches: BTreeMap<ObjectKey, LightSwitchState>,
+    pub(crate) windows: BTreeMap<ObjectKey, WindowState>,
+    square_object_counts: HashMap<SquareCoord, u16>,
+    ground_objects: HashMap<ItemId, GroundObjectMeta>,
+    food_fractions: HashMap<ItemId, f32>,
     pub(crate) profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
@@ -285,6 +379,12 @@ impl Default for WorldState {
             seeded_loot_chunks: BTreeSet::new(),
             containers: HashMap::new(),
             doors: BTreeMap::new(),
+            stoves: BTreeMap::new(),
+            light_switches: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            square_object_counts: HashMap::new(),
+            ground_objects: HashMap::new(),
+            food_fractions: HashMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
@@ -638,7 +738,14 @@ impl WorldState {
                     square: door.square,
                     north: door.north,
                 };
-                self.register_door_object(key, index, false, false);
+                self.register_door_with_meta(
+                    key,
+                    index,
+                    false,
+                    false,
+                    door.double_door_index,
+                    door.garage_door_index,
+                );
             }
         }
         let origin = SquareCoord {
@@ -763,21 +870,544 @@ impl WorldState {
         is_open: bool,
         is_locked: bool,
     ) -> bool {
-        if SquareCoord::is_valid_z(key.square.z)
-            && object_index <= i8::MAX as u8
-            && self.door_for_object(key.square, object_index).is_none()
-            && let std::collections::btree_map::Entry::Vacant(slot) = self.doors.entry(key)
-        {
-            slot.insert(DoorState {
+        self.register_door_with_meta(key, object_index, is_open, is_locked, None, None)
+    }
+
+    pub fn register_door_with_meta(
+        &mut self,
+        key: DoorKey,
+        object_index: u8,
+        is_open: bool,
+        is_locked: bool,
+        double_door_index: Option<u8>,
+        garage_door_index: Option<u8>,
+    ) -> bool {
+        if !SquareCoord::is_valid_z(key.square.z) || object_index > i8::MAX as u8 {
+            return false;
+        }
+        if let Some(existing) = self.doors.get_mut(&key) {
+            if existing.object_index == object_index {
+                if existing.double_door_index.is_none() {
+                    existing.double_door_index = double_door_index;
+                }
+                if existing.garage_door_index.is_none() {
+                    existing.garage_door_index = garage_door_index;
+                }
+            }
+            return false;
+        }
+        if self.door_for_object(key.square, object_index).is_some() {
+            return false;
+        }
+        self.doors.insert(
+            key,
+            DoorState {
                 object_index,
                 is_open,
                 is_locked,
+                double_door_index,
+                garage_door_index,
                 ..DoorState::default()
-            });
-            self.changed();
-            return true;
+            },
+        );
+        self.changed();
+        true
+    }
+
+    /// Registers interactive windows, stoves, light switches, and per-square static object counts
+    /// extracted from a synthesized chunk without overwriting already-mutated runtime state.
+    pub fn register_chunk_interactables(
+        &mut self,
+        windows: Vec<ExtractedWindow>,
+        stoves: Vec<ExtractedStove>,
+        light_switches: Vec<ExtractedLightSwitch>,
+        square_object_counts: HashMap<SquareCoord, u16>,
+    ) {
+        for (sq, cnt) in square_object_counts {
+            self.square_object_counts.entry(sq).or_insert(cnt);
+        }
+        for win in windows {
+            if SquareCoord::is_valid_z(win.square.z)
+                && let Ok(object_index) = u8::try_from(win.obj_index)
+                && object_index <= i8::MAX as u8
+            {
+                let key = ObjectKey {
+                    square: win.square,
+                    object_index,
+                };
+                self.windows.entry(key).or_insert(WindowState {
+                    north: win.north,
+                    perma_locked: win.perma_locked,
+                    ..WindowState::default()
+                });
+            }
+        }
+        for stove in stoves {
+            if SquareCoord::is_valid_z(stove.square.z)
+                && let Ok(object_index) = u8::try_from(stove.obj_index)
+                && object_index <= i8::MAX as u8
+            {
+                let key = ObjectKey {
+                    square: stove.square,
+                    object_index,
+                };
+                self.stoves.entry(key).or_default();
+            }
+        }
+        for ls in light_switches {
+            if SquareCoord::is_valid_z(ls.square.z)
+                && let Ok(object_index) = u8::try_from(ls.obj_index)
+                && object_index <= i8::MAX as u8
+            {
+                let key = ObjectKey {
+                    square: ls.square,
+                    object_index,
+                };
+                self.light_switches.entry(key).or_insert(LightSwitchState {
+                    activated: false,
+                    light_room: ls.light_room,
+                    room_id: ls.room_id,
+                    revision: 0,
+                });
+            }
+        }
+    }
+
+    pub fn stove_state(&self, key: ObjectKey) -> Option<&StoveState> {
+        self.stoves.get(&key)
+    }
+
+    pub fn light_switch_state(&self, key: ObjectKey) -> Option<&LightSwitchState> {
+        self.light_switches.get(&key)
+    }
+
+    pub fn window_state(&self, key: ObjectKey) -> Option<&WindowState> {
+        self.windows.get(&key)
+    }
+
+    pub fn register_stove(&mut self, key: ObjectKey) -> bool {
+        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
+            return self.stoves.insert(key, StoveState::default()).is_none();
         }
         false
+    }
+
+    pub fn register_light_switch(
+        &mut self,
+        key: ObjectKey,
+        light_room: bool,
+        room_id: i64,
+    ) -> bool {
+        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
+            return self
+                .light_switches
+                .insert(
+                    key,
+                    LightSwitchState {
+                        activated: false,
+                        light_room,
+                        room_id,
+                        revision: 0,
+                    },
+                )
+                .is_none();
+        }
+        false
+    }
+
+    pub fn register_window(&mut self, key: ObjectKey, north: bool, perma_locked: bool) -> bool {
+        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
+            return self
+                .windows
+                .insert(
+                    key,
+                    WindowState {
+                        north,
+                        perma_locked,
+                        ..WindowState::default()
+                    },
+                )
+                .is_none();
+        }
+        false
+    }
+
+    fn sorted_chunk_subscribers(&self, square: SquareCoord) -> Vec<OnlineId> {
+        let mut notify: Vec<_> = self
+            .subscribers_for_chunk(square.chunk_coord())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        notify.sort_unstable();
+        notify
+    }
+
+    pub fn toggle_stove(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+    ) -> Result<(StoveState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let stove = self
+            .stoves
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        stove.activated = !stove.activated;
+        if stove.activated && stove.max_temperature <= 0.0 {
+            stove.max_temperature = 200.0;
+        }
+        stove.revision = stove
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *stove;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    pub fn toggle_light_switch(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+    ) -> Result<(LightSwitchState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let ls = self
+            .light_switches
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        ls.activated = !ls.activated;
+        ls.revision = ls
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *ls;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    pub fn toggle_window(
+        &mut self,
+        key: ObjectKey,
+        actor: OnlineId,
+    ) -> Result<(WindowState, Vec<OnlineId>), WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let win = self
+            .windows
+            .get_mut(&key)
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        if win.perma_locked || win.destroyed {
+            return Err(WorldError::InvalidSquare(key.square));
+        }
+        win.is_locked = false;
+        win.is_open = !win.is_open;
+        win.revision = win
+            .revision
+            .checked_add(1)
+            .ok_or(WorldError::CounterExhausted)?;
+        let snapshot = *win;
+        self.changed();
+        Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
+    }
+
+    /// Toggles a single door, a 4-part `DoubleDoor` (syncing hinge 1 or 4, `has_parts = false`),
+    /// or an N-part `GarageDoor` (syncing initiating part + ordered `NetObject` list).
+    pub fn toggle_door_group(
+        &mut self,
+        key: DoorKey,
+        actor: OnlineId,
+    ) -> Result<DoorGroupToggleResult, WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        if !SquareCoord::is_valid_z(key.square.z) {
+            return Err(WorldError::InvalidSquare(key.square));
+        }
+        let existing = self.door_state(key).copied();
+        if let Some(door) = existing {
+            if let Some(seg) = door.double_door_index {
+                return self.toggle_double_door(key, door, seg, actor);
+            }
+            if let Some(seg) = door.garage_door_index {
+                return self.toggle_garage_door(key, door, seg, actor);
+            }
+        }
+        let single = self.toggle_door(key, actor)?;
+        let primary_door = self
+            .door_state(key)
+            .copied()
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        Ok(DoorGroupToggleResult {
+            primary_key: key,
+            primary_door,
+            garage_parts: Vec::new(),
+            notify_players: single.notify_players,
+        })
+    }
+
+    fn toggle_double_door(
+        &mut self,
+        key: DoorKey,
+        door: DoorState,
+        seg: u8,
+        actor: OnlineId,
+    ) -> Result<DoorGroupToggleResult, WorldError> {
+        if door.is_locked {
+            return Err(WorldError::DoorLocked(key));
+        }
+        let part = ((seg.saturating_sub(1)) % 4) as usize; // 0..4 for parts 1..4
+        let is_open_now = door.is_open || seg >= 5;
+        let offsets = double_door_offsets(key.north, is_open_now);
+        let anchor_x = key.square.x - offsets[part].0;
+        let anchor_y = key.square.y - offsets[part].1;
+
+        let mut members: Vec<(usize, DoorKey)> = Vec::new();
+        for (idx, &(dx, dy)) in offsets.iter().enumerate() {
+            let member_key = DoorKey {
+                square: SquareCoord {
+                    x: anchor_x + dx,
+                    y: anchor_y + dy,
+                    z: key.square.z,
+                },
+                north: key.north,
+            };
+            if self
+                .door_state(member_key)
+                .is_some_and(|d| d.double_door_index.is_some())
+            {
+                members.push((idx, member_key));
+            }
+        }
+        if members.is_empty() {
+            members.push((part, key));
+        }
+
+        let target_open = !is_open_now;
+        for &(_, mkey) in &members {
+            if let Some(m) = self.doors.get_mut(&mkey) {
+                m.is_open = target_open;
+                m.is_locked = false;
+                m.last_actor = Some(actor);
+                m.revision = m.revision.saturating_add(1);
+                if let Some(cur) = m.double_door_index {
+                    let base = ((cur.saturating_sub(1)) % 4) + 1;
+                    m.double_door_index = Some(if target_open { base + 4 } else { base });
+                }
+            }
+        }
+        self.changed();
+
+        // Vanilla 0x00C5 double door syncs hinge 1 (idx 0) or, if absent, hinge 4 (idx 3).
+        let primary_key = members
+            .iter()
+            .find(|(idx, _)| *idx == 0)
+            .or_else(|| members.iter().find(|(idx, _)| *idx == 3))
+            .map_or(key, |(_, k)| *k);
+        let primary_door = self
+            .door_state(primary_key)
+            .copied()
+            .ok_or(WorldError::InvalidSquare(primary_key.square))?;
+
+        let mut notify: BTreeSet<OnlineId> = BTreeSet::new();
+        for &(_, mkey) in &members {
+            for id in self.sorted_chunk_subscribers(mkey.square) {
+                notify.insert(id);
+            }
+        }
+        Ok(DoorGroupToggleResult {
+            primary_key,
+            primary_door,
+            garage_parts: Vec::new(),
+            notify_players: notify.into_iter().collect(),
+        })
+    }
+
+    fn toggle_garage_door(
+        &mut self,
+        key: DoorKey,
+        door: DoorState,
+        seg: u8,
+        actor: OnlineId,
+    ) -> Result<DoorGroupToggleResult, WorldError> {
+        if door.is_locked {
+            return Err(WorldError::DoorLocked(key));
+        }
+        let (prev_dx, prev_dy) = if key.north { (-1, 0) } else { (0, 1) };
+        let (next_dx, next_dy) = if key.north { (1, 0) } else { (0, -1) };
+        let cur_idx = ((seg.saturating_sub(1)) % 3) + 1; // 1..=3
+
+        // Wire order per 03-world-chunks-objects.md §1: initiating part, successive prevs, successive nexts.
+        let mut group: Vec<DoorKey> = vec![key];
+
+        // Walk previous parts stopping at index 1 or missing neighbor.
+        let mut step_sq = key.square;
+        let mut prev_seg = cur_idx;
+        while prev_seg > 1 && group.len() < 32 {
+            step_sq = SquareCoord {
+                x: step_sq.x + prev_dx,
+                y: step_sq.y + prev_dy,
+                z: step_sq.z,
+            };
+            let cand = DoorKey {
+                square: step_sq,
+                north: key.north,
+            };
+            let Some(cand_seg) = self
+                .door_state(cand)
+                .and_then(|d| d.garage_door_index)
+                .map(|s| ((s.saturating_sub(1)) % 3) + 1)
+            else {
+                break;
+            };
+            if cand_seg > prev_seg {
+                break;
+            }
+            group.push(cand);
+            prev_seg = cand_seg;
+        }
+
+        // Walk next parts stopping at index 3 or missing neighbor.
+        let mut step_sq = key.square;
+        let mut next_seg = cur_idx;
+        while next_seg < 3 && group.len() < 32 {
+            step_sq = SquareCoord {
+                x: step_sq.x + next_dx,
+                y: step_sq.y + next_dy,
+                z: step_sq.z,
+            };
+            let cand = DoorKey {
+                square: step_sq,
+                north: key.north,
+            };
+            let Some(cand_seg) = self
+                .door_state(cand)
+                .and_then(|d| d.garage_door_index)
+                .map(|s| ((s.saturating_sub(1)) % 3) + 1)
+            else {
+                break;
+            };
+            if cand_seg < next_seg {
+                break;
+            }
+            group.push(cand);
+            next_seg = cand_seg;
+        }
+
+        let target_open = !door.is_open;
+        let mut garage_parts = Vec::with_capacity(group.len());
+        let mut notify: BTreeSet<OnlineId> = BTreeSet::new();
+        for &gkey in &group {
+            if let Some(m) = self.doors.get_mut(&gkey) {
+                m.is_open = target_open;
+                m.is_locked = false;
+                m.last_actor = Some(actor);
+                m.revision = m.revision.saturating_add(1);
+                if let Some(cur) = m.garage_door_index {
+                    let base = ((cur.saturating_sub(1)) % 3) + 1;
+                    m.garage_door_index = Some(if target_open { base + 3 } else { base });
+                }
+                garage_parts.push((gkey.square, i16::from(m.object_index)));
+            }
+            for id in self.sorted_chunk_subscribers(gkey.square) {
+                notify.insert(id);
+            }
+        }
+        self.changed();
+
+        let primary_door = self
+            .door_state(key)
+            .copied()
+            .ok_or(WorldError::InvalidSquare(key.square))?;
+        Ok(DoorGroupToggleResult {
+            primary_key: key,
+            primary_door,
+            garage_parts,
+            notify_players: notify.into_iter().collect(),
+        })
+    }
+
+    pub fn ground_object(&self, item_id: ItemId) -> Option<GroundObjectMeta> {
+        self.ground_objects.get(&item_id).copied()
+    }
+
+    fn attach_ground_object(&mut self, item_id: ItemId, square: SquareCoord) -> GroundObjectMeta {
+        let base = i32::from(self.square_object_counts.get(&square).copied().unwrap_or(2));
+        let existing_on_sq = self
+            .ground_objects
+            .values()
+            .filter(|m| m.square == square)
+            .count() as i32;
+        let meta = GroundObjectMeta {
+            square,
+            object_index: base + existing_on_sq,
+            xoff: 0.5,
+            yoff: 0.5,
+            zoff: 0.0,
+        };
+        self.ground_objects.insert(item_id, meta);
+        meta
+    }
+
+    fn detach_ground_object(&mut self, item_id: ItemId) -> Option<GroundObjectMeta> {
+        let removed = self.ground_objects.remove(&item_id)?;
+        // Shift higher ground object indices on the same square down by 1 (matching Java ArrayList.remove).
+        for meta in self.ground_objects.values_mut() {
+            if meta.square == removed.square && meta.object_index > removed.object_index {
+                meta.object_index -= 1;
+            }
+        }
+        Some(removed)
+    }
+
+    pub fn food_fraction(&self, item_id: ItemId) -> f32 {
+        self.food_fractions.get(&item_id).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_food_fraction(&mut self, item_id: ItemId, fraction: f32) {
+        let clamped = fraction.clamp(0.0, 1.0);
+        self.food_fractions.insert(item_id, clamped);
+        self.changed();
+    }
+
+    pub fn delete_item(
+        &mut self,
+        item_id: ItemId,
+        expected_container: ContainerKey,
+        actor: OnlineId,
+    ) -> Result<ItemRecord, WorldError> {
+        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
+        let actual = self
+            .items
+            .get(&item_id)
+            .ok_or(WorldError::ItemNotFound(item_id))?
+            .location;
+        if actual != expected_container {
+            return Err(WorldError::ItemLocationMismatch {
+                item_id,
+                expected: expected_container,
+                actual,
+            });
+        }
+        if matches!(actual, ContainerKey::OfflinePlayer(_))
+            || matches!(actual, ContainerKey::PlayerInventory(id) if id != actor)
+        {
+            return Err(WorldError::InventoryUnavailable);
+        }
+        if let Some(ids) = self.container_index.get_mut(&actual) {
+            ids.remove(&item_id);
+            if ids.is_empty() {
+                self.container_index.remove(&actual);
+            }
+        }
+        if let Some(inventory) = self.inventory_mut(actual) {
+            inventory.remove(&item_id);
+        }
+        self.detach_ground_object(item_id);
+        self.food_fractions.remove(&item_id);
+        let removed = self
+            .items
+            .remove(&item_id)
+            .ok_or(WorldError::ItemNotFound(item_id))?;
+        self.changed();
+        Ok(removed)
     }
 
     pub(crate) fn door_for_object(&self, square: SquareCoord, index: u8) -> Option<DoorKey> {
@@ -896,6 +1526,9 @@ impl WorldState {
         if item.id.0 == 0 || self.items.contains_key(&item.id) {
             return Err(WorldError::InvalidItemId(item.id));
         }
+        if let ContainerKey::GroundSquare(square) = item.location {
+            self.attach_ground_object(item.id, square);
+        }
         self.index_item(item.id, item.location);
         self.items.insert(item.id, item);
         Ok(())
@@ -966,6 +1599,12 @@ impl WorldState {
             self.container_index.remove(&actual);
         }
         item.location = to;
+        if matches!(actual, ContainerKey::GroundSquare(_)) {
+            self.detach_ground_object(item_id);
+        }
+        if let ContainerKey::GroundSquare(square) = to {
+            self.attach_ground_object(item_id, square);
+        }
         if let Some(inventory) = self.inventory_mut(actual) {
             inventory.remove(&item_id);
         }
@@ -1008,6 +1647,15 @@ impl WorldState {
                 );
             }
         }
+    }
+}
+
+fn double_door_offsets(north: bool, open: bool) -> [(i32, i32); 4] {
+    match (north, open) {
+        (true, false) => [(0, 0), (1, 0), (2, 0), (3, 0)],
+        (true, true) => [(0, 0), (0, 1), (3, 1), (3, 0)],
+        (false, false) => [(0, 0), (0, -1), (0, -2), (0, -3)],
+        (false, true) => [(0, 0), (1, 0), (1, -3), (0, -3)],
     }
 }
 

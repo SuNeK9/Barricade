@@ -9,8 +9,9 @@ use knox_core::{CHUNK_SIZE_SQUARES, CHUNKS_PER_CELL, CellCoord, ChunkCoord, Squa
 
 use crate::error::FormatError;
 use crate::lotpack::{
-    ExtractedContainer, ExtractedDoor, ExtractedRoom, LotChunkTiles, LotHeaderFull, LotPackIndex,
-    extract_chunk_features, extract_chunk_rooms, parse_lotheader_full, parse_lotpack_chunk_indexed,
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, LotChunkTiles, LotHeaderFull, LotPackIndex, extract_chunk_features,
+    extract_chunk_rooms, parse_lotheader_full, parse_lotpack_chunk_indexed, room_index_for_square,
     room_name_for_square as lotpack_room_name_for_square,
 };
 use crate::map::{
@@ -81,6 +82,10 @@ pub struct SynthesizedChunk {
     pub checksum: i64,
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
+    pub windows: Vec<ExtractedWindow>,
+    pub stoves: Vec<ExtractedStove>,
+    pub light_switches: Vec<ExtractedLightSwitch>,
+    pub square_object_counts: HashMap<SquareCoord, u16>,
 }
 
 /// Structural verification statistics returned by [`verify_iso_chunk_42_23`].
@@ -95,6 +100,8 @@ pub struct ChunkVerifyStats {
     pub total_objects: usize,
     pub door_count: usize,
     pub window_count: usize,
+    pub stove_count: usize,
+    pub light_switch_count: usize,
     pub container_count: usize,
     pub tree_count: usize,
     pub trailer_len: usize,
@@ -109,6 +116,8 @@ enum SerializedObjectKind {
         health: i32,
         closed_sprite: i32,
         open_sprite: i32,
+        double_door_index: Option<u8>,
+        garage_door_index: Option<u8>,
     },
     Window {
         north: bool,
@@ -118,9 +127,32 @@ enum SerializedObjectKind {
         smashed_sprite: i32,
         glass_removed_sprite: i32,
     },
+    Stove,
+    LightSwitch {
+        light_room: bool,
+        room_id: i64,
+        can_be_modified: bool,
+        rgb: [f32; 3],
+    },
     Tree {
         logs: u8,
     },
+}
+
+struct ExtractedChunkObjects {
+    doors: Vec<ExtractedDoor>,
+    containers: Vec<ExtractedContainer>,
+    windows: Vec<ExtractedWindow>,
+    stoves: Vec<ExtractedStove>,
+    light_switches: Vec<ExtractedLightSwitch>,
+    square_object_counts: HashMap<SquareCoord, u16>,
+}
+
+fn make_room_id(cell: CellCoord, room_index: i32) -> i64 {
+    let cy = i64::from(cell.y) & 0xFFFF;
+    let cx = i64::from(cell.x) & 0xFFFF;
+    let idx = i64::from(room_index) & 0xFFFF_FFFF;
+    (cy << 48) | (cx << 32) | idx
 }
 
 #[derive(Debug, Clone)]
@@ -221,7 +253,36 @@ pub fn build_flat_chunk_42_23(
         }
     }
 
-    encode_iso_chunk_v253(coord, 0, 0, &columns, Vec::new(), Vec::new())
+    let mut square_object_counts = HashMap::new();
+    let base_x = coord.x.saturating_mul(CHUNK_SIZE_SQUARES);
+    let base_y = coord.y.saturating_mul(CHUNK_SIZE_SQUARES);
+    for lx in 0..8 {
+        for ly in 0..8 {
+            square_object_counts.insert(
+                SquareCoord {
+                    x: base_x.saturating_add(lx),
+                    y: base_y.saturating_add(ly),
+                    z: 0,
+                },
+                1,
+            );
+        }
+    }
+
+    encode_iso_chunk_v253(
+        coord,
+        0,
+        0,
+        &columns,
+        ExtractedChunkObjects {
+            doors: Vec::new(),
+            containers: Vec::new(),
+            windows: Vec::new(),
+            stoves: Vec::new(),
+            light_switches: Vec::new(),
+            square_object_counts,
+        },
+    )
 }
 
 /// Synthesizes a Build `42.23.0` (`WorldVersion 253`) `IsoChunk` payload from decoded `.lotpack`
@@ -254,8 +315,13 @@ pub fn synthesize_chunk_42_23_with_tiles(
 
     let base_x = coord.x.saturating_mul(CHUNK_SIZE_SQUARES);
     let base_y = coord.y.saturating_mul(CHUNK_SIZE_SQUARES);
+    let cell = coord.cell_coord();
     let mut doors = Vec::new();
     let mut containers = Vec::new();
+    let mut windows = Vec::new();
+    let mut stoves = Vec::new();
+    let mut light_switches = Vec::new();
+    let mut square_object_counts = HashMap::new();
 
     for sq in &tiles.squares {
         let lx = usize::from(sq.local_x);
@@ -323,13 +389,15 @@ pub fn synthesize_chunk_42_23_with_tiles(
                     continue;
                 }
 
-                let kind = if def.is_single_door() {
+                let kind = if def.is_door() {
                     SerializedObjectKind::Door {
                         north: def.is_door_north,
-                        locked: def.is_door_locked,
+                        locked: def.is_door_locked && !def.is_double_door,
                         health: def.door_health,
                         closed_sprite: def.sprite_id,
                         open_sprite: def.door_open_sprite_id(),
+                        double_door_index: def.double_door_index,
+                        garage_door_index: def.garage_door_index,
                     }
                 } else if def.is_window() {
                     SerializedObjectKind::Window {
@@ -341,6 +409,37 @@ pub fn synthesize_chunk_42_23_with_tiles(
                         glass_removed_sprite: def
                             .sprite_id
                             .saturating_add(def.glass_removed_offset),
+                    }
+                } else if def.is_stove {
+                    SerializedObjectKind::Stove
+                } else if def.is_light_switch {
+                    let room_idx =
+                        room_index_for_square(header, tiles, sq.local_x, sq.local_y, sq.z);
+                    if let Some([r, g, b]) = def.light_rgb {
+                        SerializedObjectKind::LightSwitch {
+                            light_room: false,
+                            room_id: -1,
+                            can_be_modified: true,
+                            rgb: [
+                                f32::from(r) / 255.0,
+                                f32::from(g) / 255.0,
+                                f32::from(b) / 255.0,
+                            ],
+                        }
+                    } else if let Some(idx) = room_idx {
+                        SerializedObjectKind::LightSwitch {
+                            light_room: true,
+                            room_id: make_room_id(cell, idx),
+                            can_be_modified: false,
+                            rgb: [0.9, 0.8, 0.7],
+                        }
+                    } else {
+                        SerializedObjectKind::LightSwitch {
+                            light_room: false,
+                            room_id: -1,
+                            can_be_modified: false,
+                            rgb: [0.9, 0.8, 0.7],
+                        }
                     }
                 } else if let Some(logs) = def.tree_logs {
                     SerializedObjectKind::Tree { logs }
@@ -383,25 +482,77 @@ pub fn synthesize_chunk_42_23_with_tiles(
             continue;
         }
 
+        let world_sq = SquareCoord {
+            x: base_x.saturating_add(i32::from(sq.local_x)),
+            y: base_y.saturating_add(i32::from(sq.local_y)),
+            z: sq.z,
+        };
+        let obj_count_u16 =
+            u16::try_from(objects.len()).map_err(|_| FormatError::LimitExceeded {
+                kind: "iso square objects",
+                len: objects.len(),
+                max: usize::from(u16::MAX),
+            })?;
+        square_object_counts.insert(world_sq, obj_count_u16);
+
         if tile_defs.is_some() {
-            let world_sq = SquareCoord {
-                x: base_x.saturating_add(i32::from(sq.local_x)),
-                y: base_y.saturating_add(i32::from(sq.local_y)),
-                z: sq.z,
-            };
             for (obj_idx, obj) in objects.iter().enumerate() {
                 let obj_index = u16::try_from(obj_idx).map_err(|_| FormatError::LimitExceeded {
                     kind: "iso square objects",
                     len: obj_idx,
                     max: usize::from(u16::MAX),
                 })?;
-                if let SerializedObjectKind::Door { north, .. } = obj.kind {
-                    doors.push(ExtractedDoor {
-                        square: world_sq,
-                        obj_index,
+                match obj.kind {
+                    SerializedObjectKind::Door {
                         north,
-                        sprite_name: obj.sprite_name.clone(),
-                    });
+                        double_door_index,
+                        garage_door_index,
+                        ..
+                    } => {
+                        doors.push(ExtractedDoor {
+                            square: world_sq,
+                            obj_index,
+                            north,
+                            sprite_name: obj.sprite_name.clone(),
+                            double_door_index,
+                            garage_door_index,
+                        });
+                    }
+                    SerializedObjectKind::Window {
+                        north,
+                        perma_locked,
+                        ..
+                    } => {
+                        windows.push(ExtractedWindow {
+                            square: world_sq,
+                            obj_index,
+                            north,
+                            perma_locked,
+                            sprite_name: obj.sprite_name.clone(),
+                        });
+                    }
+                    SerializedObjectKind::Stove => {
+                        stoves.push(ExtractedStove {
+                            square: world_sq,
+                            obj_index,
+                            container_type: obj.containers.first().map(|(c, _)| c.clone()),
+                            sprite_name: obj.sprite_name.clone(),
+                        });
+                    }
+                    SerializedObjectKind::LightSwitch {
+                        light_room,
+                        room_id,
+                        ..
+                    } => {
+                        light_switches.push(ExtractedLightSwitch {
+                            square: world_sq,
+                            obj_index,
+                            light_room,
+                            room_id,
+                            sprite_name: obj.sprite_name.clone(),
+                        });
+                    }
+                    SerializedObjectKind::Static | SerializedObjectKind::Tree { .. } => {}
                 }
                 for (slot_idx, (ctype, _cap)) in obj.containers.iter().enumerate() {
                     let slot_u16 =
@@ -436,7 +587,20 @@ pub fn synthesize_chunk_42_23_with_tiles(
         containers = fallback_containers;
     }
 
-    encode_iso_chunk_v253(coord, min_level, max_level, &columns, doors, containers)
+    encode_iso_chunk_v253(
+        coord,
+        min_level,
+        max_level,
+        &columns,
+        ExtractedChunkObjects {
+            doors,
+            containers,
+            windows,
+            stoves,
+            light_switches,
+            square_object_counts,
+        },
+    )
 }
 
 fn encode_iso_chunk_v253(
@@ -444,8 +608,7 @@ fn encode_iso_chunk_v253(
     min_level: i32,
     max_level: i32,
     columns: &[[BTreeMap<i8, Vec<SerializedSquareObject>>; 8]; 8],
-    doors: Vec<ExtractedDoor>,
-    containers: Vec<ExtractedContainer>,
+    extracted: ExtractedChunkObjects,
 ) -> Result<SynthesizedChunk, FormatError> {
     let mut raw = Vec::with_capacity(2048);
 
@@ -558,8 +721,12 @@ fn encode_iso_chunk_v253(
         raw_iso_chunk: raw,
         wire_compressed,
         checksum,
-        doors,
-        containers,
+        doors: extracted.doors,
+        containers: extracted.containers,
+        windows: extracted.windows,
+        stoves: extracted.stoves,
+        light_switches: extracted.light_switches,
+        square_object_counts: extracted.square_object_counts,
     })
 }
 
@@ -571,6 +738,8 @@ fn write_iso_object_v253(
         SerializedObjectKind::Static => (ISO_OBJ_FLAG_NORMAL, ISO_CLASS_OBJECT),
         SerializedObjectKind::Door { .. } => (ISO_OBJ_FLAG_SPECIAL, ISO_CLASS_DOOR),
         SerializedObjectKind::Window { .. } => (ISO_OBJ_FLAG_SPECIAL, ISO_CLASS_WINDOW),
+        SerializedObjectKind::Stove => (ISO_OBJ_FLAG_NORMAL, ISO_CLASS_STOVE),
+        SerializedObjectKind::LightSwitch { .. } => (ISO_OBJ_FLAG_NORMAL, ISO_CLASS_LIGHT_SWITCH),
         SerializedObjectKind::Tree { .. } => (ISO_OBJ_FLAG_NORMAL, ISO_CLASS_TREE),
     };
 
@@ -638,6 +807,7 @@ fn write_iso_object_v253(
             health,
             closed_sprite,
             open_sprite,
+            ..
         } => {
             raw.push(0x00); // open = false
             raw.push(u8::from(locked));
@@ -675,6 +845,44 @@ fn write_iso_object_v253(
                 raw.extend_from_slice(&sprite.to_be_bytes());
             }
             raw.extend_from_slice(&WINDOW_DEFAULT_HEALTH.to_be_bytes()); // maxHealth
+        }
+        SerializedObjectKind::Stove => {
+            // Exact 11-byte Build 42.23.0 IsoStove tail:
+            // activated(0), secondsTimer(0), maxTemperature(0.0), firstTurnOn(0), broken(0).
+            raw.push(0x00);
+            raw.extend_from_slice(&0i32.to_be_bytes());
+            raw.extend_from_slice(&0.0f32.to_be_bytes());
+            raw.push(0x00);
+            raw.push(0x00);
+        }
+        SerializedObjectKind::LightSwitch {
+            light_room,
+            room_id,
+            can_be_modified,
+            rgb,
+        } => {
+            // Exact Build 42.23.0 IsoLightSwitch tail (03-world-chunks-objects.md §3):
+            // B lightRoom, i64 roomId, B activated, B canBeModified, [optional bulb/battery/RGB],
+            // always i64 lastMinuteStamp, i32 bulbBurnMinutes.
+            raw.push(u8::from(light_room));
+            raw.extend_from_slice(&room_id.to_be_bytes());
+            raw.push(0x00); // activated = false
+            raw.push(u8::from(can_be_modified));
+            if can_be_modified {
+                raw.push(0x00); // useBattery = false
+                raw.push(0x00); // hasBattery = false
+                raw.push(0x01); // hasBulb = true
+                const DEFAULT_BULB: &[u8] = b"Base.LightBulb";
+                raw.extend_from_slice(&(DEFAULT_BULB.len() as u16).to_be_bytes());
+                raw.extend_from_slice(DEFAULT_BULB);
+                raw.extend_from_slice(&0.0f32.to_be_bytes()); // power
+                raw.extend_from_slice(&0.00025f32.to_be_bytes()); // delta
+                for ch in rgb {
+                    raw.extend_from_slice(&ch.to_be_bytes());
+                }
+            }
+            raw.extend_from_slice(&(-1i64).to_be_bytes()); // lastMinuteStamp
+            raw.extend_from_slice(&(-1i32).to_be_bytes()); // bulbBurnMinutes
         }
         SerializedObjectKind::Tree { logs } => {
             raw.push(logs);
@@ -1033,16 +1241,27 @@ fn verify_iso_object_v253(
     match class_id {
         ISO_CLASS_OBJECT => {}
         ISO_CLASS_CURTAIN => skip_exact(raw, cursor, 14, "IsoCurtain payload")?,
-        ISO_CLASS_STOVE => skip_exact(raw, cursor, 11, "IsoStove payload")?,
+        ISO_CLASS_STOVE => {
+            stats.stove_count += 1;
+            let activated = read_u8_be(raw, cursor, "IsoStove activated")?;
+            let _seconds_timer = read_i32_be(raw, cursor, "IsoStove secondsTimer")?;
+            let _max_temp = read_i32_be(raw, cursor, "IsoStove maxTemperature")?;
+            let first_turn_on = read_u8_be(raw, cursor, "IsoStove firstTurnOn")?;
+            let broken = read_u8_be(raw, cursor, "IsoStove broken")?;
+            if activated > 1 || first_turn_on > 1 || broken > 1 {
+                return Err(FormatError::InvalidLayout {
+                    context: "IsoStove",
+                    message: format!(
+                        "invalid stove flags activated={activated} firstTurnOn={first_turn_on} broken={broken}"
+                    ),
+                });
+            }
+        }
         ISO_CLASS_DOOR => {
             stats.door_count += 1;
             // open(1), locked(1), north(1), health(4), maxHealth(4), closedSprite(4),
-            // openSprite(4), keyId(4), lockedByKey(1), hasCurtain(1) = 25 bytes
-            skip_exact(raw, cursor, 24, "IsoDoor core payload")?;
-            let has_curtain = read_u8_be(raw, cursor, "IsoDoor hasCurtain")?;
-            if has_curtain != 0 {
-                skip_exact(raw, cursor, 2, "IsoDoor curtain state")?;
-            }
+            // openSprite(4), keyId(4), lockedByKey(1), curtainMask(1) = exact 25 bytes.
+            skip_exact(raw, cursor, 25, "IsoDoor payload")?;
         }
         ISO_CLASS_WINDOW => {
             stats.window_count += 1;
@@ -1061,25 +1280,42 @@ fn verify_iso_object_v253(
             skip_exact(raw, cursor, 2, "IsoTree payload")?;
         }
         ISO_CLASS_LIGHT_SWITCH => {
-            let _active = read_u8_be(raw, cursor, "IsoLightSwitch active")?;
-            skip_exact(raw, cursor, 8, "IsoLightSwitch coords/room")?;
+            stats.light_switch_count += 1;
+            // Exact Build 42.23.0 IsoLightSwitch tail (03-world-chunks-objects.md §3):
+            // B lightRoom, i64 roomId, B activated, B canBeModified,
+            // optional (B useBattery, B hasBattery, B hasBulb, [S bulbItem], 5*f32),
+            // always i64 lastMinuteStamp, i32 bulbBurnMinutes.
+            let light_room = read_u8_be(raw, cursor, "IsoLightSwitch lightRoom")?;
+            let _room_id = read_i64_be(raw, cursor, "IsoLightSwitch roomId")?;
+            let activated = read_u8_be(raw, cursor, "IsoLightSwitch activated")?;
             let can_mod = read_u8_be(raw, cursor, "IsoLightSwitch canBeModified")?;
-            if can_mod == 0 {
-                let _use_battery = read_u8_be(raw, cursor, "IsoLightSwitch useBattery")?;
-                skip_exact(raw, cursor, 12, "IsoLightSwitch default light tail")?;
-            } else {
-                let has_bulb = read_u8_be(raw, cursor, "IsoLightSwitch hasBulb")?;
-                if has_bulb == 0 {
-                    skip_exact(raw, cursor, 12, "IsoLightSwitch bulb-less tail")?;
-                } else {
-                    skip_exact(raw, cursor, 2, "IsoLightSwitch battery flags")?;
-                    let has_bulb_item = read_u8_be(raw, cursor, "IsoLightSwitch hasBulbItem")?;
-                    if has_bulb_item != 0 {
-                        skip_string_utf(raw, cursor, "IsoLightSwitch bulbItem")?;
-                    }
-                    skip_exact(raw, cursor, 20, "IsoLightSwitch power/delta/rgb")?;
-                }
+            if light_room > 1 || activated > 1 || can_mod > 1 {
+                return Err(FormatError::InvalidLayout {
+                    context: "IsoLightSwitch",
+                    message: format!(
+                        "invalid lightswitch flags lightRoom={light_room} activated={activated} canBeModified={can_mod}"
+                    ),
+                });
             }
+            if can_mod != 0 {
+                let use_battery = read_u8_be(raw, cursor, "IsoLightSwitch useBattery")?;
+                let has_battery = read_u8_be(raw, cursor, "IsoLightSwitch hasBattery")?;
+                let has_bulb = read_u8_be(raw, cursor, "IsoLightSwitch hasBulb")?;
+                if use_battery > 1 || has_battery > 1 || has_bulb > 1 {
+                    return Err(FormatError::InvalidLayout {
+                        context: "IsoLightSwitch",
+                        message: format!(
+                            "invalid lightswitch modifiable flags useBattery={use_battery} hasBattery={has_battery} hasBulb={has_bulb}"
+                        ),
+                    });
+                }
+                if has_bulb != 0 {
+                    skip_string_utf(raw, cursor, "IsoLightSwitch bulbItem")?;
+                }
+                skip_exact(raw, cursor, 20, "IsoLightSwitch power/delta/rgb")?;
+            }
+            let _last_minute = read_i64_be(raw, cursor, "IsoLightSwitch lastMinuteStamp")?;
+            let _burn_minutes = read_i32_be(raw, cursor, "IsoLightSwitch bulbBurnMinutes")?;
         }
         ISO_CLASS_WINDOW_FRAME => {
             let _north = read_u8_be(raw, cursor, "IsoWindowFrame north")?;
@@ -2188,5 +2424,129 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synthesizes_iso_stove_light_switch_double_and_garage_doors_and_verifies() {
+        let tiles_blob = build_synthetic_tiles(&[
+            (
+                "floors_interior_tilesandwood_01",
+                1,
+                1,
+                25,
+                &[&[("solidfloor", "")]],
+            ),
+            (
+                "appliances_cooking_01",
+                2,
+                1,
+                1,
+                &[
+                    &[
+                        ("IsoType", "IsoStove"),
+                        ("container", "stove"),
+                        ("ContainerCapacity", "15"),
+                    ],
+                    &[("IsoType", "IsoStove"), ("container", "microwave")],
+                ],
+            ),
+            (
+                "lighting_indoor_01",
+                2,
+                1,
+                35,
+                &[
+                    &[("lightswitch", "")],
+                    &[
+                        ("lightswitch", ""),
+                        ("lightR", "255"),
+                        ("lightG", "100"),
+                        ("lightB", "80"),
+                    ],
+                ],
+            ),
+            (
+                "fixtures_doors_fences_01",
+                2,
+                1,
+                116,
+                &[
+                    &[("doorN", ""), ("DoubleDoor", "1")],
+                    &[("doorW", ""), ("GarageDoor", "2")],
+                ],
+            ),
+        ]);
+        let tile_defs = TileDefinitions::parse_tiles_bytes(&tiles_blob).unwrap();
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 0,
+            width: 8,
+            height: 8,
+            tile_names: vec![
+                "floors_interior_tilesandwood_01_0".to_owned(),
+                "appliances_cooking_01_0".to_owned(),
+                "lighting_indoor_01_0".to_owned(),
+                "lighting_indoor_01_1".to_owned(),
+                "fixtures_doors_fences_01_0".to_owned(),
+                "fixtures_doors_fences_01_1".to_owned(),
+            ],
+            rooms: vec![crate::lotpack::LotRoom {
+                name: "kitchen".to_owned(),
+                layer: 0,
+                rects: vec![crate::lotpack::LotRoomRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }],
+                meta_objects: Vec::new(),
+            }],
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+        let tiles = LotChunkTiles {
+            local_cx: 0,
+            local_cy: 0,
+            squares: vec![LotSquareTiles {
+                local_x: 1,
+                local_y: 1,
+                z: 0,
+                room_id: Some(0),
+                tile_indices: vec![0, 1, 2, 3, 4, 5],
+            }],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+
+        let chunk = synthesize_chunk_42_23_with_tiles(
+            ChunkCoord { x: 0, y: 0 },
+            &header,
+            &tiles,
+            Some(&tile_defs),
+        )
+        .unwrap();
+        let stats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
+        assert_eq!(stats.stove_count, 1);
+        assert_eq!(stats.light_switch_count, 2);
+        assert_eq!(stats.door_count, 2);
+        assert_eq!(stats.container_count, 1);
+
+        assert_eq!(chunk.stoves.len(), 1);
+        assert_eq!(chunk.stoves[0].obj_index, 1);
+        assert_eq!(chunk.stoves[0].container_type.as_deref(), Some("stove"));
+
+        assert_eq!(chunk.light_switches.len(), 2);
+        assert!(chunk.light_switches[0].light_room);
+        assert_eq!(chunk.light_switches[0].room_id, 0);
+        assert!(!chunk.light_switches[1].light_room);
+        assert_eq!(chunk.light_switches[1].room_id, -1);
+
+        assert_eq!(chunk.doors.len(), 2);
+        assert_eq!(chunk.doors[0].double_door_index, Some(1));
+        assert_eq!(chunk.doors[0].garage_door_index, None);
+        assert_eq!(chunk.doors[1].double_door_index, None);
+        assert_eq!(chunk.doors[1].garage_door_index, Some(2));
     }
 }

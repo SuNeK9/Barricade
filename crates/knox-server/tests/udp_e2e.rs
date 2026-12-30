@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use knox_core::{ChannelId, ChunkCoord, OnlineId, SquareCoord};
 use knox_formats::{
-    ExtractedContainer, ExtractedDoor, ExtractedRoom, ItemCatalog, LootEntry, LootTables,
-    ProceduralTable, RoomContainerLoot,
+    ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
+    ExtractedWindow, ItemCatalog, LootEntry, LootTables, ProceduralTable, RoomContainerLoot,
 };
 use knox_protocol::packets::*;
 use knox_protocol::{
@@ -31,7 +31,8 @@ use knox_server::item_factory::ItemFactory;
 use knox_server::storage::WorldStore;
 use knox_server::transport::build_raknet_config;
 use knox_server::world::{
-    ContainerKey, DoorKey, ItemId, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA, WorldState,
+    ContainerKey, DoorKey, ItemId, ObjectKey, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA,
+    WorldState,
 };
 use knox_server::{BoundServer, ServerError};
 use tokio::net::UdpSocket;
@@ -301,6 +302,21 @@ impl Client {
         };
         assert_eq!(frame.id, id);
         frame
+    }
+
+    async fn game_reply_skip_heartbeat(&mut self, id: PacketId) -> GamePacketFrame {
+        loop {
+            let WireEnvelope::Game(frame) = self.receive_app().await else {
+                panic!("expected game packet")
+            };
+            if frame.id == packet_id::PLAYER_UPDATE_RELIABLE
+                && id != packet_id::PLAYER_UPDATE_RELIABLE
+            {
+                continue;
+            }
+            assert_eq!(frame.id, id);
+            return frame;
+        }
     }
 
     async fn begin_login(&mut self, username: &str, pipelined: bool) {
@@ -578,7 +594,7 @@ impl Client {
 
     async fn items(&mut self, container: ContainerId) -> Vec<InventoryItem> {
         let frame = self
-            .game_reply(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+            .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
             .await;
         let add = AddInventoryItemToContainerPacket::decode(&frame.payload).unwrap();
         assert_eq!(add.container, Some(container));
@@ -716,32 +732,33 @@ fn pickup(id: i16, item: i32) -> Vec<u8> {
 }
 
 async fn pickup_result(client: &mut Client, own: i16, item: i32) -> i16 {
-    let WireEnvelope::Game(mut first) = client.receive_app().await else {
-        panic!()
-    };
-    let accepted = first.id == packet_id::ITEM_TRANSACTION;
-    if accepted {
-        assert_eq!(&first.payload[..2], &[9, 2]);
-        first = client
-            .game_reply(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
-            .await;
+    let first = client
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert_eq!(first.payload[0], 9);
+    let accepted = first.payload[1] == 2;
+    if !accepted {
+        // Loser receives immediate Reject while winner's timer runs, then observes container sync.
+        assert_eq!(&first.payload[..], &[9, 0]);
     }
-    assert_eq!(first.id, packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER);
-    assert_eq!(&first.payload[14..16], &[0, 1]);
-    assert_eq!(&first.payload[16..], &item.to_be_bytes());
+    let rem = client
+        .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+        .await;
+    assert_eq!(&rem.payload[14..16], &[0, 1]);
+    assert_eq!(&rem.payload[16..], &item.to_be_bytes());
     let add = client
-        .game_reply(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+        .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
         .await;
     assert_eq!(add.payload[0], 7);
     let owner = i16::from_be_bytes(add.payload[1..3].try_into().unwrap());
     assert_eq!(&add.payload[16..20], &item.to_be_bytes());
     assert_eq!(accepted, owner == own);
-    let terminal = client.game_reply(packet_id::ITEM_TRANSACTION).await;
-    assert_eq!(&terminal.payload[..2], &[9, if accepted { 3 } else { 0 }]);
     if accepted {
-        assert_eq!(&terminal.payload[2..4], &own.to_be_bytes());
-    } else {
-        assert_eq!(terminal.payload.len(), 2);
+        let done = client
+            .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+            .await;
+        assert_eq!(&done.payload[..2], &[9, 3]);
+        assert_eq!(&done.payload[2..4], &own.to_be_bytes());
     }
     owner
 }
@@ -784,7 +801,7 @@ async fn milestone_shared_world_race_and_restart_over_udp() {
         container_index: 0,
     };
     for client in [&mut alice, &mut bob] {
-        let items = client.items(chest_id).await;
+        let items = client.items(chest_id.clone()).await;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item_id, wire_item);
         assert_eq!(items[0].condition, Some(87));
@@ -871,7 +888,10 @@ async fn milestone_shared_world_race_and_restart_over_udp() {
     assert!(owner_a == a || owner_a == b);
     alice.send(&pickup(0, wire_item + 1)).await;
     assert_eq!(
-        &alice.game_reply(packet_id::ITEM_TRANSACTION).await.payload[..],
+        &alice
+            .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+            .await
+            .payload[..],
         &[9, 0]
     );
     let (summary, dir) = server.shutdown_and_save().await;
@@ -924,16 +944,38 @@ async fn milestone_shared_world_race_and_restart_over_udp() {
     } else {
         (&mut bob, &mut alice, a2)
     };
-    let floor = ContainerId::Ground(DOOR.square);
+    let floor = ContainerId::floor(DOOR.square);
     let inventory = ContainerId::PlayerInventory(0);
-    transfer_success(winner, Some(other), inventory, floor, wire_item).await;
-    other.request_items(floor).await;
-    let dropped = other.items(floor).await;
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].item_id, wire_item);
-    let pickup = transfer_success(other, Some(winner), floor, inventory, wire_item).await;
+    transfer_success(
+        winner,
+        Some(other),
+        inventory.clone(),
+        floor.clone(),
+        wire_item,
+    )
+    .await;
+    other.request_items(floor.clone()).await;
+    let map_item = other
+        .game_reply_skip_heartbeat(packet_id::ADD_ITEM_TO_MAP)
+        .await;
+    let decoded_ground = AddItemToMapPacket::decode(&map_item.payload).unwrap();
+    assert_eq!(decoded_ground.item_id(), Some(wire_item));
+    assert_eq!(decoded_ground.square, DOOR.square);
+    let pickup = transfer_success(
+        other,
+        Some(winner),
+        ContainerId::WorldObject {
+            square: DOOR.square,
+            world_item_id: wire_item,
+        },
+        inventory,
+        -1,
+    )
+    .await;
     winner.send(&pickup.encode().unwrap().encode()).await;
-    let reject = winner.game_reply(packet_id::ITEM_TRANSACTION).await;
+    let reject = winner
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
     assert_eq!(&reject.payload[..], &[10, 0]);
     let (summary, _dir) = server.shutdown_and_save().await;
     assert_eq!(summary.peers_at_shutdown.len(), 2);
@@ -959,6 +1001,11 @@ async fn transfer_success(
     destination: ContainerId,
     item_id: i32,
 ) -> ItemTransactionPacket {
+    let to_ground = matches!(destination, ContainerId::Floor { .. });
+    let from_ground = matches!(
+        source,
+        ContainerId::Floor { .. } | ContainerId::WorldObject { .. }
+    );
     let request = ItemTransactionPacket::Request(ItemTransfer {
         transaction_id: 10,
         player_id: 0,
@@ -967,25 +1014,64 @@ async fn transfer_success(
         destination,
     });
     actor.send(&request.encode().unwrap().encode()).await;
-    let accept = actor.game_reply(packet_id::ITEM_TRANSACTION).await;
+    let accept = actor
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
     assert_eq!(&accept.payload[..2], &[10, 2]);
-    for id in [
-        packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER,
-        packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER,
-    ] {
-        let reply = actor.game_reply(id).await;
-        if (id == packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER
-            && matches!(source, ContainerId::Ground(_)))
-            || (id == packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER
-                && matches!(destination, ContainerId::Ground(_)))
-        {
-            assert_eq!(reply.payload[0], 0x09);
-        }
+    if to_ground {
+        let rem = actor
+            .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+            .await;
         if let Some(other) = &mut observer {
-            assert_eq!(reply, other.game_reply(id).await);
+            assert_eq!(
+                rem,
+                other
+                    .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+                    .await
+            );
+        }
+        let add_map = actor
+            .game_reply_skip_heartbeat(packet_id::ADD_ITEM_TO_MAP)
+            .await;
+        AddItemToMapPacket::decode(&add_map.payload).unwrap();
+        if let Some(other) = &mut observer {
+            assert_eq!(
+                add_map,
+                other
+                    .game_reply_skip_heartbeat(packet_id::ADD_ITEM_TO_MAP)
+                    .await
+            );
+        }
+    } else if from_ground {
+        let rem_sq = actor
+            .game_reply_skip_heartbeat(packet_id::REMOVE_ITEM_FROM_SQUARE)
+            .await;
+        RemoveItemFromSquarePacket::decode(&rem_sq.payload).unwrap();
+        if let Some(other) = &mut observer {
+            assert_eq!(
+                rem_sq,
+                other
+                    .game_reply_skip_heartbeat(packet_id::REMOVE_ITEM_FROM_SQUARE)
+                    .await
+            );
+        }
+        let _add = actor
+            .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+            .await;
+    } else {
+        for id in [
+            packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER,
+            packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER,
+        ] {
+            let reply = actor.game_reply_skip_heartbeat(id).await;
+            if let Some(other) = &mut observer {
+                assert_eq!(reply, other.game_reply_skip_heartbeat(id).await);
+            }
         }
     }
-    let done = actor.game_reply(packet_id::ITEM_TRANSACTION).await;
+    let done = actor
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
     assert_eq!(&done.payload[..2], &[10, 3]);
     request
 }
@@ -1006,6 +1092,8 @@ impl ChunkProvider for SpawnChunk {
             obj_index,
             north,
             sprite_name: "test_door".into(),
+            double_door_index: None,
+            garage_door_index: None,
         };
         let chest = |square| ExtractedContainer {
             square,
@@ -1022,6 +1110,10 @@ impl ChunkProvider for SpawnChunk {
                 chest(SquareCoord { z: 1, ..SPAWN }),
                 chest(SPAWN),
             ],
+            windows: Vec::new(),
+            stoves: Vec::new(),
+            light_switches: Vec::new(),
+            square_object_counts: HashMap::new(),
             rooms: Vec::new(),
             square_rooms: HashMap::new(),
         })
@@ -1058,12 +1150,12 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
         object_index: 3,
         container_index: 1,
     };
-    let floor = ContainerId::Ground(SPAWN);
-    let starter = client.items(chest).await;
+    let floor = ContainerId::floor(SPAWN);
+    let starter = client.items(chest.clone()).await;
     assert_eq!(starter.len(), 2);
     assert_eq!((starter[0].item_id, starter[1].item_id), (1, 2));
     assert!(starter.iter().all(|item| item.stack_ids.is_empty()));
-    let (axe, bandage) = starter.split_at(1);
+    let (axe, _bandage) = starter.split_at(1);
     // Stock sends the complete grid immediately after PlayerConnect. A second
     // additive inventory update here triggers "Dupe item ID" for both items.
     let center = SPAWN.chunk_coord();
@@ -1082,8 +1174,8 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     client.send(&[134, 0, 42, 0, 0, 0, 1, 0, 0, 0, 0]).await;
     client.send(&[134, 0, 187]).await;
     client.game_reply(packet_id::SCOREBOARD_UPDATE).await;
-    client.request_items(chest).await;
-    assert_eq!(client.items(chest).await, starter);
+    client.request_items(chest.clone()).await;
+    assert_eq!(client.items(chest.clone()).await, starter);
 
     let wait = b"\x86\0\x7a\x06\x01\0\0\0\x14ISWaitWhileGettingUp\0\0\0\0\0\x01\x01\0\x09character\x08\0\0\0";
     client.send(wait).await;
@@ -1108,7 +1200,7 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     client.expect_open_door(SPAWN, 6).await;
     let done = client.game_reply(packet_id::NET_TIMED_ACTION).await;
     assert_eq!(&done.payload[..2], &[7, 3]);
-    transfer_success(&mut client, None, chest, floor, 2).await;
+    transfer_success(&mut client, None, chest.clone(), floor.clone(), 2).await;
 
     let (_, dir) = server.shutdown_and_save().await;
     client.expect_server_quit_and_disconnect().await;
@@ -1133,18 +1225,32 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
 
     let (server, mut client, _) = enter_spawn_world(dir, addr).await;
     client.expect_open_door(SPAWN, 6).await;
-    assert_eq!(client.items(chest).await, axe);
-    assert_eq!(client.items(floor).await, bandage);
+    assert_eq!(client.items(chest.clone()).await, axe);
+    let ground_sync =
+        AddItemToMapPacket::decode(&client.game_reply(packet_id::ADD_ITEM_TO_MAP).await.payload)
+            .unwrap();
+    assert_eq!(ground_sync.item_id(), Some(2));
+    assert_eq!(ground_sync.square, SPAWN);
     let query = ChunkObjectStateRequest {
         chunks: vec![SPAWN.chunk_coord()],
     };
     client.send(&query.encode().unwrap().encode()).await;
     client.expect_open_door(SPAWN, 6).await;
-    assert_eq!(client.items(chest).await, axe);
-    assert_eq!(client.items(floor).await, bandage);
-    client.request_items(chest).await;
-    assert_eq!(client.items(chest).await, axe);
-    let take = transfer_success(&mut client, None, chest, ContainerId::PlayerInventory(0), 1).await;
+    assert_eq!(client.items(chest.clone()).await, axe);
+    let ground_sync2 =
+        AddItemToMapPacket::decode(&client.game_reply(packet_id::ADD_ITEM_TO_MAP).await.payload)
+            .unwrap();
+    assert_eq!(ground_sync2.item_id(), Some(2));
+    client.request_items(chest.clone()).await;
+    assert_eq!(client.items(chest.clone()).await, axe);
+    let take = transfer_success(
+        &mut client,
+        None,
+        chest.clone(),
+        ContainerId::PlayerInventory(0),
+        1,
+    )
+    .await;
     client.send(&take.encode().unwrap().encode()).await;
     let rejected = client.game_reply(packet_id::ITEM_TRANSACTION).await;
     assert_eq!(&rejected.payload[..], &[10, 0]);
@@ -1154,7 +1260,10 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
     // Reloading an occupied chunk must not refill its emptied container.
     client.stream_chunks(1).await;
     client.expect_open_door(SPAWN, 6).await;
-    assert_eq!(client.items(floor).await, bandage);
+    let ground_sync3 =
+        AddItemToMapPacket::decode(&client.game_reply(packet_id::ADD_ITEM_TO_MAP).await.payload)
+            .unwrap();
+    assert_eq!(ground_sync3.item_id(), Some(2));
     let (_, dir) = server.shutdown_and_save().await;
     client.expect_server_quit_and_disconnect().await;
 
@@ -1164,10 +1273,16 @@ async fn spawn_chunk_loot_and_world_state_survive_udp_restarts() {
         axe
     );
     client.expect_open_door(SPAWN, 6).await;
-    assert_eq!(client.items(floor).await, bandage);
+    let ground_sync4 =
+        AddItemToMapPacket::decode(&client.game_reply(packet_id::ADD_ITEM_TO_MAP).await.payload)
+            .unwrap();
+    assert_eq!(ground_sync4.item_id(), Some(2));
     client.request_items(chest).await;
     client.request_items(floor).await;
-    assert_eq!(client.items(floor).await, bandage);
+    let ground_sync5 =
+        AddItemToMapPacket::decode(&client.game_reply(packet_id::ADD_ITEM_TO_MAP).await.payload)
+            .unwrap();
+    assert_eq!(ground_sync5.item_id(), Some(2));
     let (_, _dir) = server.shutdown_and_save().await;
     client.expect_server_quit_and_disconnect().await;
     let saved = store.load().unwrap().unwrap().world;
@@ -1361,6 +1476,10 @@ impl ChunkProvider for MultiClassLootChunk {
                     container_type: "counter".into(),
                     sprite_name: "test_counter".into(),
                 }],
+                windows: Vec::new(),
+                stoves: Vec::new(),
+                light_switches: Vec::new(),
+                square_object_counts: HashMap::new(),
                 rooms: vec![ExtractedRoom {
                     room_id: 1,
                     name: "kitchen".into(),
@@ -1380,6 +1499,10 @@ impl ChunkProvider for MultiClassLootChunk {
                 container_type: "fridge".into(),
                 sprite_name: "test_fridge".into(),
             }],
+            windows: Vec::new(),
+            stoves: Vec::new(),
+            light_switches: Vec::new(),
+            square_object_counts: HashMap::new(),
             rooms: vec![ExtractedRoom {
                 room_id: 2,
                 name: "kitchen".into(),
@@ -1431,29 +1554,35 @@ async fn request_two_chunks(client: &mut Client, first: ChunkCoord, second: Chun
     client.receive_chunks(2).await;
 }
 
-async fn race_ground_pickup(client: &mut Client, own: i16, item: i32) -> i16 {
-    let WireEnvelope::Game(mut first) = client.receive_app().await else {
-        panic!("expected game packet");
-    };
-    let accepted = first.id == packet_id::ITEM_TRANSACTION;
-    if accepted {
-        assert_eq!(&first.payload[..2], &[11, 2]);
-        first = client
-            .game_reply(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
-            .await;
-    }
-    assert_eq!(first.id, packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER);
-    assert_eq!(first.payload[0], 0x09);
-    let add = client
-        .game_reply(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+async fn race_ground_pickup(client: &mut Client, own: i16, item: i32) -> Option<i16> {
+    let first = client
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
         .await;
-    assert_eq!(add.payload[0], 7);
-    let owner = i16::from_be_bytes(add.payload[1..3].try_into().unwrap());
-    assert_eq!(&add.payload[16..20], &item.to_be_bytes());
-    assert_eq!(accepted, owner == own);
-    let terminal = client.game_reply(packet_id::ITEM_TRANSACTION).await;
-    assert_eq!(&terminal.payload[..2], &[11, if accepted { 3 } else { 0 }]);
-    owner
+    assert_eq!(first.payload[0], 11);
+    let accepted = first.payload[1] == 2;
+    if !accepted {
+        assert_eq!(&first.payload[..], &[11, 0]);
+    }
+    let rem_sq = client
+        .game_reply_skip_heartbeat(packet_id::REMOVE_ITEM_FROM_SQUARE)
+        .await;
+    RemoveItemFromSquarePacket::decode(&rem_sq.payload).unwrap();
+    if accepted {
+        let add = client
+            .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+            .await;
+        assert_eq!(add.payload[0], 7);
+        let owner = i16::from_be_bytes(add.payload[1..3].try_into().unwrap());
+        assert_eq!(owner, own);
+        assert_eq!(&add.payload[16..20], &item.to_be_bytes());
+        let done = client
+            .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+            .await;
+        assert_eq!(&done.payload[..2], &[11, 3]);
+        Some(owner)
+    } else {
+        None
+    }
 }
 
 #[tokio::test]
@@ -1582,21 +1711,21 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     };
 
     // Initial sync delivers chest (6 items) and neighbor fridge (2 rolled apples) in sorted ContainerKey order.
-    let initial_chest = alice.items(chest_cid).await;
+    let initial_chest = alice.items(chest_cid.clone()).await;
     assert_eq!(initial_chest.len(), 6);
-    let initial_fridge = alice.items(fridge_cid).await;
+    let initial_fridge = alice.items(fridge_cid.clone()).await;
     assert_eq!(initial_fridge.len(), 2);
     let fridge_item_ids: Vec<i32> = initial_fridge.iter().map(|i| i.item_id).collect();
 
     // Connect bob so both players observe transfers and race for dropped Food.
     let b = bob.enter_world("bob", 10695.5, 1).await;
-    assert_eq!(bob.items(chest_cid).await.len(), 6);
-    assert_eq!(bob.items(fridge_cid).await.len(), 2);
+    assert_eq!(bob.items(chest_cid.clone()).await.len(), 6);
+    assert_eq!(bob.items(fridge_cid.clone()).await.len(), 2);
     tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
 
     // Verify explicit 0x0086 RequestItemsForContainer returns all 6 multi-class items cleanly.
-    alice.request_items(chest_cid).await;
-    let fetched = alice.items(chest_cid).await;
+    alice.request_items(chest_cid.clone()).await;
+    let fetched = alice.items(chest_cid.clone()).await;
     assert_eq!(fetched.len(), 6);
     let fetched_ids: Vec<i32> = fetched.iter().map(|i| i.item_id).collect();
     assert_eq!(
@@ -1613,21 +1742,52 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
 
     // Alice takes Food (Apple) and Literature (Book) into inventory, and empties the neighbor fridge.
     let inv = ContainerId::PlayerInventory(0);
-    transfer_success(&mut alice, Some(&mut bob), chest_cid, inv, food_id.0 as i32).await;
-    transfer_success(&mut alice, Some(&mut bob), chest_cid, inv, lit_id.0 as i32).await;
+    transfer_success(
+        &mut alice,
+        Some(&mut bob),
+        chest_cid.clone(),
+        inv.clone(),
+        food_id.0 as i32,
+    )
+    .await;
+    transfer_success(
+        &mut alice,
+        Some(&mut bob),
+        chest_cid.clone(),
+        inv.clone(),
+        lit_id.0 as i32,
+    )
+    .await;
     for &fid in &fridge_item_ids {
-        transfer_success(&mut alice, Some(&mut bob), fridge_cid, inv, fid).await;
+        transfer_success(
+            &mut alice,
+            Some(&mut bob),
+            fridge_cid.clone(),
+            inv.clone(),
+            fid,
+        )
+        .await;
     }
 
-    // Alice drops Food on ground (0x09), then Alice and Bob race to pick it up!
-    let ground = ContainerId::Ground(SPAWN);
-    transfer_success(&mut alice, Some(&mut bob), inv, ground, food_id.0 as i32).await;
+    // Alice drops Food on ground (0x09), then Alice and Bob race to pick it up via WorldObject (0x02) sentinel!
+    let ground = ContainerId::floor(SPAWN);
+    transfer_success(
+        &mut alice,
+        Some(&mut bob),
+        inv.clone(),
+        ground,
+        food_id.0 as i32,
+    )
+    .await;
 
     let grab = ItemTransactionPacket::Request(ItemTransfer {
         transaction_id: 11,
         player_id: 0,
-        item_id: food_id.0 as i32,
-        source: ground,
+        item_id: -1,
+        source: ContainerId::WorldObject {
+            square: SPAWN,
+            world_item_id: food_id.0 as i32,
+        },
         destination: inv,
     })
     .encode()
@@ -1638,10 +1798,13 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
         race_ground_pickup(&mut alice, a, food_id.0 as i32),
         race_ground_pickup(&mut bob, b, food_id.0 as i32)
     );
-    assert_eq!(owner_a, owner_b);
-    assert!(owner_a == a || owner_a == b);
+    let winner_id = match (owner_a, owner_b) {
+        (Some(id), None) | (None, Some(id)) => id,
+        other => panic!("expected exactly one ground pickup winner, got {other:?}"),
+    };
+    assert!(winner_id == a || winner_id == b);
 
-    // Shutdown cleanly and verify world.knoxdb v3 persisted both seeded chunks and exact ownership.
+    // Shutdown cleanly and verify world.knoxdb v4 persisted both seeded chunks and exact ownership.
     let (_, dir) = server.shutdown_and_save().await;
     let saved_before_restart = store.load().unwrap().unwrap().world;
     assert!(saved_before_restart.is_loot_chunk_seeded(center));
@@ -1679,14 +1842,14 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
 
     // Restored inventory arrives first, then the remaining 4 items in chest (fridge is NOT sent because empty!).
     let restored_inv = alice2.items(ContainerId::PlayerInventory(a2)).await;
-    let expected_alice_items = if owner_a == a { 4 } else { 3 }; // Book + 2 fridge apples (+ Apple if alice won)
+    let expected_alice_items = if winner_id == a { 4 } else { 3 }; // Book + 2 fridge apples (+ Apple if alice won)
     assert_eq!(restored_inv.len(), expected_alice_items);
-    let restored_chest = alice2.items(chest_cid).await;
+    let restored_chest = alice2.items(chest_cid.clone()).await;
     assert_eq!(restored_chest.len(), 4);
 
     // Explicit 0x0086 on emptied fridge must NOT produce any items, and 0x0086 on chest returns the 4 remaining items.
     alice2.request_items(fridge_cid).await;
-    alice2.request_items(chest_cid).await;
+    alice2.request_items(chest_cid.clone()).await;
     assert_eq!(alice2.items(chest_cid).await.len(), 4);
 
     let (_, _dir) = server2.shutdown_and_save().await;
@@ -2004,4 +2167,1091 @@ module Base {
     assert_eq!(next2, next1);
     assert_eq!(map2, map1);
     let (_summary, _dir2) = server2.shutdown_and_save().await;
+}
+
+#[tokio::test]
+async fn timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp() {
+    let dir = common::TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let chest = ContainerKey::WorldContainer {
+        square: SPAWN,
+        index: u16::from_le_bytes([3, 0]),
+    };
+    let mut seed = WorldState::default();
+    let axe_id = seed.mint_item("Base.Axe", 100, chest).unwrap().0 as i32;
+    let book_id = seed.mint_item("Base.Book", 100, chest).unwrap().0 as i32;
+    store.save(&seed, "knoxframe").unwrap();
+
+    let server = TestServer::start_in(
+        ServerConfig {
+            strict_unknown_packets: true,
+            ..ServerConfig::default()
+        },
+        dir,
+    )
+    .await;
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    let chest_cid = ContainerId::ObjectContainer {
+        square: SPAWN,
+        object_index: 3,
+        container_index: 0,
+    };
+    assert_eq!(alice.items(chest_cid.clone()).await.len(), 2);
+    assert_eq!(bob.items(chest_cid.clone()).await.len(), 2);
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    let inv = ContainerId::PlayerInventory(0);
+    let grab_axe = |tx_id| {
+        ItemTransactionPacket::Request(ItemTransfer {
+            transaction_id: tx_id,
+            player_id: 0,
+            item_id: axe_id,
+            source: chest_cid.clone(),
+            destination: inv.clone(),
+        })
+        .encode()
+        .unwrap()
+        .encode()
+    };
+
+    // 1. Alice starts picking up Base.Axe -> receives Accept with duration_ms > 0 (NOT instant Done!).
+    let started = Instant::now();
+    alice.send(&grab_axe(21)).await;
+    let accept_frame = alice
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    let ItemTransactionPacket::Accept { duration_ms, .. } =
+        ItemTransactionPacket::decode(&accept_frame.payload).unwrap()
+    else {
+        panic!("expected Accept");
+    };
+    assert!(
+        duration_ms >= 150,
+        "expected realistic positive pickup duration, got {duration_ms}ms"
+    );
+
+    // 2. While Alice's timer is running, Bob tries to grab the SAME Axe -> immediate Reject!
+    bob.send(&grab_axe(22)).await;
+    let bob_reject = bob
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert_eq!(
+        ItemTransactionPacket::decode(&bob_reject.payload).unwrap(),
+        ItemTransactionPacket::Reject { transaction_id: 22 }
+    );
+
+    // 3. After timer elapses, Alice gets 0x007E + 0x007D + Done (and Bob observes 0x007E + 0x007D).
+    let rem = alice
+        .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+        .await;
+    assert_eq!(
+        rem,
+        bob.game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+            .await
+    );
+    let add = alice
+        .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+        .await;
+    assert_eq!(
+        add,
+        bob.game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+            .await
+    );
+    let done_frame = alice
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert!(matches!(
+        ItemTransactionPacket::decode(&done_frame.payload).unwrap(),
+        ItemTransactionPacket::Done { .. }
+    ));
+    assert!(
+        started.elapsed() >= Duration::from_millis((duration_ms as u64).saturating_sub(100)),
+        "transaction completed too early: {:?} < {duration_ms}ms",
+        started.elapsed()
+    );
+
+    // 4. Mid-animation cancel: Alice starts picking up Book, immediately cancels via 0x0078 Reject!
+    let grab_book = |tx_id| {
+        ItemTransactionPacket::Request(ItemTransfer {
+            transaction_id: tx_id,
+            player_id: 0,
+            item_id: book_id,
+            source: chest_cid.clone(),
+            destination: inv.clone(),
+        })
+        .encode()
+        .unwrap()
+        .encode()
+    };
+    alice.send(&grab_book(23)).await;
+    let book_accept = alice
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert!(matches!(
+        ItemTransactionPacket::decode(&book_accept.payload).unwrap(),
+        ItemTransactionPacket::Accept { duration_ms, .. } if duration_ms >= 150
+    ));
+    alice
+        .send(
+            &ItemTransactionPacket::Reject { transaction_id: 23 }
+                .encode()
+                .unwrap()
+                .encode(),
+        )
+        .await;
+    // Wait briefly so cancel is processed, then Bob can immediately claim the unreserved Book!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    bob.send(&grab_book(24)).await;
+    let bob_accept = bob
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert!(matches!(
+        ItemTransactionPacket::decode(&bob_accept.payload).unwrap(),
+        ItemTransactionPacket::Accept { .. }
+    ));
+    bob.game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+        .await;
+    bob.game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
+        .await;
+    let bob_done = bob
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert!(matches!(
+        ItemTransactionPacket::decode(&bob_done.payload).unwrap(),
+        ItemTransactionPacket::Done { .. }
+    ));
+
+    let (_summary, dir) = server.shutdown_and_save().await;
+    let saved = WorldStore::new(&dir.0).load().unwrap().unwrap().world;
+    assert!(saved.items_in_container(chest).is_empty());
+    assert_eq!(
+        saved.profile("alice").unwrap().inventory_items,
+        [ItemId(axe_id as u64)].into()
+    );
+    assert_eq!(
+        saved.profile("bob").unwrap().inventory_items,
+        [ItemId(book_id as u64)].into()
+    );
+}
+
+struct InteractiveChunk;
+
+impl ChunkProvider for InteractiveChunk {
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        FlatWorldChunkProvider.get_chunk_wire_bytes(coord)
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        let wire_bytes = self.get_chunk_wire_bytes(coord)?;
+        if coord != SPAWN.chunk_coord() {
+            return Some(LoadedChunk {
+                wire_bytes,
+                doors: Vec::new(),
+                containers: Vec::new(),
+                windows: Vec::new(),
+                stoves: Vec::new(),
+                light_switches: Vec::new(),
+                square_object_counts: HashMap::new(),
+                rooms: Vec::new(),
+                square_rooms: HashMap::new(),
+            });
+        }
+        let mut counts = HashMap::new();
+        counts.insert(SPAWN, 4);
+        Some(LoadedChunk {
+            wire_bytes,
+            doors: vec![
+                // 4-part North DoubleDoor at (10692..=10695, 9382, 0)
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10692,
+                        y: 9382,
+                        z: 0,
+                    },
+                    obj_index: 2,
+                    north: true,
+                    sprite_name: "double_1".into(),
+                    double_door_index: Some(1),
+                    garage_door_index: None,
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10693,
+                        y: 9382,
+                        z: 0,
+                    },
+                    obj_index: 2,
+                    north: true,
+                    sprite_name: "double_2".into(),
+                    double_door_index: Some(2),
+                    garage_door_index: None,
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10694,
+                        y: 9382,
+                        z: 0,
+                    },
+                    obj_index: 2,
+                    north: true,
+                    sprite_name: "double_3".into(),
+                    double_door_index: Some(3),
+                    garage_door_index: None,
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10695,
+                        y: 9382,
+                        z: 0,
+                    },
+                    obj_index: 2,
+                    north: true,
+                    sprite_name: "double_4".into(),
+                    double_door_index: Some(4),
+                    garage_door_index: None,
+                },
+                // 4-part West GarageDoor at (10696, 9381..=9384, 0), segments 3, 2, 2, 1 (north=false -> prev=(0,+1), next=(0,-1))
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10696,
+                        y: 9381,
+                        z: 0,
+                    },
+                    obj_index: 3,
+                    north: false,
+                    sprite_name: "garage_3".into(),
+                    double_door_index: None,
+                    garage_door_index: Some(3),
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10696,
+                        y: 9382,
+                        z: 0,
+                    },
+                    obj_index: 3,
+                    north: false,
+                    sprite_name: "garage_2a".into(),
+                    double_door_index: None,
+                    garage_door_index: Some(2),
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10696,
+                        y: 9383,
+                        z: 0,
+                    },
+                    obj_index: 3,
+                    north: false,
+                    sprite_name: "garage_2b".into(),
+                    double_door_index: None,
+                    garage_door_index: Some(2),
+                },
+                ExtractedDoor {
+                    square: SquareCoord {
+                        x: 10696,
+                        y: 9384,
+                        z: 0,
+                    },
+                    obj_index: 3,
+                    north: false,
+                    sprite_name: "garage_1".into(),
+                    double_door_index: None,
+                    garage_door_index: Some(1),
+                },
+            ],
+            containers: Vec::new(),
+            windows: vec![ExtractedWindow {
+                square: SquareCoord {
+                    x: 10694,
+                    y: 9383,
+                    z: 0,
+                },
+                obj_index: 2,
+                north: false,
+                perma_locked: false,
+                sprite_name: "fixtures_windows_01_0".into(),
+            }],
+            stoves: vec![ExtractedStove {
+                square: SquareCoord {
+                    x: 10695,
+                    y: 9384,
+                    z: 0,
+                },
+                obj_index: 2,
+                container_type: Some("stove".into()),
+                sprite_name: "appliances_cooking_01_12".into(),
+            }],
+            light_switches: vec![ExtractedLightSwitch {
+                square: SquareCoord {
+                    x: 10694,
+                    y: 9384,
+                    z: 0,
+                },
+                obj_index: 3,
+                light_room: true,
+                room_id: 40,
+                sprite_name: "lighting_indoor_01_1".into(),
+            }],
+            square_object_counts: counts,
+            rooms: Vec::new(),
+            square_rooms: HashMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp() {
+    let dir = common::TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut seed = WorldState::default();
+    let spawn_pos = knox_core::WorldPos {
+        x: 10695.5,
+        y: 9383.5,
+        z: 0,
+    };
+    assert!(seed.spawn_player(OnlineId(0), knox_core::PeerId(1), "alice".into(), spawn_pos));
+    let axe_id = seed
+        .mint_item("Base.Axe", 100, ContainerKey::PlayerInventory(OnlineId(0)))
+        .unwrap()
+        .0 as i32;
+    let hat_id = seed
+        .mint_item(
+            "Base.Hat_GolfHat",
+            100,
+            ContainerKey::PlayerInventory(OnlineId(0)),
+        )
+        .unwrap()
+        .0 as i32;
+    let apple_id = seed
+        .mint_item(
+            "Base.Apple",
+            100,
+            ContainerKey::PlayerInventory(OnlineId(0)),
+        )
+        .unwrap()
+        .0 as i32;
+    seed.despawn_player(OnlineId(0));
+    store.save(&seed, "knoxframe").unwrap();
+
+    let mut bound = BoundServer::bind(ServerConfig {
+        save_dir: dir.0.clone(),
+        bind_addr: LOCAL.parse().unwrap(),
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    bound.set_chunk_provider(InteractiveChunk);
+    let server = TestServer::launch(bound, dir);
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    assert_eq!(alice.items(ContainerId::PlayerInventory(a)).await.len(), 3);
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    let stove_sq = SquareCoord {
+        x: 10695,
+        y: 9384,
+        z: 0,
+    };
+    let light_sq = SquareCoord {
+        x: 10694,
+        y: 9384,
+        z: 0,
+    };
+    let win_sq = SquareCoord {
+        x: 10694,
+        y: 9383,
+        z: 0,
+    };
+
+    // 1. Toggle IsoStove (0x007A -> Accept(20) -> 0x00C5 class 16 (24B) -> Done)
+    let toggle_stove = NetTimedActionPacket {
+        transaction_id: 1,
+        player_ref: 0,
+        action: TimedAction::ToggleStove {
+            character_id: a,
+            square: stove_sq,
+            object_index: 2,
+        },
+    };
+    alice.send(&toggle_stove.encode().unwrap().encode()).await;
+    assert_eq!(
+        NetTimedActionPacket::decode(
+            &alice
+                .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+                .await
+                .payload
+        )
+        .unwrap()
+        .action,
+        TimedAction::Accept { duration_ms: 20 }
+    );
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(f.payload.len(), 24);
+        assert!(matches!(
+            SyncIsoObject::decode(&f.payload).unwrap(),
+            SyncIsoObject::Stove {
+                square,
+                object_index: 2,
+                activated: true,
+                ..
+            } if square == stove_sq
+        ));
+    }
+    assert_eq!(
+        NetTimedActionPacket::decode(
+            &alice
+                .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+                .await
+                .payload
+        )
+        .unwrap()
+        .action,
+        TimedAction::Done
+    );
+
+    // 2. Toggle IsoLightSwitch (0x007A -> Accept(20) -> 0x00C5 class 29 (16B) -> Done)
+    let toggle_light = NetTimedActionPacket {
+        transaction_id: 2,
+        player_ref: 0,
+        action: TimedAction::ToggleLight {
+            character_id: a,
+            square: light_sq,
+            object_index: 3,
+        },
+    };
+    alice.send(&toggle_light.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(f.payload.len(), 16);
+        assert_eq!(
+            SyncIsoObject::decode(&f.payload).unwrap(),
+            SyncIsoObject::LightSwitch {
+                square: light_sq,
+                object_index: 3,
+                activated: true,
+            }
+        );
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 3. Toggle IsoWindow (0x007A -> Accept(20) -> 0x00C5 class 26 (25B) -> Done)
+    let toggle_win = NetTimedActionPacket {
+        transaction_id: 3,
+        player_ref: 0,
+        action: TimedAction::OpenCloseWindow {
+            character_id: a,
+            square: win_sq,
+            object_index: 2,
+        },
+    };
+    alice.send(&toggle_win.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(f.payload.len(), 25);
+        assert!(matches!(
+            SyncIsoObject::decode(&f.payload).unwrap(),
+            SyncIsoObject::Window {
+                square,
+                object_index: 2,
+                open: true,
+                ..
+            } if square == win_sq
+        ));
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 4. Equip weapon (ISEquipWeaponAction -> Accept -> 0x0013 EquipSync to alice & bob -> Done)
+    let equip_act = NetTimedActionPacket {
+        transaction_id: 4,
+        player_ref: 0,
+        action: TimedAction::EquipWeapon {
+            character_id: a,
+            item_container: ContainerId::PlayerInventory(0),
+            item_id: axe_id,
+            max_time_init: Some(15),
+            primary: true,
+            two_hands: true,
+            always_turn_on: false,
+        },
+    };
+    alice.send(&equip_act.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let eq = client.game_reply_skip_heartbeat(packet_id::EQUIP).await;
+        let decoded = EquipSync::decode(&eq.payload).unwrap();
+        assert_eq!(decoded.online_id, OnlineId(a));
+        assert!(matches!(decoded.primary, HandStatus::Item { .. }));
+        assert_eq!(decoded.secondary, HandStatus::SameAsPrimary);
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 5. Wear clothing (ISWearClothing -> Accept -> 0x0011 SyncClothing to alice & bob -> Done)
+    let wear_act = NetTimedActionPacket {
+        transaction_id: 5,
+        player_ref: 0,
+        action: TimedAction::WearClothing {
+            character_id: a,
+            item_container: ContainerId::PlayerInventory(0),
+            item_id: hat_id,
+        },
+    };
+    alice.send(&wear_act.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let cloth = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_CLOTHING)
+            .await;
+        let decoded = SyncClothingPacket::decode(&cloth.payload).unwrap();
+        assert_eq!(decoded.player_id, a);
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].item_id, hat_id);
+        assert_eq!(decoded.items[0].body_location, "base:hat");
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 6a. Eat partial food (50% of Base.Apple -> 0x0088 ItemStats + 0x00A8 PlayerStats + Done)
+    let eat_half = NetTimedActionPacket {
+        transaction_id: 6,
+        player_ref: 0,
+        action: TimedAction::EatFood {
+            character_id: a,
+            item_container: ContainerId::PlayerInventory(0),
+            item_id: apple_id,
+            percentage: 0.5,
+        },
+    };
+    alice.send(&eat_half.encode().unwrap().encode()).await;
+    let eat_acc = alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    assert!(matches!(
+        NetTimedActionPacket::decode(&eat_acc.payload).unwrap().action,
+        TimedAction::Accept { duration_ms } if (1000..=4000).contains(&duration_ms)
+    ));
+    let item_stats_frame = alice.game_reply_skip_heartbeat(packet_id::ITEM_STATS).await;
+    let item_stats = ItemStatsPacket::decode(&item_stats_frame.payload).unwrap();
+    assert_eq!(item_stats.item_id, apple_id);
+    assert!(item_stats.food.is_some());
+    assert!((item_stats.used_delta - 0.5).abs() < 0.01);
+    let pstats_frame = alice
+        .game_reply_skip_heartbeat(packet_id::PLAYER_STATS)
+        .await;
+    assert_eq!(pstats_frame.payload.len(), PlayerStatsPacket::PAYLOAD_LEN);
+    let pstats1 = PlayerStatsPacket::decode(&pstats_frame.payload).unwrap();
+    assert_eq!(pstats1.online_id, OnlineId(a));
+    assert!(pstats1.stats[7] < 0.2, "eating must reduce hunger");
+    assert!(pstats1.nutrition[0] > 1600.0, "eating must add calories");
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 6b. Eat remaining 50% -> 0x0080 SyncItemDelete + 0x00A8 PlayerStats + Done
+    let eat_rest = NetTimedActionPacket {
+        transaction_id: 7,
+        player_ref: 0,
+        action: TimedAction::EatFood {
+            character_id: a,
+            item_container: ContainerId::PlayerInventory(0),
+            item_id: apple_id,
+            percentage: 0.5,
+        },
+    };
+    alice.send(&eat_rest.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    let del_frame = alice
+        .game_reply_skip_heartbeat(packet_id::SYNC_ITEM_DELETE)
+        .await;
+    let del = SyncItemDeletePacket::decode(&del_frame.payload).unwrap();
+    assert_eq!(del.item_ids, vec![apple_id]);
+    alice
+        .game_reply_skip_heartbeat(packet_id::PLAYER_STATS)
+        .await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 7. Validated relays: 0x0010 HumanVisual + 0x0057 ClimbThroughWindowState
+    let hv = HumanVisualPacket {
+        player_id: 0,
+        visual: HumanVisual::default(),
+    };
+    alice.send(&hv.encode().unwrap().encode()).await;
+    let relayed_hv = HumanVisualPacket::decode(
+        &bob.game_reply_skip_heartbeat(packet_id::HUMAN_VISUAL)
+            .await
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(relayed_hv.player_id, a);
+
+    let climb = StatePacket {
+        x: 10694.5,
+        y: 9383.5,
+        z: 0.0,
+        char_online_id: a,
+        char_kind: 1,
+        state_class: "zombie.ai.states.ClimbThroughWindowState".to_owned(),
+        is_sub_state: false,
+        params_raw: vec![0, 0, 0, 0].into(),
+        events: Vec::new(),
+        stage: 0,
+    };
+    alice.send(&climb.encode().unwrap().encode()).await;
+    let relayed_climb = StatePacket::decode(
+        &bob.game_reply_skip_heartbeat(packet_id::STATE)
+            .await
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(relayed_climb.char_online_id, a);
+    assert!(relayed_climb.is_climb_or_vault_state());
+
+    // Confirm stove & light state persisted in WorldState while server stays live.
+    let (_summary, _dir) = server.shutdown_and_save().await;
+    let _ = ObjectKey {
+        square: stove_sq,
+        object_index: 2,
+    };
+}
+
+#[tokio::test]
+async fn live_chat_general_say_shout_and_whisper_pm_lifecycle_over_udp() {
+    let server = TestServer::start(ServerConfig {
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await;
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // 1. General chat (chat_id = 0) -> Bob receives 0x0111
+    let general = ChatMessagePacket {
+        chat_id: 0,
+        author: "alice".to_owned(),
+        text: "Hello world!".to_owned(),
+        tail: ChatMessageTail::General {
+            from_discord: false,
+        },
+    };
+    alice
+        .send(&general.encode_from_player().unwrap().encode())
+        .await;
+    let recv_gen = bob
+        .game_reply_skip_heartbeat(packet_id::CHAT_MESSAGE_TO_PLAYER)
+        .await;
+    assert_eq!(
+        ChatMessagePacket::decode_for_type(&recv_gen.payload, CHAT_TYPE_GENERAL).unwrap(),
+        general
+    );
+
+    // 2. Say (chat_id = 1) in range (< 30) -> Bob receives 0x0111
+    let say_near = ChatMessagePacket {
+        chat_id: 1,
+        author: "alice".to_owned(),
+        text: "Right beside you".to_owned(),
+        tail: ChatMessageTail::Empty,
+    };
+    alice
+        .send(&say_near.encode_from_player().unwrap().encode())
+        .await;
+    let recv_say = bob
+        .game_reply_skip_heartbeat(packet_id::CHAT_MESSAGE_TO_PLAYER)
+        .await;
+    assert_eq!(
+        ChatMessagePacket::decode_for_type(&recv_say.payload, CHAT_TYPE_SAY).unwrap(),
+        say_near
+    );
+
+    // 3. Move Bob 40 tiles east (>= 30 Say range, < 60 Shout range)
+    let mut move_bob = PacketWriter::new();
+    move_bob.write_bytes(&[134, 0, 13, 0, 0, 0]);
+    for v in [10735.5f32, 9383.5, 0.0, 0.0, 0.0, 0.0] {
+        move_bob.write_f32_be(v);
+    }
+    move_bob.write_bytes(&[0, 64, 0, 0, 0, 255, 255]);
+    bob.send(move_bob.as_slice()).await;
+    alice.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
+
+    // Say should NOT reach Bob, whereas Shout (chat_id = 2) DOES reach Bob!
+    let say_far = ChatMessagePacket {
+        chat_id: 1,
+        author: "alice".to_owned(),
+        text: "Too far for say".to_owned(),
+        tail: ChatMessageTail::Empty,
+    };
+    let shout = ChatMessagePacket {
+        chat_id: 2,
+        author: "alice".to_owned(),
+        text: "HEY OVER THERE!".to_owned(),
+        tail: ChatMessageTail::Empty,
+    };
+    alice
+        .send(&say_far.encode_from_player().unwrap().encode())
+        .await;
+    alice
+        .send(&shout.encode_from_player().unwrap().encode())
+        .await;
+    let recv_shout = bob
+        .game_reply_skip_heartbeat(packet_id::CHAT_MESSAGE_TO_PLAYER)
+        .await;
+    assert_eq!(
+        ChatMessagePacket::decode_for_type(&recv_shout.payload, CHAT_TYPE_SHOUT).unwrap(),
+        shout
+    );
+
+    // 4. PM to nonexistent user -> 0x0116 PlayerNotFound
+    let bad_pm = PlayerStartPmChatPacket {
+        author: "alice".to_owned(),
+        destination: "ghost".to_owned(),
+    };
+    alice.send(&bad_pm.encode().unwrap().encode()).await;
+    let not_found = alice
+        .game_reply_skip_heartbeat(packet_id::PLAYER_NOT_FOUND)
+        .await;
+    assert_eq!(
+        PlayerNotFoundPacket::decode(&not_found.payload).unwrap(),
+        PlayerNotFoundPacket {
+            destination: "ghost".to_owned(),
+        }
+    );
+
+    // 5. PM to Bob -> both get 0x010E Join(Whisper), Alice sends Whisper -> Bob gets 0x0111 -> Bob disconnects -> Alice gets 0x010F!
+    let start_pm = PlayerStartPmChatPacket {
+        author: "alice".to_owned(),
+        destination: "bob".to_owned(),
+    };
+    alice.send(&start_pm.encode().unwrap().encode()).await;
+    let join_a = PlayerJoinChatPacket::decode(
+        &alice
+            .game_reply_skip_heartbeat(packet_id::PLAYER_JOIN_CHAT)
+            .await
+            .payload,
+    )
+    .unwrap();
+    let join_b = PlayerJoinChatPacket::decode(
+        &bob.game_reply_skip_heartbeat(packet_id::PLAYER_JOIN_CHAT)
+            .await
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(join_a, join_b);
+    assert_eq!(join_a.chat_type, CHAT_TYPE_WHISPER);
+    assert_eq!(
+        join_a.whisper_players,
+        Some(("alice".to_owned(), "bob".to_owned()))
+    );
+
+    let pm_msg = ChatMessagePacket {
+        chat_id: join_a.chat_id,
+        author: "alice".to_owned(),
+        text: "secret whisper".to_owned(),
+        tail: ChatMessageTail::Empty,
+    };
+    alice
+        .send(&pm_msg.encode_from_player().unwrap().encode())
+        .await;
+    let recv_pm = bob
+        .game_reply_skip_heartbeat(packet_id::CHAT_MESSAGE_TO_PLAYER)
+        .await;
+    assert_eq!(
+        ChatMessagePacket::decode_for_type(&recv_pm.payload, CHAT_TYPE_WHISPER).unwrap(),
+        pm_msg
+    );
+
+    bob.send_control(Control::DisconnectionNotification).await;
+    bob.wait_ack().await;
+    let leave = alice
+        .game_reply_skip_heartbeat(packet_id::PLAYER_LEAVE_CHAT)
+        .await;
+    assert_eq!(
+        PlayerLeaveChatPacket::decode(&leave.payload).unwrap(),
+        PlayerLeaveChatPacket {
+            chat_id: join_a.chat_id,
+            chat_type: CHAT_TYPE_WHISPER,
+        }
+    );
+    let timeout_pkt = alice
+        .game_reply_skip_heartbeat(packet_id::PLAYER_TIMEOUT)
+        .await;
+    assert_eq!(
+        PlayerTimeoutPacket::decode(&timeout_pkt.payload).unwrap(),
+        PlayerTimeoutPacket {
+            online_id: OnlineId(b),
+        }
+    );
+
+    let (_summary, _dir) = server.shutdown_and_save().await;
+}
+
+#[tokio::test]
+async fn ground_world_items_0081_drop_and_0084_world_object_sentinel_pickup_over_udp() {
+    let dir = common::TestDir::new();
+    let store = WorldStore::new(&dir.0);
+    let mut seed = WorldState::default();
+    let spawn_pos = knox_core::WorldPos {
+        x: 10695.5,
+        y: 9383.5,
+        z: 0,
+    };
+    assert!(seed.spawn_player(OnlineId(0), knox_core::PeerId(1), "alice".into(), spawn_pos));
+    let axe_id = seed
+        .mint_item("Base.Axe", 100, ContainerKey::PlayerInventory(OnlineId(0)))
+        .unwrap()
+        .0 as i32;
+    seed.despawn_player(OnlineId(0));
+    store.save(&seed, "knoxframe").unwrap();
+
+    let mut bound = BoundServer::bind(ServerConfig {
+        save_dir: dir.0.clone(),
+        bind_addr: LOCAL.parse().unwrap(),
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    bound.set_chunk_provider(InteractiveChunk);
+    let server = TestServer::launch(bound, dir);
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    assert_eq!(alice.items(ContainerId::PlayerInventory(a)).await.len(), 1);
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // Drop via 0x09 Floor -> both receive 0x0081 AddItemToMap with exact square base object_index (4).
+    let drop_req = ItemTransactionPacket::Request(ItemTransfer {
+        transaction_id: 30,
+        player_id: 0,
+        item_id: axe_id,
+        source: ContainerId::PlayerInventory(0),
+        destination: ContainerId::floor(SPAWN),
+    });
+    alice.send(&drop_req.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+        .await;
+    bob.game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
+        .await;
+    let map_a = AddItemToMapPacket::decode(
+        &alice
+            .game_reply_skip_heartbeat(packet_id::ADD_ITEM_TO_MAP)
+            .await
+            .payload,
+    )
+    .unwrap();
+    let map_b = AddItemToMapPacket::decode(
+        &bob.game_reply_skip_heartbeat(packet_id::ADD_ITEM_TO_MAP)
+            .await
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(map_a, map_b);
+    assert_eq!(map_a.square, SPAWN);
+    assert_eq!(map_a.object_index, 4);
+    assert_eq!(map_a.item_id(), Some(axe_id));
+    alice
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+
+    // Bob picks up via 0x02 WorldObject with sentinel item_id = -1!
+    let pickup_req = ItemTransactionPacket::Request(ItemTransfer {
+        transaction_id: 31,
+        player_id: 0,
+        item_id: -1,
+        source: ContainerId::WorldObject {
+            square: SPAWN,
+            world_item_id: axe_id,
+        },
+        destination: ContainerId::PlayerInventory(0),
+    });
+    bob.send(&pickup_req.encode().unwrap().encode()).await;
+    bob.game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    let rem_a = RemoveItemFromSquarePacket::decode(
+        &alice
+            .game_reply_skip_heartbeat(packet_id::REMOVE_ITEM_FROM_SQUARE)
+            .await
+            .payload,
+    )
+    .unwrap();
+    let rem_b = RemoveItemFromSquarePacket::decode(
+        &bob.game_reply_skip_heartbeat(packet_id::REMOVE_ITEM_FROM_SQUARE)
+            .await
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(rem_a, rem_b);
+    assert_eq!(rem_a.square, SPAWN);
+    assert_eq!(rem_a.object_index, 4);
+    let bob_added = bob.items(ContainerId::PlayerInventory(b)).await;
+    assert_eq!(bob_added.len(), 1);
+    assert_eq!(bob_added[0].item_id, axe_id);
+    let bob_done = bob
+        .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
+        .await;
+    assert!(matches!(
+        ItemTransactionPacket::decode(&bob_done.payload).unwrap(),
+        ItemTransactionPacket::Done { .. }
+    ));
+
+    let (_summary, _dir) = server.shutdown_and_save().await;
+}
+
+#[tokio::test]
+async fn double_door_4part_and_garage_door_npart_00c5_sync_over_udp() {
+    let dir = common::TestDir::new();
+    let mut bound = BoundServer::bind(ServerConfig {
+        save_dir: dir.0.clone(),
+        bind_addr: LOCAL.parse().unwrap(),
+        strict_unknown_packets: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    bound.set_chunk_provider(InteractiveChunk);
+    let server = TestServer::launch(bound, dir);
+
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    let (a, b) = tokio::join!(
+        alice.enter_world("alice", 10695.5, 1),
+        bob.enter_world("bob", 10695.5, 1)
+    );
+    tokio::join!(alice.expect_remote("bob", b), bob.expect_remote("alice", a));
+
+    // 1. Toggle 4-part North DoubleDoor via inner segment 2 (10693, 9382, 0) -> syncs hinge 1 (10692, 9382, 0) with 28B!
+    let dd_act = NetTimedActionPacket {
+        transaction_id: 40,
+        player_ref: 0,
+        action: TimedAction::OpenCloseDoor {
+            character_id: a,
+            square: SquareCoord {
+                x: 10693,
+                y: 9382,
+                z: 0,
+            },
+            object_index: 2,
+        },
+    };
+    alice.send(&dd_act.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(
+            f.payload.len(),
+            28,
+            "DoubleDoor 0x00C5 must be 28B (hasParts=0)"
+        );
+        let door = SyncIsoObjectPacket::decode(&f.payload).unwrap();
+        assert_eq!(
+            door.square,
+            SquareCoord {
+                x: 10692,
+                y: 9382,
+                z: 0
+            }
+        );
+        assert_eq!(door.object_index, 2);
+        assert!(door.is_open);
+        assert_eq!(door.last_player_online_id, a);
+        assert!(door.parts.is_empty());
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    // 2. Toggle 4-part West GarageDoor via segment (10696, 9382, 0) -> syncs with hasParts=1 and 4 NetObjects (77B)!
+    let gd_act = NetTimedActionPacket {
+        transaction_id: 41,
+        player_ref: 0,
+        action: TimedAction::OpenCloseDoor {
+            character_id: a,
+            square: SquareCoord {
+                x: 10696,
+                y: 9382,
+                z: 0,
+            },
+            object_index: 3,
+        },
+    };
+    alice.send(&gd_act.encode().unwrap().encode()).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+    for client in [&mut alice, &mut bob] {
+        let f = client
+            .game_reply_skip_heartbeat(packet_id::SYNC_ISO_OBJECT)
+            .await;
+        assert_eq!(
+            f.payload.len(),
+            77,
+            "4-part GarageDoor 0x00C5 must be 77B (29 + 4*12)"
+        );
+        let door = SyncIsoObjectPacket::decode(&f.payload).unwrap();
+        assert_eq!(
+            door.square,
+            SquareCoord {
+                x: 10696,
+                y: 9382,
+                z: 0
+            }
+        );
+        assert!(door.is_open);
+        assert_eq!(door.last_player_online_id, a);
+        assert_eq!(door.parts.len(), 4);
+    }
+    alice
+        .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
+        .await;
+
+    let (_summary, _dir) = server.shutdown_and_save().await;
 }

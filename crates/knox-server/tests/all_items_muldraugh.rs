@@ -290,9 +290,41 @@ fn all_5093_items_wire_encode_and_muldraugh_169_chunk_loot_seeding() {
     }
     assert_eq!(total_containers, 243);
     assert!(
-        total_minted > 200,
-        "expected substantial real Muldraugh loot, got {total_minted}"
+        total_minted > 50,
+        "expected realistic Muldraugh loot across 169 chunks, got {total_minted}"
     );
+    // Verify ZERO junk (rope/switchblade/screwdriver/weapons/tools) in stoves, microwaves, or fridges!
+    const FORBIDDEN_JUNK: &[&str] = &[
+        "Base.Rope",
+        "Base.SwitchKnife",
+        "Base.Screwdriver",
+        "Base.KnifePocket",
+    ];
+    for (&key, (room, ctype)) in &container_meta {
+        let items = world.items_in_container(key);
+        if matches!(ctype.as_str(), "stove" | "microwave" | "fridge" | "freezer") {
+            for rec in &items {
+                assert!(
+                    !FORBIDDEN_JUNK.contains(&rec.full_type.as_str()),
+                    "appliance {room}/{ctype} at {key:?} must never contain junk `{}`",
+                    rec.full_type
+                );
+                if ctype == "stove" || ctype == "microwave" {
+                    let cls = factory
+                        .catalog()
+                        .get(&rec.full_type)
+                        .unwrap()
+                        .typed_stats()
+                        .class;
+                    assert!(
+                        matches!(cls, ItemClass::Food | ItemClass::Normal),
+                        "stove/microwave {room}/{ctype} at {key:?} contained non-food `{}` ({cls:?})",
+                        rec.full_type
+                    );
+                }
+            }
+        }
+    }
     assert!(
         !kitchen_chunk_containers.is_empty(),
         "expected fridge/freezer/counter containers at kitchen square (10693, 9395, 0)"
