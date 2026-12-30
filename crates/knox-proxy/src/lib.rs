@@ -1,10 +1,15 @@
 //! Transparent UDP traffic recorder and passive `.knoxcap` analyzer for Project Zomboid 42.23.
 
+pub mod audit;
 pub mod capture;
 pub mod diff;
 pub mod inspect;
+pub mod live;
 pub mod relay;
 
+pub use audit::{
+    CheckStatus, M1AuditReport, M1CheckItem, PickupLoopAnomaly, audit_m1_capture, format_m1_audit,
+};
 pub use capture::{
     CaptureHeader, CaptureReader, CaptureRecord, CaptureWriter, KNOXCAP_HEADER_BYTES,
     KNOXCAP_MAGIC, KNOXCAP_RECORD_HEADER_BYTES, KNOXCAP_VERSION, MAX_CAPTURE_DATAGRAM_BYTES,
@@ -21,4 +26,5 @@ pub use inspect::{
     UnknownUdpFinding, extract_pz_packet_id, format_markdown_report, format_report,
     inspect_capture, parse_event_index, parse_packet_id,
 };
+pub use live::LiveMonitor;
 pub use relay::{RelayConfig, RelayShutdown, RelaySummary, RunningRelay, start_relay};

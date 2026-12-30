@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use knox_core::ChunkCoord;
 use knox_formats::{
-    NativeMapLoader, TileDefinitions, WORLD_VERSION_42_23, encode_zlib_stored,
-    load_spawnpoints_file, parse_chunk_bin_header, parse_lotheader_full, parse_lotpack_chunk,
+    NativeMapLoader, TileDefinitions, VANILLA_MAP_REGIONS, WORLD_VERSION_42_23, encode_zlib_stored,
+    load_vanilla_regions, parse_chunk_bin_header, parse_lotheader_full, parse_lotpack_chunk,
     verify_iso_chunk_42_23,
 };
 
@@ -282,7 +282,20 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
 
     // 2. Synthesize full 13x13 (169 chunks) grid via NativeMapLoader::from_game_dir with interactive objects.
     let mut loader = NativeMapLoader::from_game_dir(&game_dir, "Muldraugh, KY").unwrap();
-    let start = Instant::now();
+
+    let mut synthesized_grid = Vec::with_capacity(169);
+    let synth_start = Instant::now();
+    for cx in (1336 - 6)..=(1336 + 6) {
+        for cy in (1172 - 6)..=(1172 + 6) {
+            let coord = ChunkCoord { x: cx, y: cy };
+            let chunk = loader
+                .load_chunk(coord)
+                .unwrap()
+                .expect("Muldraugh spawn grid chunk must exist");
+            synthesized_grid.push((coord, chunk));
+        }
+    }
+    let synth_ms = synth_start.elapsed().as_secs_f64() * 1_000.0;
 
     let mut non_empty_chunks = 0usize;
     let mut verified_chunks = 0usize;
@@ -293,6 +306,8 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     let mut total_windows = 0usize;
     let mut total_containers = 0usize;
     let mut total_trees = 0usize;
+    let mut total_raw_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
     let mut min_wire = usize::MAX;
     let mut max_wire = 0usize;
     let mut min_raw = usize::MAX;
@@ -305,66 +320,62 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     let mut sample_wire: Vec<u8> = Vec::new();
     let mut sample_raw: Vec<u8> = Vec::new();
 
-    for cx in (1336 - 6)..=(1336 + 6) {
-        for cy in (1172 - 6)..=(1172 + 6) {
-            let coord = ChunkCoord { x: cx, y: cy };
-            let chunk = loader
-                .load_chunk(coord)
-                .unwrap()
-                .expect("Muldraugh spawn grid chunk must exist");
-            let hdr = parse_chunk_bin_header(&chunk.raw_iso_chunk).unwrap();
-            assert_eq!(hdr.world_version, WORLD_VERSION_42_23);
+    for (coord, chunk) in synthesized_grid {
+        let hdr = parse_chunk_bin_header(&chunk.raw_iso_chunk).unwrap();
+        assert_eq!(hdr.world_version, WORLD_VERSION_42_23);
 
-            // Strict binary verification of every synthesized chunk.
-            let vstats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
-            assert_eq!(vstats.world_version, WORLD_VERSION_42_23);
-            assert_eq!(vstats.door_count, chunk.doors.len());
-            assert_eq!(vstats.container_count, chunk.containers.len());
-            assert_eq!(vstats.trailer_len, 28);
-            verified_chunks += 1;
+        // Strict binary verification of every synthesized chunk.
+        let vstats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
+        assert_eq!(vstats.world_version, WORLD_VERSION_42_23);
+        assert_eq!(vstats.door_count, chunk.doors.len());
+        assert_eq!(vstats.container_count, chunk.containers.len());
+        assert_eq!(vstats.trailer_len, 28);
+        verified_chunks += 1;
 
-            let local_cx = cx.rem_euclid(32) as u8;
-            let local_cy = cy.rem_euclid(32) as u8;
-            let decoded_tiles =
-                parse_lotpack_chunk(&cell_lp_bytes, &cell_header, local_cx, local_cy).unwrap();
-            let mut chunk_tile_count = 0usize;
-            for sq in &decoded_tiles.squares {
-                for &tid in &sq.tile_indices {
-                    chunk_tile_count += 1;
-                    let name = &cell_header.tile_names[tid];
-                    if tile_defs.sprite_id_by_name(name).is_some() {
-                        resolved_tiles += 1;
-                    } else {
-                        unresolved_names.insert(name.clone());
-                    }
+        let local_cx = coord.x.rem_euclid(32) as u8;
+        let local_cy = coord.y.rem_euclid(32) as u8;
+        let decoded_tiles =
+            parse_lotpack_chunk(&cell_lp_bytes, &cell_header, local_cx, local_cy).unwrap();
+        let mut chunk_tile_count = 0usize;
+        for sq in &decoded_tiles.squares {
+            for &tid in &sq.tile_indices {
+                chunk_tile_count += 1;
+                let name = &cell_header.tile_names[tid];
+                if tile_defs.sprite_id_by_name(name).is_some() {
+                    resolved_tiles += 1;
+                } else {
+                    unresolved_names.insert(name.clone());
                 }
             }
-            if chunk_tile_count > 0 {
-                non_empty_chunks += 1;
-            }
-            total_tiles += chunk_tile_count;
-            total_doors += vstats.door_count;
-            total_windows += vstats.window_count;
-            total_containers += vstats.container_count;
-            total_trees += vstats.tree_count;
-            min_wire = min_wire.min(chunk.wire_compressed.len());
-            max_wire = max_wire.max(chunk.wire_compressed.len());
-            min_raw = min_raw.min(chunk.raw_iso_chunk.len());
-            max_raw = max_raw.max(chunk.raw_iso_chunk.len());
+        }
+        if chunk_tile_count > 0 {
+            non_empty_chunks += 1;
+        }
+        total_tiles += chunk_tile_count;
+        total_doors += vstats.door_count;
+        total_windows += vstats.window_count;
+        total_containers += vstats.container_count;
+        total_trees += vstats.tree_count;
+        total_raw_bytes += chunk.raw_iso_chunk.len();
+        total_wire_bytes += chunk.wire_compressed.len();
+        min_wire = min_wire.min(chunk.wire_compressed.len());
+        max_wire = max_wire.max(chunk.wire_compressed.len());
+        min_raw = min_raw.min(chunk.raw_iso_chunk.len());
+        max_raw = max_raw.max(chunk.raw_iso_chunk.len());
 
-            if coord == (ChunkCoord { x: 1336, y: 1172 }) {
-                sample_wire = chunk.wire_compressed;
-                sample_raw = chunk.raw_iso_chunk;
-            }
+        if coord == (ChunkCoord { x: 1336, y: 1172 }) {
+            sample_wire = chunk.wire_compressed;
+            sample_raw = chunk.raw_iso_chunk;
         }
     }
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
     let resolved_pct = (resolved_tiles as f64) * 100.0 / (total_tiles.max(1) as f64);
 
     println!(
-        "MULDRAUGH_169: elapsed_ms={elapsed_ms:.2} cached_cells={} non_empty={non_empty_chunks}/169 verified={verified_chunks}/169 tiles_resolved={resolved_tiles}/{total_tiles} ({resolved_pct:.2}%) unresolved_unique={} doors={total_doors} windows={total_windows} containers={total_containers} trees={total_trees} wire_min={min_wire} wire_max={max_wire} raw_min={min_raw} raw_max={max_raw}",
+        "MULDRAUGH_169: synth_ms={synth_ms:.2} cached_cells={} non_empty={non_empty_chunks}/169 verified={verified_chunks}/169 tiles_resolved={resolved_tiles}/{total_tiles} ({resolved_pct:.2}%) unresolved_unique={} doors={total_doors} windows={total_windows} containers={total_containers} trees={total_trees} raw_total_kib={:.1} wire_total_kib={:.1} wire_min={min_wire} wire_max={max_wire} raw_min={min_raw} raw_max={max_raw}",
         loader.cached_cells(),
         unresolved_names.len(),
+        total_raw_bytes as f64 / 1024.0,
+        total_wire_bytes as f64 / 1024.0,
     );
     assert_eq!(non_empty_chunks, 169);
     assert_eq!(verified_chunks, 169);
@@ -376,6 +387,40 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
     assert!(total_windows > 0);
     assert!(total_containers > 0);
     assert_eq!(loader.cached_cells(), 1);
+
+    // 2b. Extract room metadata across all 169 Muldraugh spawn chunks for future procedural loot.
+    let rooms_start = Instant::now();
+    let mut chunks_with_rooms = 0usize;
+    let mut total_room_entries = 0usize;
+    let mut room_type_squares: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+    for cx in (1336 - 6)..=(1336 + 6) {
+        for cy in (1172 - 6)..=(1172 + 6) {
+            let coord = ChunkCoord { x: cx, y: cy };
+            let rooms = loader
+                .load_chunk_rooms(coord)
+                .unwrap()
+                .expect("Muldraugh spawn grid cell must exist");
+            if !rooms.is_empty() {
+                chunks_with_rooms += 1;
+            }
+            total_room_entries += rooms.len();
+            for room in rooms {
+                let entry = room_type_squares.entry(room.name).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += u32::from(room.square_count);
+            }
+        }
+    }
+    let rooms_ms = rooms_start.elapsed().as_secs_f64() * 1_000.0;
+    let unique_room_types: Vec<&str> = room_type_squares.keys().map(String::as_str).collect();
+    println!(
+        "MULDRAUGH_ROOMS_169: elapsed_ms={rooms_ms:.2} chunks_with_rooms={chunks_with_rooms}/169 total_room_entries={total_room_entries} unique_types={} types={unique_room_types:?}",
+        unique_room_types.len()
+    );
+    assert!(chunks_with_rooms > 0);
+    assert!(room_type_squares.contains_key("kitchen"));
+    assert!(room_type_squares.contains_key("bedroom"));
+    assert!(room_type_squares.contains_key("bathroom"));
 
     // 3. Cross-verify real server-ref WorldVersion 253 chunks and sprite_id match rate.
     let ref_dir = server_ref_map_root();
@@ -418,26 +463,22 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         assert_eq!(matched_ref_sprites, ref_sprites.len());
     }
 
-    // 4. Parse vanilla spawnpoints.lua across Muldraugh, West Point, Rosewood, Riverside.
-    for town in [
-        "Muldraugh, KY",
-        "West Point, KY",
-        "Rosewood, KY",
-        "Riverside, KY",
-    ] {
-        let sp_path = maps.join(town).join("spawnpoints.lua");
-        if sp_path.is_file() {
-            let table = load_spawnpoints_file(&sp_path).unwrap();
-            let total_points: usize = table.values().map(Vec::len).sum();
-            println!(
-                "SPAWNPOINTS: town=\"{town}\" professions={} total_points={} unemployed_points={}",
-                table.len(),
-                total_points,
-                table.get("unemployed").map_or(0, Vec::len)
-            );
-            assert!(!table.is_empty());
-            assert!(total_points > 0);
-        }
+    // 4. Load all 4 canonical vanilla regions via load_vanilla_regions(&game_dir).
+    let regions = load_vanilla_regions(&game_dir).unwrap();
+    let region_names: Vec<&str> = regions.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(region_names, VANILLA_MAP_REGIONS.to_vec());
+    for region in &regions {
+        let total_points: usize = region.spawnpoints.values().map(Vec::len).sum();
+        println!(
+            "VANILLA_REGION: name=\"{}\" folder=\"{}\" professions={} total_points={} unemployed_points={}",
+            region.name,
+            region.folder,
+            region.spawnpoints.len(),
+            total_points,
+            region.spawnpoints.get("unemployed").map_or(0, Vec::len)
+        );
+        assert!(!region.spawnpoints.is_empty());
+        assert!(total_points > 0);
     }
 
     // 5. Cross-check single-block (real spawn chunk) and multi-block (>65_535B) zlib output against Python zlib.decompress!

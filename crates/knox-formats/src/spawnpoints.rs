@@ -18,7 +18,71 @@ pub const MAX_SPAWNPOINT_PROFESSIONS: usize = 256;
 /// Maximum accepted spawnpoints per profession key.
 pub const MAX_SPAWNPOINTS_PER_PROFESSION: usize = 4_096;
 
+/// Canonical Build `42.23.0` vanilla spawn regions in stock `0x0075 SpawnRegion` order.
+///
+/// All four towns share the 4,065 `.lotheader`/`.lotpack` world cells located under
+/// `media/maps/Muldraugh, KY/` (`West Point, KY`, `Rosewood, KY`, and `Riverside, KY`
+/// reference `lots=Muldraugh, KY` in `map.info` and provide per-town `spawnpoints.lua` tables).
+pub const VANILLA_MAP_REGIONS: [&str; 4] = [
+    "Muldraugh, KY",
+    "West Point, KY",
+    "Rosewood, KY",
+    "Riverside, KY",
+];
+
 const MAX_LOCAL_TABLES: usize = 256;
+
+/// Metadata and parsed profession spawnpoint tables for one vanilla Project Zomboid map region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VanillaRegionInfo {
+    pub name: String,
+    pub folder: String,
+    pub spawnpoints: BTreeMap<String, Vec<SpawnPoint>>,
+}
+
+/// Loads the canonical Build `42.23.0` vanilla spawn regions (`Muldraugh, KY`, `West Point, KY`,
+/// `Rosewood, KY`, `Riverside, KY`) from `<game_dir>/media/maps/` (or `<game_dir>/maps/` when
+/// `media/` is passed directly).
+pub fn load_vanilla_regions(game_dir: &Path) -> Result<Vec<VanillaRegionInfo>, FormatError> {
+    let candidate_media = game_dir.join("media").join("maps");
+    let candidate_direct = game_dir.join("maps");
+    let maps_dir = if candidate_media.is_dir() {
+        candidate_media
+    } else if candidate_direct.is_dir() {
+        candidate_direct
+    } else {
+        return Err(FormatError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("maps directory not found under {}", game_dir.display()),
+        )));
+    };
+
+    let mut regions = Vec::with_capacity(VANILLA_MAP_REGIONS.len());
+    for region in VANILLA_MAP_REGIONS {
+        let sp_path = maps_dir.join(region).join("spawnpoints.lua");
+        if !sp_path.is_file() {
+            continue;
+        }
+        let spawnpoints = load_spawnpoints_file(&sp_path)?;
+        regions.push(VanillaRegionInfo {
+            name: region.to_owned(),
+            folder: region.to_owned(),
+            spawnpoints,
+        });
+    }
+
+    if regions.is_empty() {
+        return Err(FormatError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no vanilla spawnpoints.lua files found under {}",
+                maps_dir.display()
+            ),
+        )));
+    }
+
+    Ok(regions)
+}
 
 /// One spawn location entry from a Project Zomboid `spawnpoints.lua` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,5 +857,50 @@ end
             ),
             Err(FormatError::LuaSyntax { .. })
         ));
+    }
+
+    #[test]
+    fn loads_canonical_four_vanilla_regions_from_game_dir() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "knox_formats_regions_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let maps = root.join("media").join("maps");
+
+        for (idx, town) in VANILLA_MAP_REGIONS.iter().enumerate() {
+            let dir = maps.join(town);
+            fs::create_dir_all(&dir).unwrap();
+            let pos_x = 5000 + (idx as i32) * 1000;
+            let lua = format!(
+                "function SpawnPoints()\n  return {{\n    unemployed = {{ {{ posX = {pos_x}, posY = 9000, posZ = 0 }} }},\n  }}\nend\n"
+            );
+            fs::write(dir.join("spawnpoints.lua"), lua).unwrap();
+        }
+
+        let loaded = load_vanilla_regions(&root).unwrap();
+        assert_eq!(loaded.len(), 4);
+        let names: Vec<&str> = loaded.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, VANILLA_MAP_REGIONS.to_vec());
+        for region in &loaded {
+            assert_eq!(region.name, region.folder);
+            assert_eq!(region.spawnpoints["unemployed"].len(), 1);
+        }
+
+        // Also works when media/ is passed directly.
+        let loaded_direct = load_vanilla_regions(&root.join("media")).unwrap();
+        assert_eq!(loaded_direct, loaded);
+
+        // Missing directory fails cleanly.
+        assert!(load_vanilla_regions(&root.join("nonexistent")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

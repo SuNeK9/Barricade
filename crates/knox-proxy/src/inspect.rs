@@ -13,6 +13,7 @@ use knox_raknet::{
     PassiveDecoderStats, PassiveRakNetDecoder, RakNetConfig,
 };
 
+use crate::audit::{M1AuditCollector, M1AuditReport, format_m1_audit_into};
 use crate::capture::{CaptureHeader, CaptureReader, PortTag, ProxyError};
 
 /// Default maximum payload bytes dumped per packet when `--hex` is active.
@@ -57,6 +58,7 @@ pub struct InspectOptions {
     pub timeline: bool,
     pub raw_udp: bool,
     pub report: bool,
+    pub check_m1: bool,
     pub limit: Option<usize>,
     pub offset: usize,
     pub event: Option<u64>,
@@ -75,6 +77,7 @@ impl Default for InspectOptions {
             timeline: false,
             raw_udp: false,
             report: false,
+            check_m1: false,
             limit: None,
             offset: 0,
             event: None,
@@ -92,7 +95,12 @@ impl InspectOptions {
     /// Summary is shown if explicitly requested or when no other output mode is selected.
     #[must_use]
     pub const fn show_summary(&self) -> bool {
-        self.summary || (!self.timeline && !self.raw_udp && !self.report && self.event.is_none())
+        self.summary
+            || (!self.timeline
+                && !self.raw_udp
+                && !self.report
+                && !self.check_m1
+                && self.event.is_none())
     }
 
     /// Timeline is shown when explicitly requested or when targeting a specific `--event`.
@@ -321,6 +329,7 @@ pub struct InspectionReport {
     pub report_total_events: u64,
     pub raw_udp: Vec<RawUdpEntry>,
     pub raw_udp_total_matched: u64,
+    pub m1_audit: Option<M1AuditReport>,
 }
 
 /// Reads a `.knoxcap` capture and passively decodes every datagram through `knox-raknet`.
@@ -333,6 +342,7 @@ pub fn inspect_capture(
 
     let max_split = RakNetConfig::default().max_split_packet_bytes;
     let mut decoders = DirectionDecoders::new(max_split);
+    let mut m1_collector = options.check_m1.then(M1AuditCollector::default);
     let base_instant = Instant::now();
     let mut next_pz_seq = 0u64;
 
@@ -367,6 +377,7 @@ pub fn inspect_capture(
         report_total_events: 0,
         raw_udp: Vec::new(),
         raw_udp_total_matched: 0,
+        m1_audit: None,
     };
 
     while let Some(record) = reader.next_record()? {
@@ -482,6 +493,14 @@ pub fn inspect_capture(
                         DecodedMessage::Application(payload) => {
                             let event_index = next_significant_event_index(&mut report);
                             if let Some(pz_id) = extract_pz_packet_id(&payload) {
+                                if let Some(collector) = m1_collector.as_mut() {
+                                    collector.record_pz_packet(
+                                        record.direction,
+                                        pz_id,
+                                        record.delta_us,
+                                        &payload,
+                                    );
+                                }
                                 let seq = next_pz_seq;
                                 next_pz_seq = next_pz_seq.saturating_add(1);
                                 let table = match record.direction {
@@ -512,22 +531,27 @@ pub fn inspect_capture(
                                         },
                                     );
                                 }
-                            } else if options.packet_id.is_none()
-                                && options.direction.matches(record.direction)
-                            {
-                                push_event(
-                                    &mut report,
-                                    options,
-                                    event_index,
-                                    record.delta_us,
-                                    record.port_tag,
-                                    record.direction,
-                                    TimelineKind::ApplicationOther {
-                                        was_split: frame.was_split,
-                                        split_parts: frame.split_parts,
-                                        payload,
-                                    },
-                                );
+                            } else {
+                                if let Some(collector) = m1_collector.as_mut() {
+                                    collector.record_app_other(record.direction, &payload);
+                                }
+                                if options.packet_id.is_none()
+                                    && options.direction.matches(record.direction)
+                                {
+                                    push_event(
+                                        &mut report,
+                                        options,
+                                        event_index,
+                                        record.delta_us,
+                                        record.port_tag,
+                                        record.direction,
+                                        TimelineKind::ApplicationOther {
+                                            was_split: frame.was_split,
+                                            split_parts: frame.split_parts,
+                                            payload,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -565,6 +589,10 @@ pub fn inspect_capture(
     report.split_evicted = agg.split.evicted;
     report.split_in_flight = agg.split.in_flight;
 
+    if let Some(collector) = m1_collector {
+        report.m1_audit = Some(collector.finalize(&report));
+    }
+
     Ok(report)
 }
 
@@ -584,7 +612,16 @@ pub fn extract_pz_packet_id(payload: &[u8]) -> Option<u16> {
 pub fn format_report(report: &InspectionReport, options: &InspectOptions) -> String {
     let mut out = String::new();
 
+    if options.check_m1
+        && let Some(audit) = report.m1_audit.as_ref()
+    {
+        format_m1_audit_into(&mut out, audit);
+    }
+
     if options.report {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         format_markdown_report_into(&mut out, report, options);
     }
 
@@ -1536,7 +1573,7 @@ fn record_control_finding(findings: &mut HandshakeFindings, ctrl: &ConnectedCont
     }
 }
 
-fn format_delta(delta_us: u64) -> String {
+pub(crate) fn format_delta(delta_us: u64) -> String {
     let secs = delta_us / 1_000_000;
     let rem_us = delta_us % 1_000_000;
     format!("[+{secs:02}.{rem_us:06}s]")
@@ -1567,7 +1604,7 @@ fn record_milestone(
         });
 }
 
-struct DirectionDecoders {
+pub(crate) struct DirectionDecoders {
     pri_c2s: PassiveRakNetDecoder,
     pri_s2c: PassiveRakNetDecoder,
     aux_c2s: PassiveRakNetDecoder,
@@ -1575,7 +1612,7 @@ struct DirectionDecoders {
 }
 
 impl DirectionDecoders {
-    fn new(max_split_packet_bytes: usize) -> Self {
+    pub(crate) fn new(max_split_packet_bytes: usize) -> Self {
         Self {
             pri_c2s: PassiveRakNetDecoder::new(max_split_packet_bytes),
             pri_s2c: PassiveRakNetDecoder::new(max_split_packet_bytes),
@@ -1584,7 +1621,11 @@ impl DirectionDecoders {
         }
     }
 
-    fn get_mut(&mut self, port: PortTag, dir: PacketDirection) -> &mut PassiveRakNetDecoder {
+    pub(crate) fn get_mut(
+        &mut self,
+        port: PortTag,
+        dir: PacketDirection,
+    ) -> &mut PassiveRakNetDecoder {
         match (port, dir) {
             (PortTag::Primary, PacketDirection::ClientToServer) => &mut self.pri_c2s,
             (PortTag::Primary, PacketDirection::ServerToClient) => &mut self.pri_s2c,

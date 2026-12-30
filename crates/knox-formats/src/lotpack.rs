@@ -1,5 +1,7 @@
 //! Full Build 42.23.0 `.lotheader` / `.lotpack` reader and world feature extraction.
 
+use std::collections::BTreeMap;
+
 use knox_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord};
 
 use crate::error::FormatError;
@@ -276,6 +278,15 @@ pub struct ExtractedContainer {
     pub index: u16,
     pub container_type: String,
     pub sprite_name: String,
+}
+
+/// Room region intersecting an 8×8 chunk, extracted for procedural loot and room queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedRoom {
+    pub room_id: i32,
+    pub name: String,
+    pub z: i8,
+    pub square_count: u16,
 }
 
 /// Decoded tile stacks and automatically extracted interactables for one 8×8 chunk.
@@ -796,6 +807,107 @@ pub fn extract_chunk_features(
     (doors, containers)
 }
 
+/// Extracts all `.lotheader` room regions intersecting the 8×8 chunk at `coord`.
+///
+/// Build `42.23.0` stores room geometry in cell-local `.lotheader` rectangles (`0..256` per axis),
+/// while legacy/synthetic `.lotpack` records may also carry per-square `room_id` values. This
+/// helper unions both sources using a per-room 64-bit chunk-square bitmask so overlapping
+/// rectangles are never double-counted. Results are sorted deterministically by `(z, room_id)`.
+#[must_use]
+pub fn extract_chunk_rooms(
+    coord: ChunkCoord,
+    header: &LotHeaderFull,
+    tiles: &LotChunkTiles,
+) -> Vec<ExtractedRoom> {
+    let local_cx = coord.x.rem_euclid(LOTPACK_CHUNKS_PER_CELL as i32);
+    let local_cy = coord.y.rem_euclid(LOTPACK_CHUNKS_PER_CELL as i32);
+    let chunk_x0 = local_cx.saturating_mul(CHUNK_SIZE_SQUARES);
+    let chunk_y0 = local_cy.saturating_mul(CHUNK_SIZE_SQUARES);
+    let chunk_x1 = chunk_x0.saturating_add(CHUNK_SIZE_SQUARES);
+    let chunk_y1 = chunk_y0.saturating_add(CHUNK_SIZE_SQUARES);
+
+    let mut masks: BTreeMap<(i8, i32), u64> = BTreeMap::new();
+
+    for (idx, room) in header.rooms.iter().enumerate() {
+        let Ok(room_id) = i32::try_from(idx) else {
+            continue;
+        };
+        let Ok(z) = i8::try_from(room.layer) else {
+            continue;
+        };
+        if !SquareCoord::is_valid_z(z) {
+            continue;
+        }
+        let mut mask = 0u64;
+        for rect in &room.rects {
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            let rx0 = rect.x;
+            let ry0 = rect.y;
+            let rx1 = rect.x.saturating_add(rect.width);
+            let ry1 = rect.y.saturating_add(rect.height);
+
+            let ix0 = rx0.max(chunk_x0);
+            let iy0 = ry0.max(chunk_y0);
+            let ix1 = rx1.min(chunk_x1);
+            let iy1 = ry1.min(chunk_y1);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                continue;
+            }
+            for x in ix0..ix1 {
+                let lx = (x - chunk_x0) as u32;
+                for y in iy0..iy1 {
+                    let ly = (y - chunk_y0) as u32;
+                    mask |= 1u64 << (ly * (CHUNK_SIZE_SQUARES as u32) + lx);
+                }
+            }
+        }
+        if mask != 0 {
+            *masks.entry((z, room_id)).or_insert(0) |= mask;
+        }
+    }
+
+    for sq in &tiles.squares {
+        let Some(room_id) = sq.room_id else {
+            continue;
+        };
+        let Ok(room_idx) = usize::try_from(room_id) else {
+            continue;
+        };
+        if room_idx >= header.rooms.len()
+            || i32::from(sq.local_x) >= CHUNK_SIZE_SQUARES
+            || i32::from(sq.local_y) >= CHUNK_SIZE_SQUARES
+            || !SquareCoord::is_valid_z(sq.z)
+        {
+            continue;
+        }
+        let bit = u32::from(sq.local_y) * (CHUNK_SIZE_SQUARES as u32) + u32::from(sq.local_x);
+        *masks.entry((sq.z, room_id)).or_insert(0) |= 1u64 << bit;
+    }
+
+    let mut extracted = Vec::with_capacity(masks.len());
+    for ((z, room_id), mask) in masks {
+        let square_count = mask.count_ones() as u16;
+        if square_count == 0 {
+            continue;
+        }
+        let Some(room) = usize::try_from(room_id)
+            .ok()
+            .and_then(|idx| header.rooms.get(idx))
+        else {
+            continue;
+        };
+        extracted.push(ExtractedRoom {
+            room_id,
+            name: room.name.clone(),
+            z,
+            square_count,
+        });
+    }
+    extracted
+}
+
 /// Classifies Build 42 standard and garage door tile names, returning `Some(north)`.
 ///
 /// Explicitly excludes door frames (`fixtures_doors_frames_*`) and unrelated `indoor`/`outdoor`
@@ -1221,5 +1333,129 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn extracts_rooms_from_header_rects_and_square_room_ids_without_double_counting() {
+        let mut header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 1,
+            width: 8,
+            height: 8,
+            tile_names: vec!["floors_interior_tilesandwood_01_43".to_owned()],
+            rooms: vec![
+                // Chunk (1, 2) covers cell-local x=8..16, y=16..24.
+                // Two overlapping rects: [6..12) x [16..20) -> 4x4=16 squares inside chunk,
+                // and [10..14) x [16..18) -> overlaps [10..12) x [16..18) (4 squares) + adds [12..14) x [16..18) (4 squares) = 20 total.
+                LotRoom {
+                    name: "kitchen".to_owned(),
+                    layer: 0,
+                    rects: vec![
+                        LotRoomRect {
+                            x: 6,
+                            y: 16,
+                            width: 6,
+                            height: 4,
+                        },
+                        LotRoomRect {
+                            x: 10,
+                            y: 16,
+                            width: 4,
+                            height: 2,
+                        },
+                    ],
+                    meta_objects: Vec::new(),
+                },
+                // Second floor room completely inside chunk (1, 2): 3x2 = 6 squares.
+                LotRoom {
+                    name: "bedroom".to_owned(),
+                    layer: 1,
+                    rects: vec![LotRoomRect {
+                        x: 8,
+                        y: 16,
+                        width: 3,
+                        height: 2,
+                    }],
+                    meta_objects: Vec::new(),
+                },
+                // Room completely outside chunk (1, 2).
+                LotRoom {
+                    name: "garage".to_owned(),
+                    layer: 0,
+                    rects: vec![LotRoomRect {
+                        x: 100,
+                        y: 100,
+                        width: 5,
+                        height: 5,
+                    }],
+                    meta_objects: Vec::new(),
+                },
+            ],
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+
+        // Square (0, 0, z=0) is already covered by kitchen rect -> must not double count.
+        // Square (7, 7, z=0) explicitly tagged as room 2 ("garage") -> adds 1 square for room 2.
+        let tiles = LotChunkTiles {
+            local_cx: 1,
+            local_cy: 2,
+            squares: vec![
+                LotSquareTiles {
+                    local_x: 0,
+                    local_y: 0,
+                    z: 0,
+                    room_id: Some(0),
+                    tile_indices: vec![0],
+                },
+                LotSquareTiles {
+                    local_x: 7,
+                    local_y: 7,
+                    z: 0,
+                    room_id: Some(2),
+                    tile_indices: vec![0],
+                },
+            ],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+
+        let rooms = extract_chunk_rooms(ChunkCoord { x: 33, y: 34 }, &header, &tiles);
+        assert_eq!(
+            rooms,
+            vec![
+                ExtractedRoom {
+                    room_id: 0,
+                    name: "kitchen".to_owned(),
+                    z: 0,
+                    square_count: 20,
+                },
+                ExtractedRoom {
+                    room_id: 2,
+                    name: "garage".to_owned(),
+                    z: 0,
+                    square_count: 1,
+                },
+                ExtractedRoom {
+                    room_id: 1,
+                    name: "bedroom".to_owned(),
+                    z: 1,
+                    square_count: 6,
+                },
+            ]
+        );
+
+        // Unmatched chunk with no per-square room IDs returns empty vec cleanly.
+        header.rooms.truncate(1);
+        let empty_tiles = LotChunkTiles {
+            local_cx: 10,
+            local_cy: 10,
+            squares: Vec::new(),
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+        assert!(extract_chunk_rooms(ChunkCoord { x: 10, y: 10 }, &header, &empty_tiles).is_empty());
     }
 }

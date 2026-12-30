@@ -199,6 +199,7 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         aux_upstream: None,
         capture_dir: capture_dir.clone(),
         name: "loopback_42_23".to_owned(),
+        live: true,
     })
     .await
     .unwrap();
@@ -405,6 +406,7 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: true,
         raw_udp: true,
         report: false,
+        check_m1: false,
         limit: Some(40),
         offset: 0,
         event: None,
@@ -465,6 +467,7 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: true,
         raw_udp: false,
         report: false,
+        check_m1: false,
         limit: Some(40),
         offset: 0,
         event: None,
@@ -494,6 +497,7 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: false,
         raw_udp: false,
         report: false,
+        check_m1: false,
         limit: None,
         offset: 0,
         event: Some(target_event_index),
@@ -519,6 +523,7 @@ async fn relay_captures_full_handshake_and_fragmented_pz_exchange_for_inspection
         timeline: true,
         raw_udp: false,
         report: false,
+        check_m1: false,
         limit: Some(2),
         offset: 1,
         event: None,
@@ -570,6 +575,7 @@ async fn relay_inspect_markdown_report_and_redaction_via_cli() {
         aux_upstream: None,
         capture_dir: capture_dir.clone(),
         name: "report_42_23".to_owned(),
+        live: false,
     })
     .await
     .unwrap();
@@ -786,6 +792,27 @@ async fn relay_inspect_markdown_report_and_redaction_via_cli() {
     assert!(event_text.contains("PZ id=0x0001 (1) len=19"));
     assert!(event_text.contains("53 65 63 72 65 74 55 73 65 72"));
     assert!(!event_text.contains("more bytes omitted"));
+
+    // 4) Invoke CLI with --check-m1 on this partial capture (has unknown UDP + partial login)
+    let m1_out = std::process::Command::new(bin)
+        .args([
+            "inspect",
+            summary.capture_path.to_str().unwrap(),
+            "--check-m1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        m1_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&m1_out.stderr)
+    );
+    let m1_md = String::from_utf8(m1_out.stdout).unwrap();
+    assert!(m1_md.contains("# Knoxframe Milestone 1 Capture Audit"));
+    assert!(m1_md.contains("| `WARN` | Zero RakNet decode errors |"));
+    assert!(m1_md.contains("| `WARN` | Handshake & 0x2c/0x2d RakVoice parity |"));
+    assert!(m1_md.contains("| `MISSING` | Movement (0x000D) observed |"));
+    assert!(!m1_md.contains("=== Capture Summary ==="));
 
     let _ = fs::remove_dir_all(&capture_dir);
 }

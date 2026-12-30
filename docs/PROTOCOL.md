@@ -693,3 +693,51 @@ All fields are Big-Endian. Every serialized `IsoGridSquare` object starts with `
 - `FloorOverlay` tiles attach to the square's first `solidfloor` object via `obh |= 0x01/0x03`, and `WallOverlay` tiles attach to the last wall object matching `attachedN`/`attachedW`/`attachedSE` rather than occupying separate `IsoGridSquare.Objects` slots.
 - Replacing duplicate `diamondFloor` tiles in-place and attaching overlays keeps every door's and container's 0-based `obj_index` aligned with stock Build `42.23.0` (`0x007a` `ObjectChange` / `0x0078` `ContainerID`).
 
+---
+
+## 9. Milestone 2 Recon (Chat, Player Disconnect/Despawn & Time/Climate Sync)
+
+Clean-room wire findings verified from `1798593222_b4223_m1_flow.knoxcap` (`355.55 s` single-player Build `42.23.0` session) and cross-checked against `archive/b42.22-proto`. Items not exercised in the single-player capture are explicitly flagged as requiring a 2-player live capture.
+
+### 9.1 Chat Bootstrap & Message Flow
+
+Immediately after `C->S` `0x0006` (`PlayerConnect`), the vanilla Build `42.23.0` server sends the chat bootstrap burst (`+83.292812 s`):
+
+| Order | ID (hex/dec) | Dir | Len | Verified Build `42.23.0` Wire Layout |
+| --- | --- | --- | ---: | --- |
+| 1 | `0x010d` (`269`) `InitPlayerChat` | `S->C` | `64` | `tab_count: i16 BE (2)`, repeated `(tab_id: i16 BE, title_key: StringUTF)`: `(1, "UI_chat_admin_tab_title_id")`, `(0, "UI_chat_main_tab_title_id")` |
+| 2..11 | `0x010e` (`270`) `PlayerJoinChat` (×5) | `S->C` | `56..60` | `chat_type: i32 BE`, `tab_id: i16 BE (0)`, `chat_id: i32 BE`, `has_settings: u8 (0x01)`. When `has_settings == 1`: `unique: u8`, `rgba: [f32 BE; 4]`, `font: StringUTF ("Dialogue")`, `11` boolean display flags, `range: f32 BE`, `has_zombie_attract: u8` (`+4B` `zombie_attract_range: f32 BE` when `1`). Observed channels: `(0, 0)` General (`56B`), `(2, 1)` Say (`60B`, range `30.0`, attract `15.0`), `(6, 3)` Radio (`56B`), `(3, 2)` Shout (`60B`, range `60.0`), `(8, 5)` Server (`56B`). *(Short `14B` form uses `has_settings = 0`.)* |
+| 2..11 | `0x0113` (`275`) `AddChatTab` (×5) | `S->C` | `5` | Interleaved 1:1 immediately after each `0x010e`: `tab_id: i16 BE (0x0000)` |
+| 12 | `0x0115` (`277`) `PlayerConnectedToChat` | `S->C` | `3` | Empty body (`86 01 15`); unlocks the client chat UI |
+
+- **Live Chat Message Packet IDs (`archive/b42.22-proto` cross-check — needs live 2-player chat capture):**
+  Because `InitPlayerChat` (`269`), `PlayerJoinChat` (`270`), `AddChatTab` (`275`), and `PlayerConnectedToChat` (`277`) kept identical ordinals between Build `42.22` and Build `42.23.0`, the chat messaging ordinals from `archive/b42.22-proto` are strong candidates, but **no player chat messages were sent in `1798593222_b4223_m1_flow.knoxcap` — wire payload layouts require a live 2-player chat capture**:
+  - `0x010f` (`271`) — `PlayerLeaveChat` *(unobserved in `42.23.0`; needs live capture)*
+  - `0x0110` (`272`) — `ChatMessageFromPlayer` (`C->S`, candidate ID; **needs live 2-player chat capture**)
+  - `0x0111` (`273`) — `ChatMessageToPlayer` (`S->C`, candidate ID; **needs live 2-player chat capture**)
+  - `0x0112` (`274`) — `PlayerStartPMChat` *(needs live capture)*
+  - `0x0114` (`276`) — `RemoveChatTab` *(needs live capture)*
+  - `0x0070` (`112`) — `WorldMessage` (`S->C` server broadcast; **needs live capture**)
+
+### 9.2 Player Disconnect & Remote Despawn
+
+- **Verified client-initiated disconnect (`1798593222_b4223_m1_flow.knoxcap`, event `#9422` at `+355.532331 s`):**
+  The disconnecting client sends RakNet connected control **`0x15` (`DisconnectionNotification`)** with no preceding PZ `0x86` quit packet.
+- **Server-to-observer remote player removal (`RemovePlayerFromWorld` / `PlayerDisconnect`) — NEEDS 2-PLAYER LIVE CAPTURE:**
+  - Because `1798593222_b4223_m1_flow.knoxcap` is a single-player capture, no second observer remained connected after `#9422` to receive a remote-player removal broadcast.
+  - Cross-check of `archive/b42.22-proto` (`PacketTypes$PacketType`, `303` entries) shows `0x0069` (`105` `PlayerTimeout`), `0x006c` (`108` `ServerQuit`), `0x0073` (`115` `Kicked`), and `0x0016` (`22` `PlayerDeath`), with no entry literally named `RemovePlayerFromWorld` or `PlayerDisconnect` in `42.22`.
+  - **Action required before M2 implementation:** Record a 2-player capture via `knox-proxy` (Slot 1 observing while Slot 2 disconnects cleanly and on timeout) to confirm the exact `S->C` despawn packet ID and payload (including whether `0x0069 PlayerTimeout`, a `ScoreboardUpdate`/`ConnectedPlayer` update, or a new `> 0x012e` ordinal is emitted).
+
+### 9.3 Time & Weather / Climate Sync Cadence
+
+Verified across the `355.55 s` live Build `42.23.0` session (`1798593222_b4223_m1_flow.knoxcap`):
+
+| Packet ID (hex/dec) | Dir | Count | Len | Observed Cadence | Verified Key Fields |
+| --- | --- | ---: | ---: | --- | --- |
+| `0x0064` (`100`) `TimeSync` | `C->S`, `S->C` | `1` + `1` | `19` | One-shot at spawn gate (`+83.265 s` -> `+83.282 s`, `17.6 ms` RTT) | `client_time_ns: i64 BE`, `server_time_ns: i64 BE` (`0` in `C->S`, server monotonic ns in `S->C`) |
+| `0x006a` (`106`) `SyncClock` | `S->C` | `30` | `12` | Periodic every **`10.0..10.1 s`** (mean `10.075 s`, starts pre-spawn at `+57.45 s` through `+349.64 s`) | `fast_forward: u8 (0x00)`, `time_of_day: f32 BE` (advances `+0.0446 h` per `10 s`, e.g. `9.1823` -> `9.2269`), `nights_survived: i32 BE` |
+| `0x00bc` (`188`) `Weather` | `S->C` | `1` | `51` | One-shot at spawn (`+83.293 s`, immediately after `0x0115`) | Initial forecast parameters + `StringUTF` weather tag (observed `"sunny"`) |
+| `0x00bf` (`191`) `ClimateManagerPacket` | `S->C` | `8` | `152` | Spawn snapshot (`+83.30 s`), warmup (`+95.23 s`), then steady every **`37.7..38.0 s`** (mean `37.84 s`, ~10 in-game minutes) | `subtype: u8 (0x00)`, 13 core climate floats, 16 light/fog RGBA floats, `is_snow: u8`, 6 air-mass/snow/wind floats, `daily_fog` + strength + `winter_sprites`, `weather_period_active: u8` (full offset table in Section 5) |
+| `0x00c0` (`192`) `SyncPuddles` | `S->C` | `28` | `15` | Spawn snapshot (`+83.30 s`), `+89.44 s`, then strictly every **`10.0 s`** (mean `10.000 s` across 26 intervals) | `3 × f32 BE` puddle/wetness values (`0.0, 0.0, 0.0` during dry `"sunny"` capture) |
+
+

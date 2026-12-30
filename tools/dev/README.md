@@ -2,6 +2,31 @@
 
 One-command PowerShell launchers for running an isolated, zero-mod **Project Zomboid Build 42.23** reference server, `knox-proxy`, `knox-server`, and 1-2 clean vanilla clients on Windows (works in **Windows PowerShell 5.1** and **PowerShell 7+**).
 
+## Quick Start: One-Click Rust `knox-server` + Clean Vanilla Clients (`play-knox.ps1`)
+
+Run from the repository root to build & start `knox-server` (native Muldraugh, isolated save dir) in its own console window and launch 2 clean vanilla PZ `42.23.0` clients automatically:
+
+```powershell
+.\tools\dev\play-knox.ps1 -Players 2
+```
+
+Other common modes:
+
+```powershell
+# Single-player quick test
+.\tools\dev\play-knox.ps1
+
+# Maximum speed / minimal RAM (release build)
+.\tools\dev\play-knox.ps1 -Players 2 -Release
+
+# Wipe only <SandboxDir>\knox-world\world.knoxdb* and start a fresh Muldraugh world
+.\tools\dev\play-knox.ps1 -Players 2 -ResetWorld
+```
+
+- **Connect in-game:** `JOIN -> IP: 127.0.0.1 | Port: 16261 | Username: dev1` (and `dev2` in Slot 2).
+- **Test restart persistence:** Press `Ctrl+C` in the `knox-server` window (flushes `world.knoxdb`), then re-run `.\tools\dev\play-knox.ps1 -Players 2` **without** `-ResetWorld` and reconnect.
+- If `G:\Projects\Knoxframe-pz-clean\env.json` does not exist yet, `play-knox.ps1` automatically runs `setup-clean-pz.ps1` first.
+
 ## Isolation & Safety Guarantee
 
 - **`%USERPROFILE%\Zomboid` is NEVER touched.** All clean profiles, configs, saves, logs, and `.knoxcap` captures live outside git in `G:\Projects\Knoxframe-pz-clean\` (configurable via `-SandboxDir`).
@@ -113,6 +138,7 @@ Open separate PowerShell terminals from the repository root:
 
 | Script | Purpose | Key Parameters |
 | --- | --- | --- |
+| `play-knox.ps1` | **One-click launcher:** auto-setup sandbox, build & launch `knox-server` in its own window, wait for UDP bind, and launch 1-2 clean clients | `-Players` (`1` or `2`), `-Port` (`16261`), `-ResetWorld`, `-Release`, `-SandboxDir`, `-LogLevel` |
 | `setup-clean-pz.ps1` | Detect Steam PZ installs, create isolated sandbox, sanitize client JSON if modded | `-SandboxDir`, `-GameDir`, `-ServerDir`, `-ResetWorld` |
 | `start-ref-server.ps1` | Start clean vanilla Java PZ server (`-nosteam`, localhost, zero mods) | `-SandboxDir`, `-RamGb` (default `4`) |
 | `start-proxy.ps1` | Start `knox-proxy` relay and record `.knoxcap` files into `<SandboxDir>\captures` | `-Name`, `-SandboxDir`, `-Listen`, `-Upstream`, `-AuxListen`, `-AuxUpstream` |

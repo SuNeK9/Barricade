@@ -47,6 +47,9 @@ enum Command {
         /// Label included in the capture filename (`<unix_secs>_<name>.knoxcap`).
         #[arg(long, default_value = "session")]
         name: String,
+        /// Passively decode forwarded packets off the UDP hot path and print live milestone events.
+        #[arg(long)]
+        live: bool,
     },
     /// Passively decode and inspect a recorded `.knoxcap` file.
     Inspect {
@@ -79,6 +82,9 @@ enum Command {
         /// Output a copy-pasteable Markdown protocol analysis report.
         #[arg(long)]
         report: bool,
+        /// Run the automated Milestone 1 capture checklist audit (`PASS` / `WARN` / `MISSING`).
+        #[arg(long)]
+        check_m1: bool,
         /// Inspect a single 1-based significant event index (matches `--report` and `--timeline` numbering).
         #[arg(long, value_parser = parse_event_index)]
         event: Option<u64>,
@@ -122,6 +128,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             aux_upstream,
             capture_dir,
             name,
+            live,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -136,6 +143,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 aux_upstream,
                 capture_dir,
                 name,
+                live,
             };
             let (relay, shutdown) = start_relay(config).await?;
             tokio::signal::ctrl_c().await?;
@@ -163,6 +171,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             max_hex_bytes,
             raw_udp,
             report,
+            check_m1,
             event,
             offset,
             limit,
@@ -179,6 +188,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 timeline,
                 raw_udp,
                 report,
+                check_m1,
                 limit,
                 offset,
                 event,
