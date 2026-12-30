@@ -24,12 +24,14 @@ Discovery mode logs unknown `0x86` IDs, lengths and up to 16 payload bytes at `i
 - [x] TZ-09/09B: merge the native map loader, tile definitions, interactive v253 serialization, RakNet burst handling and shutdown flush into `main` (`4976746`).
 - [x] TZ-10: stream v253 chunks, spawn clothed characters, announce players in both directions, relay movement with server-assigned IDs, and handle single doors and single-item transfers. The server updates a 13×13 subscription grid as players cross chunk boundaries.
 - [x] TZ-11: integrate native Muldraugh, register doors and furniture compartments, seed starter items once and restore world and profile state on reconnect. Live verification limits are listed below.
+- [x] TZ-12/12B: merge the one-click `play-knox.ps1` launcher, full 5,093-item Build 42.23.0 schema, vanilla Lua loot tables parser/roller, and chunk room extraction into `main` (`0502f7f`).
+- [x] TZ-13: add the universal 16-class Build 42.23.0 `InventoryItem` wire codec covering all 5,093 vanilla items with guaranteed `WorldDictionary` short-ID parity (`0x002B/0` <-> `0x007D`), wire deterministic room-based Muldraugh loot spawning via `LootTables` and `NativeMapLoader::load_chunk_rooms`, and persist `world_seed` + `seeded_loot_chunks` in `world.knoxdb` v3 (preserving v1/v2 backward compatibility).
 
 An offline replay of `1798593222_b4223_m1_flow.knoxcap` reproduced 2,391 Phase 2 and 633 Phase 3 messages byte for byte. The door count includes 79 single-door `0x00c5` messages. Garage groups and other object types have different layouts. The capture has no rejection samples. The UDP tests exercise both rejection formats.
 
 `knox-server` saves `<save_dir>/world.knoxdb` every 60 seconds and on graceful shutdown. Set `autosave_interval_secs = 0` for shutdown only. After a crash, the server resumes from the last committed snapshot. Startup stops if the snapshot is corrupt or its world name differs from `world_name`.
 
-Snapshot v2 stores each door's object index. The reader accepts v1 and assigns index 1 to north doors and 2 to west doors. Older binaries cannot read a v2 snapshot. Reconnect restores position and transferred items by username. The client still creates the character and chooses its starting outfit on each login.
+Snapshot v3 extends v2 with `world_seed` and `seeded_loot_chunks` so emptied Muldraugh containers never re-seed after a restart. The reader remains backward-compatible with v1 and v2 snapshots (marking occupied v1/v2 container chunks as seeded on load). Older binaries cannot read a v3 snapshot. Reconnect restores position and transferred items by username. The client still creates the character and chooses its starting outfit on each login.
 
 `milestone_shared_world_race_and_restart_over_udp` starts two clients against a seeded `BoundServer`. Both see one door open. One pickup succeeds and the other receives `Reject`. After a graceful restart the test checks the door, positions and inventory over UDP, then transfers the recovered item through the ground to the other player. A separate test delays ACKs across 676 reliable chunk parts, exceeding the RakNet send window of 512.
 
@@ -67,3 +69,12 @@ The transfer run also exposed one unknown `0x002a` cancellation and one unsuppor
 - [x] Transfer the axe through a drawer and confirm sole ownership. The competing pickup and `Reject` were tested over localhost UDP.
 - [x] Restart the server and reconnect both profiles. Verify the door state and item ownership again.
 - [ ] Confirm `0x09` ground drop and pickup in the stock UI and repeat the packet check on the final build.
+
+### TZ-13 universal all-items codec & Muldraugh loot, 2026-12-30
+
+- `knox-protocol::packets::item_codec` implements `WireItemClass` (all 16 Build 42.23.0 item classes), `ItemWireSpec`, and `encode_inventory_item`, wired into `InventoryItem::from_wire_spec` (`0x007D`) with zero `knox-formats` dependency.
+- `bootstrap::world_dict_item_registry_ids` and `world_dict_ordered_short_names` provide a single shared source of truth guaranteeing 1:1 `WorldDictionary` short-ID parity between `0x002B/0` (`ConnectionDetails`) and `0x007D`.
+- `CreatePlayerResponse` (`0x0005`) has a regression test verifying all 17 `BodyPart.stiffness` floats (`BodyPart + 77..81`) equal `0.0`.
+- `knox-server::item_factory::ItemFactory` maps every `ItemCatalog` entry to `ItemWireSpec`. Local Build 42.23.0 verification encoded **5,093 / 5,093** vanilla items through `encode_inventory_item` and `0x007D` roundtrip with **0 errors** and **5,093 / 5,093** `WorldDictionary` ID parity (blob sizes 16–175 B).
+- `NativeMapChunkProvider` loads `LoadedChunk.rooms` via `NativeMapLoader::load_chunk_rooms` and `LootTables` from `--game-dir`. Across the 169-chunk Muldraugh spawn grid, **243 / 243** containers across 55 seeded chunks stocked **746** deterministic vanilla items (**352** unique item types across 10 classes), keeping `Base.Axe` and `Base.Bandage` available in the spawn nightstand `(10694, 9382, 0)`. Reloading from `world.knoxdb` v3 seeded **0** duplicate items.
+- Headless UDP E2E (`multi_class_loot_transfer_race_and_restart_no_reseed_over_udp`) verifies 6 item classes (`Food`, `Weapon`, `Literature`, `Clothing`, `Drainable`, `Container`), `0x0086` -> `0x007D`, `0x0078` transfers, `0x09` ground drop + 2-player race (1 `Accept`, 1 `Reject`), and restart persistence with zero loot re-seeding. Live GUI inspection remains for user one-click run via `play-knox.ps1`.

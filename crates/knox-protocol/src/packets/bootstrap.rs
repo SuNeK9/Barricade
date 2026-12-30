@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 
 use super::{TRANSFER_LIMIT, frame, packet_id, require};
@@ -313,6 +315,53 @@ fn write_world_settings(w: &mut PacketWriter) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+fn normalize_base_short_name(raw: &str) -> Result<&str, ProtocolError> {
+    let short = raw.strip_prefix("Base.").unwrap_or(raw);
+    require(!short.is_empty() && !short.contains('.'), "item name")?;
+    check_limit("item name", short.len(), i16::MAX as usize)?;
+    Ok(short)
+}
+
+/// Builds the deterministic `WorldDictionary` `full_type -> registry_id` mapping (`0`-based)
+/// shared between `0x002B/0` (`ConnectionDetails`) and `0x007D` item serialization.
+///
+/// Accepts either `"Base.<name>"` or `"<name>"` entries, deduplicates and sorts by short name,
+/// and keys the returned map by canonical `"Base.<name>"`.
+pub fn world_dict_item_registry_ids(
+    full_types: &[String],
+) -> Result<BTreeMap<String, i16>, ProtocolError> {
+    let mut shorts: Vec<&str> = Vec::with_capacity(full_types.len());
+    for raw in full_types {
+        shorts.push(normalize_base_short_name(raw)?);
+    }
+    shorts.sort_unstable();
+    shorts.dedup();
+    let mut map = BTreeMap::new();
+    for (idx, short) in shorts.into_iter().enumerate() {
+        let id = i16::try_from(idx).map_err(|_| ProtocolError::InvalidField("item count"))?;
+        map.insert(format!("Base.{short}"), id);
+    }
+    Ok(map)
+}
+
+/// Returns the ordered short names matching [`world_dict_item_registry_ids`] for passing straight
+/// into [`connection_details`], guaranteeing 1:1 `WorldDictionary` ID parity with `0x007D`.
+pub fn world_dict_ordered_short_names(
+    registry_ids: &BTreeMap<String, i16>,
+) -> Result<Vec<&str>, ProtocolError> {
+    let mut ordered = vec![""; registry_ids.len()];
+    for (full_type, &id) in registry_ids {
+        let idx =
+            usize::try_from(id).map_err(|_| ProtocolError::InvalidField("item registry ID"))?;
+        let slot = ordered
+            .get_mut(idx)
+            .ok_or(ProtocolError::InvalidField("item registry ID"))?;
+        require(slot.is_empty(), "duplicate item registry ID")?;
+        *slot = normalize_base_short_name(full_type)?;
+    }
+    Ok(ordered)
+}
+
 fn vanilla_dictionary<'a>(
     items: impl IntoIterator<Item = &'a str>,
 ) -> Result<Bytes, ProtocolError> {
@@ -367,4 +416,59 @@ fn vanilla_dictionary<'a>(
     }
     w.write_pz_string_i16("DICTIONARY_PACKET_END")?;
     Ok(w.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_dict_registry_ids_match_connection_details_wire_table_one_to_one() {
+        let input = vec![
+            "Base.Zebra".to_owned(),
+            "Base.Axe".to_owned(),
+            "Bandage".to_owned(),
+            "Base.Axe".to_owned(),
+            "Base.Apple".to_owned(),
+        ];
+        let ids = world_dict_item_registry_ids(&input).unwrap();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.get("Base.Apple"), Some(&0));
+        assert_eq!(ids.get("Base.Axe"), Some(&1));
+        assert_eq!(ids.get("Base.Bandage"), Some(&2));
+        assert_eq!(ids.get("Base.Zebra"), Some(&3));
+
+        let ordered = world_dict_ordered_short_names(&ids).unwrap();
+        assert_eq!(ordered, vec!["Apple", "Axe", "Bandage", "Zebra"]);
+
+        let details = connection_details(8, ordered).unwrap();
+        let start = details
+            .windows(12)
+            .position(|w| w == b"\0\npz-vanilla")
+            .unwrap()
+            - 19;
+        let mut r = PacketReader::new(&details[start..]);
+        let dict_len = r.read_u32_be().unwrap() as usize;
+        assert_eq!(dict_len, r.remaining());
+        assert_eq!(r.read_i32_be().unwrap(), 1);
+        assert_eq!(r.read_i16_be().unwrap(), 4);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_i32_be().unwrap(), 0);
+        assert_eq!(r.read_i32_be().unwrap(), 1);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "pz-vanilla");
+        assert_eq!(r.read_i32_be().unwrap(), 1);
+        assert_eq!(r.read_pz_string_i16().unwrap(), "Base");
+        let item_count = r.read_i32_be().unwrap() as usize;
+        assert_eq!(item_count, ids.len());
+
+        let mut decoded = BTreeMap::new();
+        for _ in 0..item_count {
+            let wire_id = r.read_i16_be().unwrap();
+            assert_eq!(r.read_u8().unwrap(), 0);
+            let short = r.read_pz_string_i16().unwrap();
+            assert_eq!(r.read_u8().unwrap(), 2);
+            decoded.insert(format!("Base.{short}"), wire_id);
+        }
+        assert_eq!(decoded, ids);
+    }
 }

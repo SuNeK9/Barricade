@@ -16,7 +16,7 @@ use crate::world::{
 mod tests;
 
 const MAGIC: &[u8; 8] = b"KNOXDB01";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_SIZE: usize = 24;
 const LIMITS: PacketLimits = PacketLimits {
     max_bytes_len: 64 * 1024 * 1024,
@@ -209,9 +209,14 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     w.write_u64_be(world.world_revision());
     w.write_u64_be(world.next_item_id);
     let items = world.items();
-    if [world.doors.len(), world.profiles.len(), items.len()]
-        .into_iter()
-        .any(|len| len > LIMITS.max_collection_len)
+    if [
+        world.doors.len(),
+        world.profiles.len(),
+        items.len(),
+        world.seeded_loot_chunks.len(),
+    ]
+    .into_iter()
+    .any(|len| len > LIMITS.max_collection_len)
     {
         return Err(StorageError::InvalidLength);
     }
@@ -257,6 +262,18 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
                 write_square(&mut w, square);
             }
         }
+        if w.len() > LIMITS.max_bytes_len {
+            return Err(StorageError::InvalidLength);
+        }
+    }
+    if world.world_seed == 0 {
+        return Err(StorageError::InvalidData("zero world seed"));
+    }
+    w.write_u64_be(world.world_seed);
+    w.write_u32_be(world.seeded_loot_chunks.len() as u32);
+    for &(cx, cy) in &world.seeded_loot_chunks {
+        w.write_i32_be(cx);
+        w.write_i32_be(cy);
         if w.len() > LIMITS.max_bytes_len {
             return Err(StorageError::InvalidLength);
         }
@@ -369,6 +386,25 @@ fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, StorageError> {
             condition,
             location,
         })?;
+        if version < 3
+            && let ContainerKey::WorldContainer { square, .. } = location
+        {
+            let chunk = square.chunk_coord();
+            world.seeded_loot_chunks.insert((chunk.x, chunk.y));
+        }
+    }
+    if version >= 3 {
+        world.world_seed = r.read_u64_be()?;
+        if world.world_seed == 0 {
+            return Err(StorageError::InvalidData("zero world seed"));
+        }
+        for _ in 0..count(&mut r, 8)? {
+            let cx = r.read_i32_be()?;
+            let cy = r.read_i32_be()?;
+            if !world.seeded_loot_chunks.insert((cx, cy)) {
+                return Err(StorageError::InvalidData("duplicate seeded loot chunk"));
+            }
+        }
     }
     r.ensure_eof()?;
     Ok(LoadedWorld { world_name, world })

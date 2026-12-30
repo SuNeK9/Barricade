@@ -72,11 +72,22 @@ impl ServerEngine {
                     .into());
                 }
                 let world = loaded.world;
-                info!(world = %loaded.world_name, tick = world.tick().0, doors = world.doors.len(),
-                    items = world.items().len(), profiles = world.profiles.len(), "loaded world");
+                info!(
+                    world = %loaded.world_name,
+                    tick = world.tick().0,
+                    doors = world.doors.len(),
+                    items = world.items().len(),
+                    profiles = world.profiles.len(),
+                    seeded_chunks = world.seeded_loot_chunks().len(),
+                    "loaded world"
+                );
                 world
             }
-            None => WorldState::default(),
+            None => {
+                let mut world = WorldState::default();
+                world.world_seed = config.world_seed;
+                world
+            }
         };
         let (chunks, spawn): (Box<dyn ChunkProvider>, _) = if let Some(root) = &config.game_dir {
             let map = NativeMapChunkProvider::from_game_dir(root, "Muldraugh, KY")?;
@@ -113,6 +124,10 @@ impl ServerEngine {
 
     pub fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
         self.protocol.chunks = Box::new(provider);
+    }
+
+    pub fn set_loot_tables(&mut self, tables: Option<knox_formats::LootTables>) {
+        self.protocol.loot_tables_override = tables;
     }
 
     fn save_if_dirty(
