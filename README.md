@@ -73,20 +73,16 @@ Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with
 
 ## Known issues and missing features
 
-### Open items from the TZ-14B playtest
+Summary of current blockers and open work. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for the full P0-P3 tracker with file paths and linter hotspots.
 
-1. **Dark square / chunk-boundary shadow seam near the cone-lined road:** Seen visually in the live playtest with zero client log errors or warnings. `chunk.rs` currently writes zero extra blend/room header entries and uninitialized square erosion alongside a static default `ClimateManagerPacket`. Byte-level diffing of that exact square against `server-ref` is still needed to isolate the exact visual cause.
-2. **Crafting recipes (such as making meat patties) are rejected:** `NetTimedAction` only parses 8 core actions; craft recipes and Build 42 `0x012D` (`GameEntity`) are not implemented yet.
-3. **Partial persistence scope:** `world.barricadedb` v4 persists doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`, but toggled stove/light/window states and partially eaten food fractions currently live in memory only.
-4. **Live re-verification pending for TZ-SHIP-01 fixes:** Seasonal tree replacement, inbound `C->S 0x00C5` stove settings dialog, window smashing (`0x0059` / `0x0089`), food `healthFromFoodTimer` ("Well Fed"), and clean PowerShell 5.1 logging are `[UNIT-VERIFIED]` / `[E2E-VERIFIED]` and awaiting a fresh GUI playtest for `[LIVE-VERIFIED]` sign-off.
-
-### Major systems not implemented yet
-
-- **Security and administration:** Steam authentication, password verification, account database, admin roles, permissions, kicks/bans, and whitelist/blacklist.
-- **Character persistence:** Full returning-profile reload (`0x0004 LoadPlayerProfile`); reconnecting players keep saved position and inventory but still pass through character creation.
-- **Zombies and combat (M3):** Zombie spawning, AI, pathing, melee/firearm hit validation, health/wounds, and death/corpses.
-- **World simulation (M4):** Vehicles, construction and barricades, electricity/water utilities, farming, animals, fluid containers, erosion, and dynamic weather.
-- **Extensibility and scale (M5):** Workshop Lua mod compatibility, server-side `mlua` plugins, and 100-player load and soak verification.
+| Priority | Area | Current state |
+| --- | --- | --- |
+| **P0** | Security and admin | No Steamworks auth, password verification, `0x0000` Lua checksum, or admin roles/commands (`0x0130` sends default role only). Loopback `-nosteam` only. |
+| **P0** | Persistence and `0x0004` | `world.barricadedb` v4 skips stove/light/window toggles, partial food, health, stats, and XP; `0x0004 LoadPlayerProfile` always reports slot `0` missing. |
+| **P1** | Transport and `0x002B` | `barricade-raknet` has a mixed-reliability ordering bug and retains exhausted retries; `barricade-server` uses `ChannelId(0)` only; `0x002B` caps payloads at `204,800 B` without `PartDataACK`. |
+| **P1** | Items, chunks, and playtest | Single-entry `0x0078` only (no bags-in-bags `0x08` or nested `extra_data` remap); `222 / 1,344` `server-ref` chunks fail strict verifier; road dark square `[OPEN]`; 5 TZ-SHIP-01 fixes and `0x09` ground drops await live GUI sign-off. |
+| **P2** | 100-player scale | Sync `std::fs` in async tasks, serialized forwarder queue, `O(N^2)` movement fan-out, uncached sync chunk synthesis; 2/32/100-player `--release` benchmarks `[PENDING]`. |
+| **P3** | M3-M5 gameplay | Zombies, combat, wounds, vehicles, building, crafting (`0x012D`), utilities, farming, animals, factions, and `mlua` modding are not implemented yet. |
 
 ## Screenshots
 
@@ -161,7 +157,7 @@ The workspace is organized into six `barricade-*` crates:
 
 **Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
-More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
+More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Known issues](docs/KNOWN_ISSUES.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
 
 ## Clean room and license
 

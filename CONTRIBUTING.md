@@ -61,6 +61,13 @@ In your PR description, report the verification level accurately:
 
 Do not claim live verification unless you ran an actual client session.
 
+## Optional local tools
+
+- `cargo nextest run --workspace --locked` (faster parallel test runner) and `cargo test --doc --workspace --locked`.
+- `cargo deny check` (verifies `MIT OR Apache-2.0` dependency licenses and security advisories against [deny.toml](deny.toml)).
+- `korsai check --baseline .korsai-baseline.json` and `deslop-please --lang rust --allow .deslop-please.allow` (structural and anti-slop checks; fix defects rather than adding bare suppressions).
+- See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for current P0-P3 defects, architectural hotspots, and open tasks.
+
 ## Env-gated local tests (`#[ignore]`)
 
 Four ignored tests verify real Build `42.23.0` data against your local licensed installation. They stay skipped by default so CI and contributors without the game remain green.
