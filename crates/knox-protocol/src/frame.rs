@@ -2,9 +2,46 @@ use std::fmt;
 
 use bytes::Bytes;
 
+use crate::packets::{ZNET_CLIENT_HELLO, ZNET_SERVER_CONFIG};
 use crate::{PacketReader, PacketWriter, ProtocolError};
 
 pub const PZ_USER_PACKET_ID: u8 = 0x86;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireEnvelope {
+    ZNetControl { id: u8, payload: Bytes },
+    Game(GamePacketFrame),
+}
+
+impl WireEnvelope {
+    pub fn decode(raw: Bytes) -> Result<Self, ProtocolError> {
+        match raw.first().copied() {
+            Some(id @ (ZNET_CLIENT_HELLO | ZNET_SERVER_CONFIG)) => {
+                let expected = if id == ZNET_CLIENT_HELLO { 5 } else { 33 };
+                if raw.len() != expected {
+                    return Err(ProtocolError::InvalidField("ZNet control length"));
+                }
+                Ok(Self::ZNetControl {
+                    id,
+                    payload: raw.slice(1..),
+                })
+            }
+            _ => GamePacketFrame::decode(raw).map(Self::Game),
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        match self {
+            Self::Game(frame) => frame.encode(),
+            Self::ZNetControl { id, payload } => {
+                let mut writer = PacketWriter::with_capacity(1 + payload.len());
+                writer.write_u8(*id);
+                writer.write_bytes(payload);
+                writer.finish()
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PacketId(pub u16);

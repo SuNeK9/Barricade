@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod engine;
+mod protocol_handler;
 pub mod rate_limit;
 pub mod session;
 pub mod storage;

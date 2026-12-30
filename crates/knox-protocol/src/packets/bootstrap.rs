@@ -1,0 +1,339 @@
+use bytes::Bytes;
+
+use super::{TRANSFER_LIMIT, frame, packet_id, require};
+use crate::codec::check_limit;
+use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
+
+pub const MAX_REGION_BYTES: usize = 64 * 1024;
+const MAP: &str = "Muldraugh, KY";
+const AXES: [&str; 3] = ["posX", "posY", "posZ"];
+
+/// SpawnRegion is an index and a Kahlua table, one packet per region.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerBootstrapChunk {
+    pub index: i32,
+    pub name: String,
+    pub file: String,
+    pub points: Vec<(String, Vec<[f64; 3]>)>,
+}
+
+fn tagged_string(w: &mut PacketWriter, s: &str) -> Result<(), ProtocolError> {
+    w.write_u8(0);
+    w.write_pz_string_i16(s)
+}
+
+fn string(r: &mut PacketReader<'_>) -> Result<String, ProtocolError> {
+    require(r.read_u8()? == 0, "table string tag")?;
+    r.read_pz_string_i16()
+}
+
+fn table_len(r: &mut PacketReader<'_>) -> Result<u32, ProtocolError> {
+    require(r.read_u8()? == 2, "table tag")?;
+    let n = r.read_u32_be()?;
+    require((1..=128).contains(&n), "spawn table length")?;
+    Ok(n)
+}
+
+fn write_table(w: &mut PacketWriter, n: usize) -> Result<(), ProtocolError> {
+    require((1..=128).contains(&n), "spawn table length")?;
+    w.write_u8(2);
+    w.write_u32_be(n as u32);
+    Ok(())
+}
+
+impl ServerBootstrapChunk {
+    /// One fallback point per region for a new character, in stock region order.
+    pub fn vanilla() -> impl Iterator<Item = Self> {
+        [
+            (MAP, 10770, 10271),
+            ("West Point, KY", 11308, 6671),
+            ("Rosewood, KY", 7976, 11402),
+            ("Riverside, KY", 5739, 5258),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, x, y))| Self {
+            index: i as i32 + 1,
+            name: name.into(),
+            file: format!("media/maps/{name}/spawnpoints.lua"),
+            points: vec![("unemployed".into(), vec![[f64::from(x), f64::from(y), 0.0]])],
+        })
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        check_limit("SpawnRegion", payload.len(), MAX_REGION_BYTES)?;
+        let mut r = PacketReader::new(payload);
+        let index = r.read_i32_be()?;
+        require(index > 0 && r.read_i32_be()? == 3, "SpawnRegion header")?;
+        require(string(&mut r)? == "name", "region name key")?;
+        let name = string(&mut r)?;
+        require(string(&mut r)? == "file", "region file key")?;
+        let file = string(&mut r)?;
+        require(string(&mut r)? == "points", "region points key")?;
+        let mut points = Vec::new();
+        for _ in 0..table_len(&mut r)? {
+            let profession = string(&mut r)?;
+            let mut list = Vec::new();
+            for idx in 1..=table_len(&mut r)? {
+                require(
+                    r.read_u8()? == 1
+                        && r.read_f64_be()? == f64::from(idx)
+                        && table_len(&mut r)? == 3,
+                    "point index or size",
+                )?;
+                let mut coords = [0.0; 3];
+                for (key, value) in AXES.into_iter().zip(&mut coords) {
+                    require(
+                        string(&mut r)? == key && r.read_u8()? == 1,
+                        "spawn coordinate key",
+                    )?;
+                    *value = r.read_f64_be()?;
+                    require(value.is_finite(), "spawn coordinate")?;
+                }
+                list.push(coords);
+            }
+            points.push((profession, list));
+        }
+        r.ensure_eof()?;
+        Ok(Self {
+            index,
+            name,
+            file,
+            points,
+        })
+    }
+
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        require(self.index > 0, "region index")?;
+        let mut w = PacketWriter::new();
+        w.write_i32_be(self.index);
+        w.write_i32_be(3);
+        for s in ["name", &self.name, "file", &self.file, "points"] {
+            tagged_string(&mut w, s)?;
+        }
+        write_table(&mut w, self.points.len())?;
+        for (profession, list) in &self.points {
+            tagged_string(&mut w, profession)?;
+            write_table(&mut w, list.len())?;
+            for (index, coords) in list.iter().enumerate() {
+                w.write_u8(1);
+                w.write_f64_be((index + 1) as f64);
+                write_table(&mut w, 3)?;
+                for (key, &value) in AXES.into_iter().zip(coords) {
+                    require(value.is_finite(), "spawn coordinate")?;
+                    tagged_string(&mut w, key)?;
+                    w.write_u8(1);
+                    w.write_f64_be(value);
+                }
+                check_limit("SpawnRegion", w.len(), MAX_REGION_BYTES)?;
+            }
+        }
+        Ok(frame(packet_id::SPAWN_REGION, w))
+    }
+}
+
+fn options(w: &mut PacketWriter, entries: &[(&str, &str)]) -> Result<(), ProtocolError> {
+    w.write_i32_be(entries.len() as i32);
+    for (key, value) in entries {
+        w.write_pz_string_i16(key)?;
+        w.write_pz_string_i16(value)?;
+    }
+    Ok(())
+}
+
+/// RequestData section 0. Only the non-Steam, no-mod path is present in M1.
+pub fn connection_details<'a>(
+    max_players: usize,
+    base_items: impl IntoIterator<Item = &'a str>,
+) -> Result<Bytes, ProtocolError> {
+    require((1..=1024).contains(&max_players), "player limit")?;
+    let mut w = PacketWriter::new();
+    w.write_bool(false);
+    w.write_i32_be(max_players as i32);
+    w.write_u8(0);
+    w.write_u8(0);
+    w.write_pz_string_i16("user")?;
+    w.write_pz_string_i16("Have no capabilities.")?;
+    for component in [0.9, 0.9, 0.9, 1.0] {
+        w.write_f32_be(component);
+    }
+    w.write_i32_be(2000);
+    for _ in 0..3 {
+        w.write_bool(true);
+    }
+    w.write_pz_string_i16(MAP)?;
+    w.write_i32_be(0); // mods
+    for coord in [10745, 9412, 0] {
+        w.write_i32_be(coord);
+    }
+    options(
+        &mut w,
+        &[
+            ("AllowCoop", "true"),
+            ("AllowDestructionBySledgehammer", "true"),
+            ("AllowNonAsciiUsername", "false"),
+            ("ChatStreams", "s,r,a,w,y,sh,f,all"),
+            ("DisplayUserName", "true"),
+            ("DoLuaChecksum", "false"),
+            ("FastForwardMultiplier", "40.0"),
+            ("GlobalChat", "true"),
+            ("LoginQueueEnabled", "false"),
+            ("Map", MAP),
+            ("MaxPlayers", &max_players.to_string()),
+            ("Mods", ""),
+            ("Open", "true"),
+            ("PVP", "true"),
+            ("PauseEmpty", "false"),
+            ("PlayerBumpPlayer", "false"),
+            ("Public", "false"),
+            ("SafetyCooldownTimer", "3"),
+            ("SafetySystem", "true"),
+            ("SafetyToggleTimer", "2"),
+            ("ServerPlayerID", "1000000001"),
+            ("ShowFirstAndLastName", "false"),
+            ("ShowSafety", "true"),
+            ("SleepAllowed", "false"),
+            ("SleepNeeded", "false"),
+            ("SpawnItems", ""),
+            ("SpawnPoint", "0,0,0"),
+            ("SpeedLimit", "70.0"),
+            ("Voice3D", "true"),
+            ("VoiceEnable", "true"),
+            ("VoiceMaxDistance", "100.0"),
+            ("VoiceMinDistance", "10.0"),
+            ("WorkshopItems", ""),
+        ],
+    )?;
+    w.write_bytes(b"SAND");
+    w.write_i32_be(253);
+    w.write_i32_be(6);
+    options(
+        &mut w,
+        &[
+            ("Zombies", "4"),
+            ("Distribution", "1"),
+            ("DayLength", "4"),
+            ("StartYear", "1"),
+            ("StartMonth", "7"),
+            ("StartDay", "9"),
+            ("StartTime", "2"),
+        ],
+    )?;
+    w.write_pz_string_i16("Apocalypse")?;
+    write_world_settings(&mut w)?;
+    w.write_i32_be(1); // new world ResetID
+    w.write_pz_string_i16("Base.BerryGeneric1")?;
+    w.write_pz_string_i16("Base.MushroomGeneric5")?;
+    let dictionary = vanilla_dictionary(base_items)?;
+    check_limit(
+        "ConnectionDetails",
+        w.len() + 4 + dictionary.len(),
+        TRANSFER_LIMIT,
+    )?;
+    w.write_u32_be(dictionary.len() as u32);
+    w.write_bytes(&dictionary);
+    Ok(w.finish())
+}
+
+fn write_world_settings(w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    // GameTime, with the same initial time as SyncClock and an empty mod table.
+    w.write_f32_be(1.0);
+    w.write_i32_be(0);
+    w.write_i32_be(750);
+    w.write_f32_be(9.0);
+    w.write_f32_be(9.0);
+    for n in [8, 6, 1993, 0, 0, 0] {
+        w.write_i32_be(n);
+    }
+    w.write_bool(true);
+    w.write_i32_be(0);
+
+    // Fixed-width erosion and season settings between GameTime and global objects.
+    for n in [
+        16, 32, 64, 96, 128, 144, 196, 255, 0, 200, 125, 50, 288, 3, 0, 0, 38, 25, 0, 7, 31,
+    ] {
+        w.write_i32_be(n);
+    }
+    w.write_f32_be(12.5);
+    for n in [64, 128, 255] {
+        w.write_i32_be(n);
+    }
+    for rain in [
+        0.39, 0.35, 0.39, 0.4, 0.35, 0.37, 0.29, 0.26, 0.23, 0.23, 0.3, 0.32,
+    ] {
+        w.write_f32_be(rain);
+    }
+    let systems = ["campfire", "farming", "feedingTrough", "trap", "rainbarrel"];
+    w.write_u8(systems.len() as u8);
+    for system in systems {
+        w.write_pz_string_i16(system)?;
+        w.write_bool(true);
+        let farm = system == "farming";
+        w.write_i32_be(if farm { 2 } else { 1 });
+        if farm {
+            tagged_string(w, "hoursElapsed")?;
+            w.write_u8(1);
+            w.write_f64_be(0.0);
+        }
+        tagged_string(w, "_objects")?;
+        w.write_u8(2);
+        w.write_i32_be(0);
+    }
+    Ok(())
+}
+
+fn vanilla_dictionary<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+) -> Result<Bytes, ProtocolError> {
+    let mut entries = PacketWriter::new();
+    let mut count = 0i16;
+    for name in items {
+        require(!name.is_empty(), "item name")?;
+        check_limit("item name", name.len(), i16::MAX as usize)?;
+        check_limit(
+            "dictionary entries",
+            entries.len() + 6 + name.len(),
+            TRANSFER_LIMIT,
+        )?;
+        entries.write_i16_be(count);
+        entries.write_u8(0); // Base module index
+        entries.write_pz_string_i16(name)?;
+        entries.write_u8(2); // vanilla
+        count = count
+            .checked_add(1)
+            .ok_or(ProtocolError::InvalidField("item count"))?;
+    }
+    let mut w = PacketWriter::new();
+    w.write_i32_be(1);
+    w.write_i16_be(count);
+    w.write_u8(0); // next object id
+    w.write_i32_be(0); // next sprite id
+    for name in ["pz-vanilla", "Base"] {
+        w.write_i32_be(1);
+        w.write_pz_string_i16(name)?;
+    }
+    w.write_i32_be(i32::from(count));
+    w.write_bytes(entries.as_slice());
+    // Empty buildable, object and sprite lists.
+    for _ in 0..3 {
+        w.write_i32_be(0);
+    }
+    for names in [
+        &["Generic"][..],
+        &[
+            "SpriteConfigs",
+            "SpriteOverlayConfigs",
+            "ContextMenuConfigs",
+        ],
+    ] {
+        w.write_i32_be(names.len() as i32);
+        for name in names {
+            w.write_pz_string_i16(name)?;
+            w.write_i32_be(6); // byte size of an empty registry
+            w.write_i16_be(0);
+            w.write_i32_be(0);
+        }
+    }
+    w.write_pz_string_i16("DICTIONARY_PACKET_END")?;
+    Ok(w.finish())
+}

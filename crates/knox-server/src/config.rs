@@ -30,6 +30,8 @@ pub struct ServerConfig {
     pub tick_rate_hz: u32,
     pub world_name: String,
     pub save_dir: PathBuf,
+    /// Optional stock game root containing media/scripts.
+    pub game_dir: Option<PathBuf>,
     /// Zero disables periodic saves. Shutdown still flushes dirty state.
     pub autosave_interval_secs: u64,
     pub server_name: String,
@@ -48,6 +50,7 @@ impl Default for ServerConfig {
             tick_rate_hz: 20,
             world_name: "knoxframe".into(),
             save_dir: "data/world".into(),
+            game_dir: None,
             autosave_interval_secs: 60,
             server_name: "Knoxframe".into(),
             max_packets_per_sec: transport.max_packets_per_sec_per_peer,

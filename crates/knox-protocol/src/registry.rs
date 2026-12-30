@@ -60,6 +60,76 @@ pub struct PacketRegistry {
 }
 
 impl PacketRegistry {
+    /// Payload limits on bidirectional packets apply to the incoming (client) side.
+    pub fn build_42_23_default(allow_unknown: bool) -> Self {
+        use crate::packet_id::*;
+        use crate::packets::{LoginRequest, MAX_REGION_BYTES};
+        use AuthPolicy::{AuthenticatedOnly, PreAuthAllowed};
+        use DirectionPolicy::{Bidirectional, ClientToServerOnly, ServerToClientOnly};
+        let mut registry = Self::new(allow_unknown);
+        for (id, name, direction, max_payload_bytes, rate_cost) in [
+            (
+                LOGIN,
+                "Login",
+                ClientToServerOnly,
+                LoginRequest::MAX_BYTES,
+                8,
+            ),
+            (
+                LOGIN_QUEUE_REQUEST,
+                "LoginQueueRequest",
+                Bidirectional,
+                0,
+                1,
+            ),
+            (LOGIN_QUEUE_DONE, "LoginQueueDone", Bidirectional, 8, 1),
+            (
+                LOAD_PLAYER_PROFILE,
+                "LoadPlayerProfile",
+                Bidirectional,
+                1,
+                1,
+            ),
+            (REQUEST_DATA, "RequestData", Bidirectional, 2, 2),
+            (TIME_SYNC, "TimeSync", Bidirectional, 16, 1),
+            (SYNC_CLOCK, "SyncClock", ServerToClientOnly, 9, 1),
+            (
+                SPAWN_REGION,
+                "SpawnRegion",
+                ServerToClientOnly,
+                MAX_REGION_BYTES,
+                1,
+            ),
+            (
+                ISO_REGION_CLIENT_REQUEST_FULL_UPDATE,
+                "IsoRegionClientRequestFullUpdate",
+                ClientToServerOnly,
+                0,
+                1,
+            ),
+            (FISHING_DATA, "FishingData", Bidirectional, 0, 1),
+            (RADIO_SERVER_DATA, "RadioServerData", Bidirectional, 0, 1),
+        ] {
+            let auth = if id == LOGIN {
+                PreAuthAllowed
+            } else {
+                AuthenticatedOnly
+            };
+            registry.packets.insert(
+                id,
+                PacketDescriptor {
+                    id,
+                    name,
+                    direction,
+                    auth,
+                    max_payload_bytes,
+                    rate_cost,
+                },
+            );
+        }
+        registry
+    }
+
     pub fn new(allow_unknown: bool) -> Self {
         Self {
             allow_unknown,

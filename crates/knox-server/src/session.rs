@@ -15,6 +15,14 @@ pub enum SessionState {
     Disconnecting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadingStage {
+    Profile,
+    Queue,
+    Request(u8),
+    PreSpawn,
+}
+
 #[derive(Debug, Default)]
 pub struct PeerMetrics {
     pub rx_packets: u64,
@@ -34,6 +42,7 @@ pub struct PeerSession {
     pub client_guid: u64,
     pub mtu: u16,
     pub state: SessionState,
+    pub(crate) loading: LoadingStage,
     pub username: Option<String>,
     pub connected_at_tick: ServerTick,
     pub last_activity_tick: ServerTick,
@@ -76,6 +85,7 @@ impl SessionManager {
             client_guid,
             mtu,
             state: SessionState::Handshaking,
+            loading: LoadingStage::Profile,
             username: None,
             connected_at_tick: tick,
             last_activity_tick: tick,

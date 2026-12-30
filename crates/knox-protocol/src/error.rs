@@ -15,6 +15,8 @@ pub enum ProtocolError {
     InvalidUtf8,
     #[error("invalid boolean: {0}")]
     InvalidBool(u8),
+    #[error("invalid {0}")]
+    InvalidField(&'static str),
     #[error("{kind} length {len} exceeds limit {max}")]
     LimitExceeded {
         kind: &'static str,

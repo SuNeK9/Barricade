@@ -3,9 +3,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use knox_core::{OnlineId, PeerId, ServerTick};
-use knox_protocol::{
-    GamePacketFrame, IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError,
-};
+use knox_protocol::{IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError, WireEnvelope};
 use knox_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -14,6 +12,7 @@ use tracing::{debug, error, info};
 
 use crate::ServerError;
 use crate::config::ServerConfig;
+use crate::protocol_handler::{DispatchError, ProtocolHandler};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
 use crate::session::{PeerSession, SessionManager, SessionState};
 use crate::storage::{self, StorageError, WorldStore};
@@ -54,6 +53,7 @@ pub struct EngineSummary {
 pub struct ServerEngine {
     config: ServerConfig,
     registry: PacketRegistry,
+    protocol: ProtocolHandler,
     sessions: SessionManager,
     world: WorldState,
     stats: EngineStats,
@@ -78,7 +78,8 @@ impl ServerEngine {
             None => WorldState::default(),
         };
         Ok(Self {
-            registry: PacketRegistry::new(!config.strict_unknown_packets),
+            registry: PacketRegistry::build_42_23_default(!config.strict_unknown_packets),
+            protocol: ProtocolHandler::new(&config)?,
             sessions: SessionManager::new(config.max_players)?,
             config,
             world,
@@ -125,8 +126,8 @@ impl ServerEngine {
         let autosave = Duration::from_secs(self.config.autosave_interval_secs);
         let mut last_save = Instant::now();
         let mut saves = JoinSet::new();
-        // Keep at most one pending command so backpressure cannot block ticks or shutdown.
-        let mut pending = None;
+        // At most one bounded transfer window. Ticks and shutdown stay responsive.
+        let mut pending = Vec::new().into_iter();
         while !*shutdown.borrow_and_update() {
             tokio::select! {
                 biased;
@@ -144,15 +145,17 @@ impl ServerEngine {
                         self.autosave_result(result);
                     }
                 }
-                permit = tx_commands.reserve(), if pending.is_some() => {
+                permit = tx_commands.reserve(), if pending.len() != 0 => {
                     let Ok(permit) = permit else { break };
-                    if let Some(command) = pending.take() {
+                    if let Some(command) = pending.next() {
                         permit.send(command);
                     }
                 }
-                event = rx_events.recv(), if pending.is_none() => {
+                event = rx_events.recv(), if pending.len() == 0 => {
                     let Some(event) = event else { break };
-                    pending = self.handle_event(event, Instant::now());
+                    if let Some(commands) = self.handle_event(event, Instant::now()) {
+                        pending = commands.into_iter();
+                    }
                 }
             }
         }
@@ -161,7 +164,7 @@ impl ServerEngine {
         self.drain(tx_commands, pending, saves).await
     }
 
-    fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<ServerCommand> {
+    fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<Vec<ServerCommand>> {
         match event {
             PeerEvent::Connected {
                 peer,
@@ -174,10 +177,10 @@ impl ServerEngine {
                 }
                 if self.sessions.is_full() {
                     self.stats.rejected_peers += 1;
-                    return Some(ServerCommand::Disconnect {
+                    return Some(vec![ServerCommand::Disconnect {
                         peer,
                         reason: DisconnectReason::Kicked,
-                    });
+                    }]);
                 }
                 let limiter = PeerRateLimiter::new(
                     self.config.max_packets_per_sec,
@@ -224,8 +227,15 @@ impl ServerEngine {
                 if !channel.is_valid() {
                     return violation(session, &mut self.stats);
                 }
-                let Ok(frame) = GamePacketFrame::decode(payload) else {
+                let Ok(envelope) = WireEnvelope::decode(payload) else {
                     return violation(session, &mut self.stats);
+                };
+                let frame = match &envelope {
+                    WireEnvelope::Game(frame) => frame,
+                    WireEnvelope::ZNetControl { id, .. } => {
+                        debug!(peer_id = peer.0, control_id = id, state = ?session.state, "ZNet control");
+                        return self.dispatch(peer, envelope);
+                    }
                 };
                 let in_world = session.state == SessionState::InWorld;
                 let authenticated = in_world || session.state == SessionState::LoadingWorld;
@@ -237,13 +247,17 @@ impl ServerEngine {
                 );
                 match policy {
                     IncomingPacketPolicy::Allowed(desc) => {
+                        debug!(
+                            peer_id = peer.0, packet = desc.name, len = frame.payload.len(),
+                            state = ?session.state, "incoming game packet"
+                        );
                         if desc.rate_cost > 1 {
                             let verdict = session.rate_limiter.check(now, desc.rate_cost - 1);
                             if verdict != RateLimitVerdict::Allow {
                                 return rate_limited(session, &mut self.stats, verdict);
                             }
                         }
-                        self.stats.accepted_packets += 1;
+                        return self.dispatch(peer, envelope);
                     }
                     IncomingPacketPolicy::UnknownObserved
                     | IncomingPacketPolicy::Rejected(ProtocolError::UnknownPacketId(_)) => {
@@ -271,6 +285,35 @@ impl ServerEngine {
         }
     }
 
+    fn dispatch(&mut self, peer: PeerId, envelope: WireEnvelope) -> Option<Vec<ServerCommand>> {
+        let result = self.protocol.dispatch(&mut self.sessions, peer, envelope);
+        let session = self.sessions.get_mut(peer)?;
+        match result {
+            Ok(commands) => {
+                self.stats.accepted_packets += 1;
+                for command in &commands {
+                    if let ServerCommand::Send(packet) = command {
+                        session.metrics.tx_packets += 1;
+                        session.metrics.tx_bytes = session
+                            .metrics
+                            .tx_bytes
+                            .saturating_add(packet.payload.len() as u64);
+                    }
+                }
+                (!commands.is_empty()).then_some(commands)
+            }
+            Err(DispatchError::Invalid(error)) => {
+                debug!(peer_id = peer.0, %error, "invalid login packet");
+                violation(session, &mut self.stats)
+            }
+            Err(DispatchError::Denied(reason)) => {
+                self.stats.rejected_peers += 1;
+                info!(peer_id = peer.0, reason, "login rejected");
+                Some(vec![disconnect(session, DisconnectReason::Kicked)])
+            }
+        }
+    }
+
     fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
         let session = self.sessions.remove_peer(peer)?;
         self.world.despawn_player(session.online_id);
@@ -280,7 +323,7 @@ impl ServerEngine {
     async fn drain(
         mut self,
         tx: mpsc::Sender<ServerCommand>,
-        pending: Option<ServerCommand>,
+        pending: std::vec::IntoIter<ServerCommand>,
         mut saves: JoinSet<Result<(), StorageError>>,
     ) -> EngineSummary {
         let peers_at_shutdown: HashMap<_, _> = self
@@ -288,7 +331,7 @@ impl ServerEngine {
             .iter()
             .map(|s| (s.peer_id, s.online_id))
             .collect();
-        let mut commands: Vec<_> = pending.into_iter().collect();
+        let mut commands: Vec<_> = pending.collect();
         for &peer in peers_at_shutdown.keys() {
             if let Some(session) = self.remove_peer(peer)
                 && session.state != SessionState::Disconnecting
@@ -345,20 +388,23 @@ fn rate_limited(
     session: &mut PeerSession,
     stats: &mut EngineStats,
     verdict: RateLimitVerdict,
-) -> Option<ServerCommand> {
+) -> Option<Vec<ServerCommand>> {
     session.metrics.rate_limited_drops += 1;
     stats.rate_limited_drops += 1;
     if matches!(verdict, RateLimitVerdict::Disconnect { .. }) {
-        return Some(disconnect(session, DisconnectReason::RateLimited));
+        return Some(vec![disconnect(session, DisconnectReason::RateLimited)]);
     }
     None
 }
 
-fn violation(session: &mut PeerSession, stats: &mut EngineStats) -> Option<ServerCommand> {
+fn violation(session: &mut PeerSession, stats: &mut EngineStats) -> Option<Vec<ServerCommand>> {
     session.metrics.malformed_packets += 1;
     stats.malformed_packets += 1;
     if session.metrics.malformed_packets >= MAX_PROTOCOL_VIOLATIONS {
-        return Some(disconnect(session, DisconnectReason::ProtocolViolation));
+        return Some(vec![disconnect(
+            session,
+            DisconnectReason::ProtocolViolation,
+        )]);
     }
     None
 }

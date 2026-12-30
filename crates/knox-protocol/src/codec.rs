@@ -94,8 +94,19 @@ impl<'a> PacketReader<'a> {
     }
 
     pub fn read_pz_string(&mut self) -> Result<String, ProtocolError> {
+        self.read_string_limited(self.limits.max_string_bytes)
+    }
+
+    /// StringUTF: 42.23.0 Login, SpawnRegion, RequestData, RadioServerData and
+    /// CreatePlayer use BE byte lengths. No negative sentinel was observed.
+    /// Use the nonnegative subset of the archived Java short format.
+    pub fn read_pz_string_i16(&mut self) -> Result<String, ProtocolError> {
+        self.read_string_limited(i16::MAX as usize)
+    }
+
+    pub(crate) fn read_string_limited(&mut self, max: usize) -> Result<String, ProtocolError> {
         let len = usize::from(self.read_u16_be()?);
-        check_limit("string", len, self.limits.max_string_bytes)?;
+        check_limit("string", len, max.min(self.limits.max_string_bytes))?;
         let text = str::from_utf8(self.take(len)?).map_err(|_| ProtocolError::InvalidUtf8)?;
         Ok(text.to_owned())
     }
@@ -107,7 +118,7 @@ impl<'a> PacketReader<'a> {
     }
 }
 
-fn check_limit(kind: &'static str, len: usize, max: usize) -> Result<(), ProtocolError> {
+pub(crate) fn check_limit(kind: &'static str, len: usize, max: usize) -> Result<(), ProtocolError> {
     if len > max {
         return Err(ProtocolError::LimitExceeded { kind, len, max });
     }
@@ -167,6 +178,11 @@ impl PacketWriter {
 
     pub fn write_pz_string(&mut self, text: &str) -> Result<(), ProtocolError> {
         self.write_prefixed(text.as_bytes(), "string")
+    }
+
+    pub fn write_pz_string_i16(&mut self, text: &str) -> Result<(), ProtocolError> {
+        check_limit("StringUTF", text.len(), i16::MAX as usize)?;
+        self.write_pz_string(text)
     }
 }
 

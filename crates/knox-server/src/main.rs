@@ -9,8 +9,6 @@ use knox_server::config::ServerConfig;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-// Keep the format boundary available until the server loads world data.
-use knox_formats as _;
 
 #[derive(Parser)]
 #[command(
@@ -24,6 +22,9 @@ struct Cli {
     /// Override the configured bind address.
     #[arg(long, value_name = "ADDR")]
     bind: Option<SocketAddr>,
+    /// Load vanilla item names from PATH/media/scripts.
+    #[arg(long, value_name = "PATH")]
+    game_dir: Option<PathBuf>,
     /// Set a tracing filter, e.g. info,knox_server=debug.
     #[arg(long, value_name = "FILTER", default_value = "info")]
     log_level: String,
@@ -36,7 +37,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .with_env_filter(EnvFilter::try_new(cli.log_level)?)
         .try_init()?;
 
-    let config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
+    let mut config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
+    if let Some(path) = cli.game_dir {
+        config.game_dir = Some(path);
+    }
     let bound = BoundServer::bind(config).await?;
     info!(build = %TARGET_BUILD, local_addr = %bound.local_addr(), "knox-server listening on UDP");
     let (shutdown, signal) = watch::channel(false);

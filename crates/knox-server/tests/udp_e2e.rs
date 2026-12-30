@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use knox_core::ChannelId;
-use knox_protocol::{GamePacketFrame, PacketId};
+use knox_protocol::packets::*;
+use knox_protocol::{GamePacketFrame, PacketId, WireEnvelope, packet_id};
 use knox_raknet::ack::{AckRange, encode_ack};
 use knox_raknet::datagram::{
     DATAGRAM_FLAG_DATA_DEFAULT, DataDatagram, EncapsulatedFrame, SplitHeader, U24, WireReliability,
@@ -229,6 +230,175 @@ impl Client {
         self.send(&packet.encode().unwrap()).await;
     }
 
+    async fn receive_app(&mut self) -> WireEnvelope {
+        loop {
+            match self.recv().await {
+                DecodedDatagram::Ack { .. } => continue,
+                DecodedDatagram::Data {
+                    sequence, frames, ..
+                } => {
+                    self.socket
+                        .send(&encode_ack(&[AckRange::single(sequence)]).unwrap())
+                        .await
+                        .unwrap();
+                    let Some(frame) = frames.first() else {
+                        continue;
+                    };
+                    assert_eq!(frames.len(), 1);
+                    let DecodedMessage::Application(bytes) = &frame.message else {
+                        panic!("expected app frame")
+                    };
+                    let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
+                    match &envelope {
+                        WireEnvelope::Game(GamePacketFrame {
+                            id: PacketId(43 | 100 | 106 | 117 | 218 | 294),
+                            ..
+                        }) => assert_eq!(frame.reliability, WireReliability::Reliable),
+                        _ => {
+                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
+                            assert_eq!(frame.ordering_channel, Some(ChannelId(0)));
+                        }
+                    }
+                    return envelope;
+                }
+                other => panic!("unexpected datagram: {other:?}"),
+            }
+        }
+    }
+
+    async fn game_reply(&mut self, id: PacketId) -> GamePacketFrame {
+        let WireEnvelope::Game(frame) = self.receive_app().await else {
+            panic!("expected game packet")
+        };
+        assert_eq!(frame.id, id);
+        frame
+    }
+
+    async fn begin_login(&mut self, username: &str, pipelined: bool) {
+        self.send(&[44, 0, 0, 0, 0]).await;
+        let login = LoginRequest {
+            username: username.into(),
+            password: "x".repeat(60),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        }
+        .encode()
+        .unwrap()
+        .encode();
+        if pipelined {
+            self.send(&login).await;
+        }
+        assert_eq!(
+            self.receive_app().await,
+            ZNetServerConfig::default().encode().unwrap()
+        );
+        if !pipelined {
+            self.send(&login).await;
+        }
+    }
+
+    async fn receive_resource(&mut self, section: DataSection) -> Vec<u8> {
+        let mut parts = Vec::new();
+        let mut received = 0;
+        loop {
+            let frame = self.game_reply(packet_id::REQUEST_DATA).await;
+            let part = WorldDataChunk::decode(&frame.payload).unwrap();
+            assert_eq!(part.section, section);
+            received += part.data.len();
+            let total = part.total_size;
+            parts.push(part);
+            if received >= total {
+                break;
+            }
+        }
+        WorldDataChunk::reassemble(&parts).unwrap().to_vec()
+    }
+
+    async fn phase_one(&mut self, username: &str, pipelined: bool) {
+        self.begin_login(username, pipelined).await;
+        for expected in ServerBootstrapChunk::vanilla() {
+            let reply = self.game_reply(packet_id::SPAWN_REGION).await;
+            assert_eq!(
+                ServerBootstrapChunk::decode(&reply.payload).unwrap(),
+                expected
+            );
+        }
+        let details = self.receive_resource(DataSection::ConnectionDetails).await;
+        assert!(details.len() > 1024 && details.ends_with(b"DICTIONARY_PACKET_END"));
+        self.send(&[134, 0, 43, 3, 0]).await;
+        let clock = self.game_reply(packet_id::SYNC_CLOCK).await;
+        assert_eq!(
+            GameTimePacket::decode(&clock.payload).unwrap().time_of_day,
+            9.0
+        );
+        self.send(&[134, 0, 4, 0]).await;
+        assert_eq!(
+            &self
+                .game_reply(packet_id::LOAD_PLAYER_PROFILE)
+                .await
+                .payload[..],
+            &[0, 0]
+        );
+        self.send(&[134, 0, 2]).await;
+        assert_eq!(
+            &self
+                .game_reply(packet_id::LOGIN_QUEUE_REQUEST)
+                .await
+                .payload[..],
+            &[1]
+        );
+        for id in 1..=5 {
+            if id == 5 {
+                self.send(&[134, 0, 194]).await;
+                self.send(&[134, 1, 38]).await;
+                let radio = self.game_reply(packet_id::RADIO_SERVER_DATA).await;
+                assert_eq!(
+                    RadioServerData::decode(&radio.payload).unwrap(),
+                    RadioServerData::Reply(vec![])
+                );
+                self.send(&[134, 0, 218]).await;
+                let fishing = self.game_reply(packet_id::FISHING_DATA).await;
+                assert!(matches!(
+                    FishingData::decode(&fishing.payload),
+                    Ok(FishingData::Reply(_))
+                ));
+            }
+            self.send(&[134, 0, 43, 1, id]).await;
+            let data = self.receive_resource(id.try_into().unwrap()).await;
+            match id {
+                1 => {
+                    assert_eq!(data.len(), 4010);
+                    assert_eq!(&data[..4], b"PSTZ");
+                }
+                2 => assert_eq!(data, [0; 2]),
+                3 => assert_eq!(data, [0; 4]),
+                4 => assert_eq!(data, [0; 5]),
+                5 => {
+                    assert_eq!(data.len(), 3921);
+                    assert_eq!(&data[..4], &4016016i32.to_be_bytes());
+                    assert_eq!(&data[4..8], &3913i32.to_be_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.send(&[134, 0, 41, 0, 0, 0, 0]).await;
+        self.send(&[134, 0, 5]).await;
+        self.send(&[134, 0, 3, 0, 0, 0, 0, 0, 0, 39, 94]).await;
+        assert_eq!(
+            &self.game_reply(packet_id::LOGIN_QUEUE_DONE).await.payload[..],
+            &[0; 8]
+        );
+        let request = SyncClockPacket {
+            client_ns: 12345,
+            server_ns: 0,
+        };
+        self.send(&request.encode().unwrap().encode()).await;
+        let clock = self.game_reply(packet_id::TIME_SYNC).await;
+        let reply = SyncClockPacket::decode(&clock.payload).unwrap();
+        assert_eq!(reply.client_ns, request.client_ns);
+        assert!(reply.server_ns > 0);
+    }
+
     async fn ping(&mut self) {
         self.send_control(Control::ConnectedPing { ping_time: 456 })
             .await;
@@ -251,6 +421,35 @@ fn game(id: PacketId, len: usize) -> GamePacketFrame {
         id,
         payload: vec![0x42; len].into(),
     }
+}
+
+#[tokio::test]
+async fn stock_phase_one_over_udp_reaches_chunk_discovery() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let mut client = server.connect().await;
+    client.phase_one("dev1", false).await;
+    let summary = server.stop().await;
+    assert_eq!(
+        summary.stats.unknown_packet_ids,
+        [(PacketId(41), 1), (PacketId(5), 1)].into()
+    );
+    assert_eq!(summary.stats.accepted_packets, 15);
+    client.expect_disconnect().await;
+}
+
+#[tokio::test]
+async fn concurrent_logins_reject_only_the_duplicate_username() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
+    tokio::join!(alice.phase_one("alice", true), bob.phase_one("bob", true));
+    let mut duplicate = server.connect().await;
+    duplicate.begin_login("alice", true).await;
+    duplicate.expect_disconnect().await;
+    alice.ping().await;
+    bob.ping().await;
+    let summary = server.stop().await;
+    assert_eq!(summary.peers_at_shutdown.len(), 2);
+    assert_eq!(summary.stats.rejected_peers, 1);
 }
 
 #[test]

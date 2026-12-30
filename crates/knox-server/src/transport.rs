@@ -18,6 +18,10 @@ pub enum ServerError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Transport(#[from] RakNetError),
+    #[error("loading vanilla scripts: {0}")]
+    Catalog(#[from] knox_formats::FormatError),
+    #[error("building login data: {0}")]
+    Bootstrap(#[from] knox_protocol::ProtocolError),
 }
 
 pub fn build_raknet_config(config: &ServerConfig) -> RakNetConfig {

@@ -1,6 +1,8 @@
 use super::*;
 use bytes::Bytes;
 
+mod phase1;
+
 #[test]
 fn primitives_round_trip_and_reject_every_truncation() {
     macro_rules! check {

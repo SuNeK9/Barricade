@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use common::TestDir;
 use knox_core::{ChannelId, OnlineId, PeerId, Reliability, SquareCoord, WorldPos};
+use knox_protocol::packets::{LoginRequest, WorldDataChunk};
 use knox_protocol::{AuthPolicy, DirectionPolicy, PacketDescriptor, PacketId};
 use knox_raknet::{DisconnectReason, PeerEvent};
 use knox_server::config::ServerConfig;
@@ -65,7 +66,7 @@ async fn replay(
     events: Vec<PeerEvent>,
 ) -> (EngineSummary, mpsc::Receiver<ServerCommand>) {
     let (tx_events, rx_events) = mpsc::channel(events.len());
-    let (tx_commands, rx_commands) = mpsc::channel(events.len());
+    let (tx_commands, rx_commands) = mpsc::channel(events.len() + 256);
     let (_shutdown, shutdown) = watch::channel(false);
     for event in events {
         tx_events.send(event).await.unwrap();
@@ -89,6 +90,156 @@ async fn assert_disconnect(
         matches!(command, Some(ServerCommand::Disconnect { peer, reason }) if peer == PeerId(id) && reason == expected),
         "{command:?}"
     );
+}
+
+fn login(peer: u64, username: &str, version: &str) -> PeerEvent {
+    let login = LoginRequest {
+        username: username.into(),
+        password: String::new(),
+        client_version: version.into(),
+        auth_type: 1,
+    };
+    PeerEvent::Payload {
+        peer: PeerId(peer),
+        channel: ChannelId(0),
+        reliability: Reliability::ReliableOrdered,
+        payload: login.encode().unwrap().encode(),
+    }
+}
+
+#[tokio::test]
+async fn login_rejects_invalid_names_and_builds_without_bootstrap() {
+    let dir = TestDir::new();
+    for (name, version) in [
+        ("", "42.23.0"),
+        ("a/b", "42.23.0"),
+        ("ctrl\n", "42.23.0"),
+        ("dev1", "42.22.2"),
+    ] {
+        let engine = ServerEngine::new(ServerConfig {
+            save_dir: dir.0.clone(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (summary, mut commands) = replay(
+            engine,
+            vec![
+                connect(1),
+                payload(1, &[44, 0, 0, 0, 0]),
+                login(1, name, version),
+            ],
+        )
+        .await;
+        assert_eq!(summary.stats.rejected_peers, 1);
+        assert!(
+            matches!(commands.recv().await, Some(ServerCommand::Send(packet)) if packet.payload[0] == 45)
+        );
+        assert_disconnect(&mut commands, 1, DisconnectReason::Kicked).await;
+        assert!(commands.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn login_order_and_direction_are_enforced_before_dispatch() {
+    let dir = TestDir::new();
+    let engine = ServerEngine::new(ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let (summary, mut commands) = replay(
+        engine,
+        vec![
+            connect(1),
+            login(1, "alice", "42.23.0"),
+            payload(1, &[134, 0, 4, 0]),
+            payload(1, &[134, 0, 2]),
+        ],
+    )
+    .await;
+    assert_eq!(summary.stats.malformed_packets, 3);
+    assert_eq!(summary.stats.accepted_packets, 0);
+    assert_disconnect(&mut commands, 1, DisconnectReason::ProtocolViolation).await;
+}
+
+#[tokio::test]
+async fn loading_rejects_repeated_login_and_skipped_stages() {
+    let dir = TestDir::new();
+    let engine = ServerEngine::new(ServerConfig {
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let (summary, mut commands) = replay(
+        engine,
+        vec![
+            connect(1),
+            payload(1, &[44, 0, 0, 0, 0]),
+            login(1, "alice", "42.23.0"),
+            login(1, "bob", "42.23.0"),
+            payload(1, &[134, 0, 2]),
+            payload(1, &[134, 0, 43, 1, 5]),
+        ],
+    )
+    .await;
+    assert_eq!(summary.stats.malformed_packets, 3);
+    assert_eq!(summary.stats.accepted_packets, 2);
+    let mut clocks = 0;
+    while let Some(command) = commands.recv().await {
+        match command {
+            ServerCommand::Send(packet) => {
+                clocks += usize::from(packet.payload.starts_with(&[134, 0, 106]))
+            }
+            ServerCommand::Disconnect { reason, .. } => {
+                assert_eq!(reason, DisconnectReason::ProtocolViolation)
+            }
+        }
+    }
+    assert_eq!(clocks, 1);
+}
+
+#[tokio::test]
+async fn catalog_is_loaded_once_and_disconnect_releases_the_name() {
+    let dir = TestDir::new();
+    let scripts = dir.0.join("media/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("items.txt"),
+        "module Base { item SyntheticItem { Weight = 1, } }",
+    )
+    .unwrap();
+    let engine = ServerEngine::new(ServerConfig {
+        game_dir: Some(dir.0.clone()),
+        save_dir: dir.0.clone(),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    std::fs::remove_file(scripts.join("items.txt")).unwrap();
+    let (summary, mut commands) = replay(
+        engine,
+        vec![
+            connect(1),
+            payload(1, &[44, 0, 0, 0, 0]),
+            login(1, "alice", "42.23.0"),
+            disconnect(1),
+            connect(2),
+            payload(2, &[44, 0, 0, 0, 0]),
+            login(2, "alice", "42.23.0"),
+        ],
+    )
+    .await;
+    assert_eq!(summary.stats.rejected_peers, 0);
+    let mut parts = Vec::new();
+    while let Some(cmd) = commands.recv().await {
+        if let ServerCommand::Send(packet) = cmd
+            && packet.peer == PeerId(2)
+            && packet.payload.starts_with(&[134, 0, 43])
+        {
+            parts.push(WorldDataChunk::decode(&packet.payload[3..]).unwrap());
+        }
+    }
+    let details = WorldDataChunk::reassemble(&parts).unwrap();
+    assert!(details.windows(13).any(|s| s == b"SyntheticItem"));
 }
 
 #[tokio::test]
